@@ -53,6 +53,7 @@
     if (self.activeNativeTask == view) self.activeNativeTask = nil;
     if (self.activeLCOSTask == view) self.activeLCOSTask = nil;
     [[LCOSLogManager sharedManager] forceLog:@"LCOS Task: task removed"];
+    [NSNotificationCenter.defaultCenter postNotificationName:@"LCOSTaskDidExitNotification" object:view];
 }
 
 - (NSArray<UIView *> *)runningTasksFromLCOS:(BOOL)fromLCOS {
@@ -90,19 +91,28 @@
     }
 }
 
+- (BOOL)activateTaskWithUUID:(NSString *)uuid fromLCOS:(BOOL)fromLCOS {
+    if (![uuid isKindOfClass:NSString.class]) return NO;
+    for (LCOSTaskRecord *record in self.records) {
+        if (![record.uuid isEqualToString:uuid] || !record.view) continue;
+        record.fromLCOS = fromLCOS;
+        [self activateTask:record.view fromLCOS:fromLCOS];
+        [self presentTaskWhenReady:record.view fromLCOS:fromLCOS attempt:0];
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Task: existing UUID activated %@", uuid]];
+        return YES;
+    }
+    return NO;
+}
+
 - (BOOL)closeTask:(UIView *)view {
     LCOSTaskRecord *record = [self recordForTask:view];
     id controller = record.controller ?: [self controllerForTask:view];
-    SEL minimize = NSSelectorFromString(@"minimizeWindow");
-    if (![controller respondsToSelector:minimize]) return NO;
-    // Closing an LCOS card suspends presentation; it must not terminate the
-    // real app. closeWindow is reserved for an explicit user quit action.
-    view.hidden = YES;
-    view.userInteractionEnabled = NO;
-    ((void (*)(id, SEL))objc_msgSend)(controller, minimize);
-    if (self.activeNativeTask == view) self.activeNativeTask = nil;
-    if (self.activeLCOSTask == view) self.activeLCOSTask = nil;
-    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Task: card minimized, app retained UUID=%@", record.uuid ?: @"pending"]];
+    SEL close = NSSelectorFromString(@"closeWindow");
+    if (![controller respondsToSelector:close]) return NO;
+    // A card swipe is an explicit quit. Keep the card and its placement until
+    // the host's real exit callback removes the task record.
+    ((void (*)(id, SEL))objc_msgSend)(controller, close);
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Task: host close requested UUID=%@", record.uuid ?: @"pending"]];
     return YES;
 }
 
