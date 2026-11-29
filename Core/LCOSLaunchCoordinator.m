@@ -54,14 +54,14 @@
                 if (error) {
                     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
                         @"LCOS Launch: multitask failed %@", error.localizedDescription]];
-                    [LCOSConsumeLaunchSource(uuid)];
+                    LCOSConsumeLaunchSource(uuid);
                 }
                 [app finishLaunch];
             });
             return;
         }
         [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: host multitask API unavailable"];
-        [LCOSConsumeLaunchSource(uuid)];
+        LCOSConsumeLaunchSource(uuid);
         [app finishLaunch];
         return;
     }
@@ -76,7 +76,7 @@
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
             @"LCOS Launch: standard accepted=%d", accepted]];
         if (!accepted) {
-            [LCOSConsumeLaunchSource(uuid)];
+            LCOSConsumeLaunchSource(uuid);
             [defaults removeObjectForKey:@"selected"];
             [defaults removeObjectForKey:@"selectedContainer"];
         }
@@ -87,7 +87,7 @@
     [UIApplication.sharedApplication openURL:url options:@{} completionHandler:^(BOOL success) {
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
             @"LCOS Launch: deep link accepted=%d", success]];
-        if (!success) [LCOSConsumeLaunchSource(uuid)];
+        if (!success) LCOSConsumeLaunchSource(uuid);
         [app finishLaunch];
     }];
 }
