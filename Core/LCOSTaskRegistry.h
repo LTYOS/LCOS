@@ -11,6 +11,7 @@
 - (NSArray<UIView *> *)runningTasksFromLCOS:(BOOL)fromLCOS;
 - (UIView *)activeTaskFromLCOS:(BOOL)fromLCOS;
 - (void)activateTask:(UIView *)view fromLCOS:(BOOL)fromLCOS;
+- (BOOL)activateTaskWithUUID:(NSString *)uuid fromLCOS:(BOOL)fromLCOS;
 - (BOOL)closeTask:(UIView *)view;
 - (BOOL)hasRunningTasksFromLCOS:(BOOL)fromLCOS;
 - (id)controllerForTask:(UIView *)view;
