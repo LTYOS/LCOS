@@ -44,8 +44,10 @@
         self.scrollView.showsVerticalScrollIndicator = NO;
         self.scrollView.pagingEnabled = YES;
         self.scrollView.bounces = YES;
-        self.scrollView.delaysContentTouches = NO;
-        self.scrollView.canCancelContentTouches = NO;
+        // Let UIKit distinguish an icon tap from a page pan before cancelling
+        // content touches. Ancestor shell gestures never own a one-finger pan.
+        self.scrollView.delaysContentTouches = YES;
+        self.scrollView.canCancelContentTouches = YES;
         self.scrollView.decelerationRate = UIScrollViewDecelerationRateFast;
         self.scrollView.directionalLockEnabled = YES;
         self.scrollView.delegate = self;
@@ -204,7 +206,8 @@
 - (void)scrollViewDidScroll:(UIScrollView *)scrollView {
     if (scrollView.bounds.size.width <= 0 || self.pages.count == 0) return;
     NSInteger page = (NSInteger)floor(scrollView.contentOffset.x / scrollView.bounds.size.width + 0.5);
-    self.currentPage = MAX(0, MIN(page, (NSInteger)self.pages.count - 1));
+    NSInteger maximumPage = MAX(0, (NSInteger)self.pages.count - 1);
+    self.currentPage = MAX(0, MIN(page, maximumPage));
     self.pageControl.currentPage = self.currentPage;
 }
 
