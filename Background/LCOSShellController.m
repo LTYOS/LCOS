@@ -68,6 +68,7 @@
     if (self) {
         _fromLCOS = fromLCOS;
         _overlay = overlay;
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(hostTaskDidExit:) name:@"LCOSTaskDidExitNotification" object:nil];
         [self setupNavigation];
     }
     return self;
@@ -76,6 +77,22 @@
 - (UIView *)root { return self.overlay.rootViewController.view; }
 - (LCOSTaskRegistry *)tasks { return [LCOSTaskRegistry shared]; }
 - (NSString *)name { return self.fromLCOS ? @"LCOSShell" : @"NativeShell"; }
+
+- (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+}
+
+- (void)hostTaskDidExit:(NSNotification *)notification {
+    UIView *task = [notification.object isKindOfClass:UIView.class] ? notification.object : nil;
+    if (!task) return;
+    if (self.isBackgroundVisible) [self.switcher removeTaskFromCards:task];
+    if (self.activeTask == task) {
+        [self restoreTaskStage];
+        self.activeTask = nil;
+        self.hasActiveTask = NO;
+        [self resetTransition];
+    }
+}
 
 - (void)setLauncherView:(UIView *)launcherView { _launcherView = launcherView; }
 
@@ -329,6 +346,20 @@
 - (void)showBackground {
     if (!self.fromLCOS && !LCOSNativeInteractionEnabled()) return;
     if (self.isBackgroundVisible) return;
+    // Standard mode and native-window tasks have no LCOS virtual switcher.
+    // Never replace their real host lifecycle with an empty or borrowed view.
+    NSArray<UIView *> *availableTasks = [self.tasks runningTasksFromLCOS:self.fromLCOS];
+    UIView *currentTask = self.activeTask ?: [self.tasks activeTaskFromLCOS:self.fromLCOS];
+    if (!currentTask && availableTasks.count == 0) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: switcher unavailable without virtual tasks", self.name]];
+        [self resetTransition];
+        return;
+    }
+    if (currentTask.window.windowScene && currentTask.window.windowScene != self.overlay.windowScene) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: native Scene left to host", self.name]];
+        [self resetTransition];
+        return;
+    }
     self.isBackgroundVisible = YES;
     UIView *presentedTask = self.activeTask;
     // Save the current transition baseline before removing taskState. Returning
@@ -343,7 +374,11 @@
     };
     self.switcher.onCloseTask = ^BOOL(UIView *task) {
         BOOL closed = [[LCOSTaskRegistry shared] closeTask:task];
-        if (closed) [self.switcher removeTaskFromCards:task];
+        if (!closed) {
+            UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"无法退出应用" message:@"宿主暂未确认退出，请稍后重试。" preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleCancel handler:nil]];
+            [self.overlay.rootViewController presentViewController:alert animated:YES completion:nil];
+        }
         return closed;
     };
     __weak typeof(self) weakSelf = self;

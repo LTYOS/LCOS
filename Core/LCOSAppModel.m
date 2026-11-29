@@ -5,7 +5,7 @@
 
 #import "LCOSAppModel.h"
 #import "LCOSLogManager.h"
-#import "LCOSLaunchBridge.h"
+#import "LCOSLaunchCoordinator.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
 
@@ -94,27 +94,6 @@ static NSString *const kLCOSAppsDirectory = @"Applications";
     return components.URL;
 }
 
-- (NSUserDefaults *)hostDefaults {
-    SEL selector = NSSelectorFromString(@"lcUserDefaults");
-    if (![NSUserDefaults respondsToSelector:selector]) return NSUserDefaults.standardUserDefaults;
-    id defaults = ((id (*)(id, SEL))objc_msgSend)(NSUserDefaults.class, selector);
-    return [defaults isKindOfClass:NSUserDefaults.class] ? defaults : NSUserDefaults.standardUserDefaults;
-}
-
-- (NSString *)hostURLScheme {
-    SEL selector = NSSelectorFromString(@"lcAppUrlScheme");
-    if ([NSUserDefaults respondsToSelector:selector]) {
-        NSString *scheme = ((NSString *(*)(id, SEL))objc_msgSend)(NSUserDefaults.class, selector);
-        if (scheme.length > 0) return scheme;
-    }
-    NSArray *urlTypes = NSBundle.mainBundle.infoDictionary[@"CFBundleURLTypes"];
-    for (NSDictionary *type in urlTypes) {
-        NSString *scheme = [type[@"CFBundleURLSchemes"] firstObject];
-        if ([scheme isKindOfClass:NSString.class] && scheme.length > 0) return scheme;
-    }
-    return @"livecontainer";
-}
-
 - (BOOL)ensureContainerIfNeeded {
     if (_containerFolderName.length > 0) return YES;
     Class containerClass = NSClassFromString(@"LCContainer");
@@ -158,60 +137,25 @@ static NSString *const kLCOSAppsDirectory = @"Applications";
     return YES;
 }
 
-- (void)launch {
-    if (_isLaunching) return;
+- (BOOL)prepareLaunch {
+    if (_isLaunching) return NO;
     _isLaunching = YES;
-    [self ensureContainerIfNeeded];
     self.launchFromLCOSDesktop = [NSUserDefaults.standardUserDefaults boolForKey:@"LCOSLaunchFromDesktop"];
     [NSUserDefaults.standardUserDefaults removeObjectForKey:@"LCOSLaunchFromDesktop"];
-
-    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOSAppModel: launching %@ bundle=%@ container=%@", _displayName,
-        _bundlePath.lastPathComponent, _containerFolderName ?: @"(default)"]];
-
-    NSURLComponents *components = [NSURLComponents componentsWithURL:self.launchURL
-                                              resolvingAgainstBaseURL:NO];
-    if (!components) {
-        [[LCOSLogManager sharedManager] forceLog:@"LCOSAppModel: invalid launch URL"];
+    if (![self ensureContainerIfNeeded]) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOSAppModel: no verified container for %@", _displayName]];
         _isLaunching = NO;
-        return;
+        return NO;
     }
+    return YES;
+}
 
-    // LCSharedUtils writes the selected app/container and starts the guest itself.
-    Class sharedUtils = NSClassFromString(@"LCSharedUtils");
-    SEL directSelector = @selector(launchToGuestAppWithURL:);
-    if (_containerFolderName.length > 0 && [sharedUtils respondsToSelector:directSelector]) {
-        // The shared credential is written before the host launch. Its UUID is
-        // checked again at the real task callback, so stale sources cannot
-        // classify a later native app as an LCOS task.
-        LCOSRecordLaunchSource(_containerFolderName, self.launchFromLCOSDesktop);
-        components.scheme = [self hostURLScheme];
-        NSUserDefaults *defaults = [self hostDefaults];
-        [defaults setBool:NO forKey:@"LCOpenSideStore"];
-        [defaults removeObjectForKey:@"launchAppUrlScheme"];
-        BOOL accepted = ((BOOL (*)(id, SEL, NSURL *))objc_msgSend)(sharedUtils,
-                                                                     directSelector, components.URL);
-        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"LCOSAppModel: LCSharedUtils launch accepted=%d url=%@", accepted, components.URL]];
-        if (!accepted) {
-            [defaults removeObjectForKey:@"selected"];
-            [defaults removeObjectForKey:@"selectedContainer"];
-        }
-        _isLaunching = NO;
-        return;
-    }
+- (void)finishLaunch {
+    _isLaunching = NO;
+}
 
-    // Host UI handles the deep link in LCAppListView and initializes missing containers.
-    LCOSRecordLaunchSource(_containerFolderName, self.launchFromLCOSDesktop);
-    components.scheme = [self hostURLScheme];
-    NSURL *url = components.URL;
-    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOSAppModel: opening LiveContainer launch URL %@", url]];
-    [UIApplication.sharedApplication openURL:url options:@{} completionHandler:^(BOOL success) {
-        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"LCOSAppModel: deep link launch accepted=%d", success]];
-        self.isLaunching = NO;
-    }];
+- (void)launch {
+    [LCOSLaunchCoordinator launchApp:self];
 }
 
 + (NSArray<LCOSAppModel *> *)allInstalledApps {

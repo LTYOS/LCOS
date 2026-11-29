@@ -50,7 +50,8 @@
         [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"LCOSLauncherVisible"];
         [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"LCOSLaunchFromDesktop"];
         [appModel launch];
-    };    [self.view addSubview:self.grid];
+    };
+    [self.view addSubview:self.grid];
     
     [[LCOSLogManager sharedManager] forceLog:@"LCOS Launcher: app enumeration stage"];
     NSArray<LCOSAppModel *> *installedApps = [LCOSAppModel allInstalledApps];
@@ -95,14 +96,14 @@
     }
 }
 
-- (void)viewDidAppear:(BOOL)animated {
-    [super viewDidAppear:animated];
-    [[LCOSLogManager sharedManager] forceLog:@"LCOS Launcher viewDidAppear"];
-}
-
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
     [[LCOSLogManager sharedManager] forceLog:@"LCOS Launcher viewWillDisappear"];
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    [[LCOSLogManager sharedManager] forceLog:@"LCOS Launcher viewDidAppear"];
 }
 
 @end
