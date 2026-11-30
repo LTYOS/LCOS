@@ -1,8 +1,10 @@
 #import "LCOSLaunchCoordinator.h"
 #import "LCOSAppModel.h"
 #import "LCOSLaunchBridge.h"
+#import "LCOSDataStore.h"
 #import "LCOSTaskRegistry.h"
 #import "LCOSLogManager.h"
+#import "LCOSCore.h"
 #import <objc/message.h>
 
 @implementation LCOSLaunchCoordinator
@@ -16,80 +18,132 @@
         return;
     }
 
-    NSURLComponents *components = [NSURLComponents componentsWithURL:app.launchURL
-                                              resolvingAgainstBaseURL:NO];
-    if (!components) {
-        [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: invalid URL"];
-        [app finishLaunch];
-        return;
-    }
-    NSString *scheme = [self hostURLScheme];
-    if (scheme.length == 0) {
-        [app finishLaunch];
-        return;
-    }
-    components.scheme = scheme;
+    NSURLComponents *components = [NSURLComponents componentsWithURL:app.launchURL resolvingAgainstBaseURL:NO];
+    components.scheme = [self hostURLScheme];
     NSURL *url = components.URL;
-    if (!url) {
+    if (!url || !LCOSRecordLaunchRequest(uuid, fromLCOS)) {
+        [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: invalid URL or shared state write failed"];
         [app finishLaunch];
         return;
     }
-    LCOSRecordLaunchSource(uuid, fromLCOS);
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launch: launching %@ UUID=%@ desktop=%d", app.displayName, uuid, fromLCOS]];
+        @"LCOS Launch: deep link first %@ UUID=%@ desktop=%d", app.displayName, uuid, fromLCOS]];
 
-    // Virtual-window launches must use the real host multitask implementation.
-    // Never substitute the classic launch API or move another Scene's view.
-    if (fromLCOS && uuid.length > 0) {
+    // The host's application-layer deep link reaches LCAppModel.runApp and
+    // therefore owns signing, JIT, classic compatibility and multitask choice.
+    [UIApplication.sharedApplication openURL:url options:@{} completionHandler:^(BOOL success) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Launch: deep link accepted=%d", success]];
+        if (success) {
+            if (app.launchFromLCOSDesktop && ![self shouldUseMultitask:app]) {
+                LCOSMarkStandardGuestSession();
+                [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: host selected standard mode; session persisted"];
+            }
+            [self watchLaunchCompletion:app uuid:uuid url:url attempt:0];
+            return;
+        }
+        [self launchWithVerifiedFallback:app uuid:uuid url:url];
+    }];
+}
+
++ (BOOL)shouldUseMultitask:(LCOSAppModel *)app {
+    if (@available(iOS 16.0, *)) {} else return NO;
+    Class infoClass = NSClassFromString(@"LCAppInfo");
+    SEL initSelector = @selector(initWithBundlePath:);
+    if (![infoClass instancesRespondToSelector:initSelector]) return NO;
+    id info = ((id (*)(id, SEL))objc_msgSend)(infoClass, @selector(alloc));
+    info = ((id (*)(id, SEL, NSString *))objc_msgSend)(info, initSelector, app.bundlePath);
+    SEL classic = NSSelectorFromString(@"defaultClassicMode");
+    if ([info respondsToSelector:classic] && ((NSUInteger (*)(id, SEL))objc_msgSend)(info, classic) != 0) return NO;
+    SEL specified = NSSelectorFromString(@"multitaskSpecified");
+    NSInteger mode = [info respondsToSelector:specified] ? ((NSInteger (*)(id, SEL))objc_msgSend)(info, specified) : 0;
+    if (mode == 1) return NO;
+    if (mode == 2) return YES;
+    return [NSUserDefaults.standardUserDefaults boolForKey:@"LCLaunchInMultitaskMode"];
+}
+
++ (void)launchWithVerifiedFallback:(LCOSAppModel *)app uuid:(NSString *)uuid url:(NSURL *)url {
+    NSUserDefaults *defaults = [self hostDefaults];
+    [defaults setBool:NO forKey:@"LCOpenSideStore"];
+    [defaults removeObjectForKey:@"launchAppUrlScheme"];
+    [defaults synchronize];
+    if ([self shouldUseMultitask:app] && uuid.length) {
         Class utils = NSClassFromString(@"LCUtils");
         SEL selector = @selector(launchMultitaskGuestApp:completionHandler:);
         if ([utils respondsToSelector:selector]) {
-            NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+            LCOSRecordLaunchRequest(uuid, YES);
             [defaults setObject:[@"Applications" stringByAppendingPathComponent:app.bundlePath.lastPathComponent] forKey:@"selected"];
             [defaults setObject:uuid forKey:@"selectedContainer"];
-            [defaults setBool:NO forKey:@"LCOpenSideStore"];
-            [defaults removeObjectForKey:@"launchAppUrlScheme"];
+            [defaults synchronize];
             void (*launch)(id, SEL, NSString *, void (^)(NSNumber *, NSError *)) = (void *)objc_msgSend;
+            [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: verified multitask fallback"];
             launch(utils, selector, app.displayName, ^(NSNumber *pid, NSError *error) {
                 if (error) {
-                    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                        @"LCOS Launch: multitask failed %@", error.localizedDescription]];
-                    LCOSConsumeLaunchSource(uuid);
+                    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Launch: multitask failed %@", error.localizedDescription]];
+                    LCOSClearLaunchRequest();
                 }
                 [app finishLaunch];
             });
             return;
         }
-        [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: host multitask API unavailable"];
-        LCOSConsumeLaunchSource(uuid);
-        [app finishLaunch];
-        return;
     }
-
     Class sharedUtils = NSClassFromString(@"LCSharedUtils");
     SEL directSelector = @selector(launchToGuestAppWithURL:);
     if ([sharedUtils respondsToSelector:directSelector]) {
-        NSUserDefaults *defaults = [self hostDefaults];
-        [defaults setBool:NO forKey:@"LCOpenSideStore"];
-        [defaults removeObjectForKey:@"launchAppUrlScheme"];
+        // Persist the standard session before the host deliberately SIGKILLs
+        // this process. Its duration is independent of the one-shot TTL.
+        if (app.launchFromLCOSDesktop) LCOSMarkStandardGuestSession();
+        LCOSRecordLaunchRequest(uuid, app.launchFromLCOSDesktop);
+        [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: standard fallback; process restart expected"];
         BOOL accepted = ((BOOL (*)(id, SEL, NSURL *))objc_msgSend)(sharedUtils, directSelector, url);
-        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"LCOS Launch: standard accepted=%d", accepted]];
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Launch: standard accepted=%d", accepted]];
         if (!accepted) {
-            LCOSConsumeLaunchSource(uuid);
+            LCOSClearLaunchRequest();
+            LCOSClearStandardGuestSession();
             [defaults removeObjectForKey:@"selected"];
             [defaults removeObjectForKey:@"selectedContainer"];
         }
         [app finishLaunch];
         return;
     }
+    [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: no verified host fallback available"];
+    LCOSClearLaunchRequest();
+    [app finishLaunch];
+}
 
-    [UIApplication.sharedApplication openURL:url options:@{} completionHandler:^(BOOL success) {
-        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"LCOS Launch: deep link accepted=%d", success]];
-        if (!success) LCOSConsumeLaunchSource(uuid);
++ (BOOL)hostIsUsingMultitaskContainer:(NSString *)uuid {
+    if (!uuid.length) return NO;
+    Class manager = NSClassFromString(@"MultitaskManager") ?: NSClassFromString(@"LiveContainerSwiftUI.MultitaskManager");
+    SEL selector = NSSelectorFromString(@"isUsingWithContainer:");
+    if (![manager respondsToSelector:selector]) return NO;
+    return ((BOOL (*)(id, SEL, NSString *))objc_msgSend)(manager, selector, uuid);
+}
+
++ (void)watchLaunchCompletion:(LCOSAppModel *)app uuid:(NSString *)uuid url:(NSURL *)url attempt:(NSUInteger)attempt {
+    if ([self hostIsUsingMultitaskContainer:uuid]) {
+        [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: host confirmed multitask container"];
+        LCOSClearStandardGuestSession();
         [app finishLaunch];
-    }];
+        return;
+    }
+    if (attempt >= 30) {
+        BOOL hostBusy = LCOSCore.sharedInstance.overlayWindow.rootViewController.presentedViewController != nil;
+        BOOL nativeLaunching = [NSUserDefaults.standardUserDefaults stringForKey:@"selected"].length > 0;
+        if (hostBusy || nativeLaunching) {
+            LCOSRecordLaunchRequest(uuid, YES);
+            [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: host still signing or preparing; retaining request"];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [self watchLaunchCompletion:app uuid:uuid url:url attempt:attempt];
+            });
+            return;
+        }
+        [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: no real host task confirmation after 15 seconds"];
+        LCOSClearLaunchRequest();
+        [self launchWithVerifiedFallback:app uuid:uuid url:url];
+        return;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [self watchLaunchCompletion:app uuid:uuid url:url attempt:attempt + 1];
+    });
 }
 
 + (NSUserDefaults *)hostDefaults {
