@@ -5,6 +5,7 @@
 
 #import "LCOSWallpaper.h"
 #import "LCOSLogManager.h"
+#import "LCOSDataStore.h"
 
 @implementation LCOSWallpaper
 
@@ -16,28 +17,37 @@
 }
 
 - (NSString *)wallpaperPath {
-    NSArray *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
-    NSString *dir = [docs.firstObject stringByAppendingPathComponent:@"LCOS"];
-    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-    return [dir stringByAppendingPathComponent:@"wallpaper.jpg"];
+    return LCOSDataFile(@"Wallpaper/wallpaper.jpg");
+}
+
+- (NSString *)legacyWallpaperPath {
+    return LCOSDataFile(@"wallpaper.jpg");
+}
+
+- (void)migrateLegacyWallpaperIfNeeded {
+    NSString *path = [self wallpaperPath];
+    NSString *legacy = [self legacyWallpaperPath];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (![fm fileExistsAtPath:path] && [fm fileExistsAtPath:legacy]) {
+        [fm moveItemAtPath:legacy toPath:path error:nil];
+    }
 }
 
 - (UIImage *)currentWallpaper {
-    NSString *path = [self wallpaperPath];
-    if (![[NSFileManager defaultManager] fileExistsAtPath:path]) return nil;
-    return [UIImage imageWithContentsOfFile:path];
+    [self migrateLegacyWallpaperIfNeeded];
+    return [UIImage imageWithContentsOfFile:[self wallpaperPath]];
 }
 
 - (void)setWallpaper:(UIImage *)image {
     if (!image) return;
     NSData *data = UIImageJPEGRepresentation(image, 0.85);
-    BOOL ok = [data writeToFile:[self wallpaperPath] atomically:YES];
+    BOOL ok = [data writeToFile:[self wallpaperPath] options:NSDataWritingAtomic error:nil];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Wallpaper: saved=%d bytes=%lu", ok, (unsigned long)data.length]];
     [[NSNotificationCenter defaultCenter] postNotificationName:@"LCOSWallpaperDidChange" object:nil];
 }
 
 - (void)clearWallpaper {
-    [[NSFileManager defaultManager] removeItemAtPath:[self wallpaperPath] error:nil];
+    [NSFileManager.defaultManager removeItemAtPath:[self wallpaperPath] error:nil];
     [[NSNotificationCenter defaultCenter] postNotificationName:@"LCOSWallpaperDidChange" object:nil];
 }
 
