@@ -28,6 +28,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)showBackground;
 - (void)hideBackground;
 - (void)showSettings;
+- (void)returnToLiveContainer;
 
 @end
 

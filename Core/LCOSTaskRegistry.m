@@ -1,6 +1,7 @@
 #import "LCOSTaskRegistry+Private.h"
 #import "LCOSLogManager.h"
 #import "LCOSLaunchBridge.h"
+#import "LCOSDataStore.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
 
@@ -84,8 +85,10 @@ static void LCOSAddRunningApp(id self, SEL _cmd, NSString *name, NSString *uuid,
     Class core = NSClassFromString(@"LCOSCore");
     id shared = ((id (*)(id, SEL))objc_msgSend)(core, @selector(sharedInstance));
     BOOL sharedSource = LCOSConsumeLaunchSource(uuid).boolValue;
-    BOOL fromLCOS = sharedSource || [NSUserDefaults.standardUserDefaults boolForKey:@"LCOSLaunchFromDesktop"];
-    if (fromLCOS) [NSUserDefaults.standardUserDefaults removeObjectForKey:@"LCOSLaunchFromDesktop"];
+    if (!sharedSource && LCOSPeekLaunchRequest(uuid)) LCOSRecordLaunchRequest(uuid, YES);
+    BOOL fromLCOS = sharedSource || LCOSPeekLaunchRequest(uuid);
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:@"LCOSLaunchFromDesktop"];
+    if (fromLCOS) LCOSClearStandardGuestSession();
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Task: launch source=%@ shared=%@", fromLCOS ? @"LCOSShell" : @"NativeShell", sharedSource ? @"lcos" : @"none"]];
     [[LCOSTaskRegistry shared] registerTask:view fromLCOS:fromLCOS];
 }
@@ -216,7 +219,6 @@ static void LCOSAppDidExit(id self, SEL _cmd, id scene) {
         [self presentTaskWhenReady:view fromLCOS:fromLCOS attempt:attempt + 1];
     });
 }
-
 
 
 

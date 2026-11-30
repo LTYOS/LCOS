@@ -8,6 +8,7 @@
 #import "LCOSLogManager.h"
 #import "LCOSAppModel.h"
 #import "LCOSLayout.h"
+#import "LCOSDataStore.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
 
@@ -124,18 +125,20 @@ static BOOL LCOSAutoRestoreEnabled(void) {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     [defaults setBool:self.isLauncherVisible forKey:kLCOSLauncherVisibleKey];
     [defaults synchronize];
+    LCOSSaveDesktopVisible(self.isLauncherVisible);
+    if (!self.isLauncherVisible) LCOSClearStandardGuestSession();
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOSCore: Saved launcher state = %@", self.isLauncherVisible ? @"visible" : @"hidden"]];
 }
 
 - (BOOL)loadLauncherState {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    BOOL wasVisible = [defaults boolForKey:kLCOSLauncherVisibleKey];
+    BOOL wasVisible = LCOSReadDesktopVisible() || [defaults boolForKey:kLCOSLauncherVisibleKey];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOSCore: Loaded launcher state = %@", wasVisible ? @"visible" : @"hidden"]];
     return wasVisible;
 }
 
 - (void)initialize {
-    // Idempotent: scene notification + async + hook may all call this.
+    // Idempotent: scene notification + async + hook may all call initialize.
     if (self.overlayWindow) return;
     if (!LCOSIsLiveContainerHost()) {
         SEL guestInfoSelector = NSSelectorFromString(@"guestAppInfo");
@@ -206,13 +209,24 @@ static BOOL LCOSAutoRestoreEnabled(void) {
     self.nativeShell = [[LCOSShellController alloc] initWithOverlay:self.overlayWindow fromLCOS:NO];
     self.lcosShell = [[LCOSShellController alloc] initWithOverlay:self.overlayWindow fromLCOS:YES];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(layoutRadiusChanged) name:LCOSLayoutDidChangeNotification object:nil];
+    if (self.isGuestNavigation && LCOSHasStandardGuestSession() && LCOSReadDesktopVisible()) {
+        [self.lcosShell enableStandardGuestNavigation];
+        [[LCOSLogManager sharedManager] forceLog:@"LCOS Guest: standard LCOS return navigation enabled"];
+    }
     [self updateInteractionState];
-    
-    // Restore launcher state: if auto-restore enabled and was visible, show immediately
-    BOOL wasVisible = !self.isGuestNavigation && LCOSAutoRestoreEnabled() && [self loadLauncherState];
+
+    // Only a real host consumes a valid return request. The desktop is mounted
+    // synchronously; if it is not visible, retain the request for diagnosis.
+    BOOL returnRequested = !self.isGuestNavigation && LCOSConsumeHostReturnRequest();
+    if (!self.isGuestNavigation) LCOSClearStandardGuestSession();
+    BOOL wasVisible = returnRequested || (!self.isGuestNavigation && LCOSAutoRestoreEnabled() && [self loadLauncherState]);
     if (wasVisible) {
-        [[LCOSLogManager sharedManager] forceLog:@"LCOSCore: Restoring launcher state - showing launcher immediately"];
+        [[LCOSLogManager sharedManager] forceLog:returnRequested ? @"LCOSCore: restoring requested LCOS host return" : @"LCOSCore: Restoring launcher state - showing launcher immediately"];
         [self showLauncherImmediately];
+        if (returnRequested && !self.isLauncherVisible) {
+            LCOSRecordHostReturnRequest();
+            [[LCOSLogManager sharedManager] forceLog:@"LCOSCore: host return restoration deferred"];
+        }
     }
     
     [[LCOSLogManager sharedManager] forceLog:@"LCOSCore: initialize COMPLETE"];
@@ -259,9 +273,6 @@ static BOOL LCOSAutoRestoreEnabled(void) {
     UINavigationController *navigation = [[UINavigationController alloc] initWithRootViewController:settings];
     [self.overlayWindow.rootViewController presentViewController:navigation animated:YES completion:nil];
 }
-
-
-
 
 
 

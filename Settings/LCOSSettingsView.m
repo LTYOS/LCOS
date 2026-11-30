@@ -24,13 +24,20 @@
     [super viewDidLoad];
     self.title = @"LCOS 设置";
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeAlways;
+    self.tableView.backgroundColor = UIColor.systemGroupedBackgroundColor;
     self.tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
+    UIBarButtonItem *close = [[UIBarButtonItem alloc] initWithTitle:@"❌" style:UIBarButtonItemStylePlain target:self action:@selector(closeSettings)];
+    close.accessibilityLabel = @"退出设置";
+    self.navigationItem.rightBarButtonItem = close;
     self.updateStatusLabel = [[UILabel alloc] init];
     self.updateStatusLabel.text = [NSString stringWithFormat:@"当前版本：%@", LCOSUpdateManager.shared.currentVersion];
     [[LCOSLogManager sharedManager] forceLog:@"LCOS Settings viewDidLoad"];
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 3; }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return section == 2 ? 2 : 1; }
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+    return @[@"宿主交互", @"桌面", @"功能与维护"][section];
+}
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 0) return @"关闭后停用 LiveContainer 原生导航、右缘手势和后台入口；Dock 栏上滑进入 LCOS 不受影响。";
     if (section == 2) return self.updateStatusLabel.text;
@@ -39,9 +46,11 @@
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    cell.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
     cell.textLabel.numberOfLines = 0;
     if (indexPath.section == 0) {
         cell.textLabel.text = @"LiveContainer 交互";
+        cell.imageView.image = [UIImage systemImageNamed:@"sidebar.right"];
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
         cell.accessoryType = UITableViewCellAccessoryNone;
         self.nativeInteractionSwitch = [[UISwitch alloc] init];
@@ -70,6 +79,9 @@
     } else if (indexPath.section == 2) {
         [self checkForUpdates];
     }
+}
+- (void)closeSettings {
+    [self.navigationController dismissViewControllerAnimated:YES completion:nil];
 }
 - (void)nativeInteractionChanged:(UISwitch *)sender {
     LCOSSetNativeInteractionEnabled(sender.isOn);

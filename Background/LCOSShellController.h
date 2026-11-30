@@ -13,4 +13,5 @@
 - (void)setLauncherView:(UIView *)launcherView;
 - (void)showBackground;
 - (void)hideBackground;
+- (void)enableStandardGuestNavigation;
 @end

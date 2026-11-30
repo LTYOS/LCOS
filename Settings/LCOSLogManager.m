@@ -5,6 +5,7 @@
 //
 
 #import "LCOSLogManager.h"
+#import "LCOSDataStore.h"
 #import <sys/file.h>
 #import <sys/stat.h>
 #import <fcntl.h>
@@ -46,26 +47,7 @@ static LCOSLogManager *_sharedInstance = nil;
         if (_pathsResolved) return;
         
         NSFileManager *fm = [NSFileManager defaultManager];
-        NSString *rootPath = nil;
-        
-        // Try App Group first
-        NSURL *groupURL = [fm containerURLForSecurityApplicationGroupIdentifier:@"group.com.lcos.livecontainer"];
-        if (groupURL) {
-            rootPath = [groupURL.path stringByAppendingPathComponent:@"LCOS"];
-        }
-        
-        // Fallback to Documents
-        if (!rootPath) {
-            NSArray *docPaths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
-            if (docPaths.count > 0) {
-                rootPath = [docPaths[0] stringByAppendingPathComponent:@"LCOS"];
-            }
-        }
-        
-        // Last resort: /tmp
-        if (!rootPath) {
-            rootPath = @"/tmp/LCOS";
-        }
+        NSString *rootPath = LCOSDataRootDirectory();
         
         _runtimeLogPath = [rootPath stringByAppendingPathComponent:@"logs/runtime.json"];
         _runtimeOldPath = [_runtimeLogPath.stringByDeletingPathExtension stringByAppendingString:@".old.json"];
