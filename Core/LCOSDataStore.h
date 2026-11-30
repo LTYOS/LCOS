@@ -3,6 +3,7 @@
 #import <Foundation/Foundation.h>
 
 FOUNDATION_EXPORT NSString *LCOSDataRootDirectory(void);
+FOUNDATION_EXPORT NSString *LCOSDataRootErrorDescription(void);
 FOUNDATION_EXPORT NSString *LCOSDataFile(NSString *component);
 FOUNDATION_EXPORT BOOL LCOSWritePropertyListAtomically(id object, NSString *path);
 FOUNDATION_EXPORT NSDictionary *LCOSReadPropertyListDictionary(NSString *path);
