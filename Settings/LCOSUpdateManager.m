@@ -122,9 +122,8 @@ NSString *const kLCOSUpdateErrorDomain = @"LCOSUpdateError";
     };
     const char *value = getenv("LC_GLOBAL_TWEAKS_FOLDER");
     if (value) add([NSFileManager.defaultManager stringWithFileSystemRepresentation:value length:strlen(value)]);
-    // The user-confirmed host layout is root/LCOS/logs and root/Tweaks.
-    // Derive that sibling from the already working log writer, rather than
-    // relying on a differently constructed App Group URL during updates.
+    // Keep the verified installed module as the first candidate. A global
+    // folder may differ from the log-derived host location in Guest apps.
     NSString *sibling = [[LCOSLogManager sharedManager] siblingTweaksDirectory];
     add(sibling);
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Update: log-derived Tweaks candidate %@", sibling ?: @"(unavailable)"]];
@@ -149,7 +148,7 @@ NSString *const kLCOSUpdateErrorDomain = @"LCOSUpdateError";
 - (NSString *)pluginDirectory {
     // Do not create an empty candidate: only the existing LCOS.dylib proves
     // that this is the installed module directory and not a guest container.
-    return [[self pluginDirectoryCandidates] firstObject];
+    return self.resolvedPluginDirectory.length ? self.resolvedPluginDirectory : [[self pluginDirectoryCandidates] firstObject];
 }
 
 - (BOOL)validPluginDirectory:(NSString *)directory error:(NSError **)error {

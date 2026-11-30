@@ -29,11 +29,14 @@
     self.signButton = [UIButton buttonWithType:UIButtonTypeSystem];
     self.signButton.configuration = [UIButtonConfiguration filledButtonConfiguration];
     self.signButton.configuration.title = @"签名";
+    self.signButton.configuration.baseBackgroundColor = UIColor.systemBlueColor;
+    self.signButton.configuration.baseForegroundColor = UIColor.whiteColor;
     [self.signButton addTarget:self action:@selector(signTapped) forControlEvents:UIControlEventTouchUpInside];
     self.signButton.translatesAutoresizingMaskIntoConstraints = NO;
     self.doneButton = [UIButton buttonWithType:UIButtonTypeSystem];
     self.doneButton.configuration = [UIButtonConfiguration grayButtonConfiguration];
     self.doneButton.configuration.title = @"完成";
+    self.doneButton.configuration.baseForegroundColor = UIColor.labelColor;
     [self.doneButton addTarget:self action:@selector(doneTapped) forControlEvents:UIControlEventTouchUpInside];
     self.doneButton.translatesAutoresizingMaskIntoConstraints = NO;
     for (UIView *view in @[title, self.statusLabel, self.signButton, self.doneButton]) [self.view addSubview:view];
