@@ -37,7 +37,7 @@
     CGPoint velocity = [(UIPanGestureRecognizer *)recognizer velocityInView:self];
     return velocity.x < -10 && fabs(velocity.x) > fabs(velocity.y);
 }
-- (BOOL)gestureRecognizer:(UIGestureRecognizer *)recognizer shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)recognizer shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
     return NO;
 }
 @end
@@ -120,6 +120,7 @@
 
 - (UIView *)navigationTouchZone {
     if (self.isBackgroundVisible) return nil;
+    if (self.isGuestNavigation) return self.lcosShell.navigationZone;
     if (self.isLauncherVisible) return self.lcosShell.navigationZone;
     return self.nativeShell.navigationZone;
 }
