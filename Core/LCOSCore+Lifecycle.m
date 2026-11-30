@@ -1,6 +1,7 @@
 #import "LCOSCore+Private.h"
 #import "LCOSLogManager.h"
 #import "LCOSLayout.h"
+#import "LCOSDataStore.h"
 #import <objc/message.h>
 
 // Launcher container view controller for proper child VC management
@@ -232,12 +233,19 @@
     if (!self.isGuestNavigation) return;
     Class sharedUtils = NSClassFromString(@"LCSharedUtils");
     SEL selector = @selector(launchToGuestAppWithClassicMode:);
-    if (![sharedUtils respondsToSelector:selector]) {
-        [[LCOSLogManager sharedManager] forceLog:@"LCOS Guest: LiveContainer return API unavailable"];
+    if (![sharedUtils respondsToSelector:selector] || !LCOSRecordHostReturnRequest()) {
+        [[LCOSLogManager sharedManager] forceLog:@"LCOS Guest: cannot persist host return request"];
         return;
     }
-    [[LCOSLogManager sharedManager] forceLog:@"LCOS Guest: returning to LiveContainer host"];
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    [defaults removeObjectForKey:@"selected"];
+    [defaults removeObjectForKey:@"selectedContainer"];
+    [defaults removeObjectForKey:@"launchAppUrlScheme"];
+    [defaults setBool:NO forKey:@"LCOpenSideStore"];
+    [defaults synchronize];
+    [[LCOSLogManager sharedManager] forceLog:@"LCOS Guest: return request saved; returning to LiveContainer host"];
     BOOL accepted = ((BOOL (*)(id, SEL, NSUInteger))objc_msgSend)(sharedUtils, selector, 0);
+    if (!accepted) LCOSClearHostReturnRequest();
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Guest: host return accepted=%d", accepted]];
 }
 
