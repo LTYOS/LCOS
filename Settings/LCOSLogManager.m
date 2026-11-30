@@ -17,6 +17,7 @@ static const NSUInteger kLogLimit = 262144; // 256KB
 @property (nonatomic, strong) NSString *runtimeLogPath;
 @property (nonatomic, strong) NSString *runtimeOldPath;
 @property (nonatomic, assign) BOOL pathsResolved;
+@property (nonatomic, copy) NSString *lastFailure;
 @end
 
 @implementation LCOSLogManager
@@ -54,12 +55,33 @@ static LCOSLogManager *_sharedInstance = nil;
         
         // Create directory synchronously but with error handling
         NSError *error = nil;
-        [fm createDirectoryAtPath:[_runtimeLogPath stringByDeletingLastPathComponent]
+        BOOL created = rootPath.length && [fm createDirectoryAtPath:[_runtimeLogPath stringByDeletingLastPathComponent]
               withIntermediateDirectories:YES
                                attributes:nil
                                  error:&error];
-        
+        if (!created) self.lastFailure = [NSString stringWithFormat:@"日志目录创建失败：%@", error.localizedDescription ?: LCOSDataRootErrorDescription() ?: @"路径不可用"];
         _pathsResolved = YES;
+    }
+}
+
+- (void)recordFailure:(NSString *)format, ... {
+    va_list arguments;
+    va_start(arguments, format);
+    self.lastFailure = [[NSString alloc] initWithFormat:format arguments:arguments];
+    va_end(arguments);
+}
+
+- (NSString *)diagnosticDescription {
+    @synchronized(self) {
+        [self resolvePathsIfNeeded];
+        NSMutableString *text = [NSMutableString stringWithFormat:@"数据目录：%@\n日志文件：%@", LCOSDataRootDirectory() ?: @"不可用", self.runtimeLogPath ?: @"不可用"];
+        NSString *rootError = LCOSDataRootErrorDescription();
+        if (rootError.length || self.lastFailure.length) {
+            [text appendFormat:@"\n诊断：%@", self.lastFailure.length ? self.lastFailure : rootError];
+        } else if (![NSFileManager.defaultManager fileExistsAtPath:self.runtimeLogPath]) {
+            [text appendString:@"\n诊断：日志尚未生成。"];
+        }
+        return text;
     }
 }
 
@@ -143,8 +165,12 @@ static LCOSLogManager *_sharedInstance = nil;
             [self resolvePathsIfNeeded];
             
             int descriptor = open([_runtimeLogPath stringByAppendingString:@".lock"].fileSystemRepresentation, O_CREAT | O_RDWR | O_NOFOLLOW, 0600);
-            if (descriptor < 0) return;
+            if (descriptor < 0) {
+                [self recordFailure:@"日志锁文件创建失败：%s", strerror(errno)];
+                return;
+            }
             if (flock(descriptor, LOCK_EX) != 0) {
+                [self recordFailure:@"日志文件加锁失败：%s", strerror(errno)];
                 close(descriptor);
                 return;
             }
@@ -168,7 +194,10 @@ static LCOSLogManager *_sharedInstance = nil;
                 }
                 
                 if (bytes.length <= 262144) {
-                    [bytes writeToFile:_runtimeLogPath atomically:YES];
+                    NSError *error = nil;
+                    if (![bytes writeToFile:_runtimeLogPath options:NSDataWritingAtomic error:&error]) {
+                        [self recordFailure:@"日志写入失败：%@", error.localizedDescription ?: @"未知错误"];
+                    }
                 }
             } @finally {
                 flock(descriptor, LOCK_UN);
@@ -176,7 +205,7 @@ static LCOSLogManager *_sharedInstance = nil;
             }
         }
     } @catch (NSException *exception) {
-        // Silent fail
+        self.lastFailure = [NSString stringWithFormat:@"日志异常：%@", exception.reason ?: @"未知异常"];
     }
 }
 

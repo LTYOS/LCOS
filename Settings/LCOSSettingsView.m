@@ -26,12 +26,31 @@
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeAlways;
     self.tableView.backgroundColor = UIColor.systemGroupedBackgroundColor;
     self.tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
-    UIBarButtonItem *close = [[UIBarButtonItem alloc] initWithTitle:@"❌" style:UIBarButtonItemStylePlain target:self action:@selector(closeSettings)];
+    UIBarButtonItem *close = [[UIBarButtonItem alloc] initWithTitle:@"×" style:UIBarButtonItemStylePlain target:self action:@selector(closeSettings)];
     close.accessibilityLabel = @"退出设置";
     self.navigationItem.rightBarButtonItem = close;
     self.updateStatusLabel = [[UILabel alloc] init];
     self.updateStatusLabel.text = [NSString stringWithFormat:@"当前版本：%@", LCOSUpdateManager.shared.currentVersion];
     [[LCOSLogManager sharedManager] forceLog:@"LCOS Settings viewDidLoad"];
+    self.tableView.tableFooterView = [self dataDirectoryFooterView];
+}
+- (UIView *)dataDirectoryFooterView {
+    UIView *footer = [[UIView alloc] initWithFrame:CGRectZero];
+    UILabel *label = [[UILabel alloc] initWithFrame:CGRectZero];
+    label.font = [UIFont systemFontOfSize:11];
+    label.textColor = UIColor.secondaryLabelColor;
+    label.numberOfLines = 0;
+    label.text = [[LCOSLogManager sharedManager] diagnosticDescription];
+    label.translatesAutoresizingMaskIntoConstraints = NO;
+    [footer addSubview:label];
+    [NSLayoutConstraint activateConstraints:@[
+        [label.leadingAnchor constraintEqualToAnchor:footer.leadingAnchor constant:16],
+        [label.trailingAnchor constraintEqualToAnchor:footer.trailingAnchor constant:-16],
+        [label.topAnchor constraintEqualToAnchor:footer.topAnchor constant:12],
+        [label.bottomAnchor constraintEqualToAnchor:footer.bottomAnchor constant:-12]
+    ]];
+    footer.frame = CGRectMake(0, 0, CGRectGetWidth(self.tableView.bounds), 1);
+    return footer;
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 3; }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return section == 2 ? 2 : 1; }
@@ -39,14 +58,13 @@
     return @[@"宿主交互", @"桌面", @"功能与维护"][section];
 }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    if (section == 0) return @"关闭后停用 LiveContainer 原生导航、右缘手势和后台入口；Dock 栏上滑进入 LCOS 不受影响。";
+    if (section == 0) return @"关闭后停用 LiveContainer 原生导航、右缘手势和后台入口。\n\nDock 栏上滑进入 LCOS 不受影响。";
     if (section == 2) return self.updateStatusLabel.text;
     return nil;
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-    cell.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
     cell.textLabel.numberOfLines = 0;
     if (indexPath.section == 0) {
         cell.textLabel.text = @"LiveContainer 交互";
@@ -87,6 +105,20 @@
     LCOSSetNativeInteractionEnabled(sender.isOn);
     [LCOSCore.sharedInstance updateInteractionState];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Settings: native interaction = %@", sender.isOn ? @"ON" : @"OFF"]];
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    UIView *footer = self.tableView.tableFooterView;
+    if (!footer) return;
+    CGFloat width = CGRectGetWidth(self.tableView.bounds);
+    if (width <= 0) return;
+    CGFloat height = [footer systemLayoutSizeFittingSize:CGSizeMake(width, 0)
+                           withHorizontalFittingPriority:UILayoutPriorityRequired
+                                 verticalFittingPriority:UILayoutPriorityFittingSizeLevel].height;
+    if (height > 0 && fabs(CGRectGetHeight(footer.frame) - height) > 0.5) {
+        footer.frame = CGRectMake(0, 0, width, height);
+        self.tableView.tableFooterView = footer;
+    }
 }
 - (void)updateStatus:(NSString *)text {
     self.updateStatusLabel.text = text;

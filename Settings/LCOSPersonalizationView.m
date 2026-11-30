@@ -52,11 +52,18 @@
 }
 - (void)imagePickerController:(UIImagePickerController *)picker didFinishPickingMediaWithInfo:(NSDictionary<UIImagePickerControllerInfoKey,id> *)info {
     UIImage *image = info[UIImagePickerControllerOriginalImage];
-    if (image) {
-        [[LCOSWallpaper shared] setWallpaper:image];
-        self.preview.image = image;
-    }
-    [picker dismissViewControllerAnimated:YES completion:nil];
+    NSError *error = nil;
+    BOOL saved = image && [[LCOSWallpaper shared] setWallpaper:image error:&error];
+    [picker dismissViewControllerAnimated:YES completion:^{
+        if (saved) {
+            self.preview.image = image;
+            return;
+        }
+        NSString *reason = error.localizedDescription ?: @"未能写入 LCOS/Wallpaper，请检查设置页的数据目录诊断。";
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"壁纸保存失败" message:reason preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"完成" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:alert animated:YES completion:nil];
+    }];
 }
 - (void)imagePickerControllerDidCancel:(UIImagePickerController *)picker { [picker dismissViewControllerAnimated:YES completion:nil]; }
 @end
