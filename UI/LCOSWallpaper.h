@@ -4,12 +4,12 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-/// Shared wallpaper storage - persisted to Documents/LCOS/wallpaper.jpg
+/// Shared wallpaper storage under the common LCOS data directory.
 @interface LCOSWallpaper : NSObject
 
 + (instancetype)shared;
 - (nullable UIImage *)currentWallpaper;
-- (void)setWallpaper:(UIImage *)image;
+- (BOOL)setWallpaper:(UIImage *)image error:(NSError **)error;
 - (void)clearWallpaper;
 
 @end

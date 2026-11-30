@@ -38,12 +38,21 @@
     return [UIImage imageWithContentsOfFile:[self wallpaperPath]];
 }
 
-- (void)setWallpaper:(UIImage *)image {
-    if (!image) return;
+- (BOOL)setWallpaper:(UIImage *)image error:(NSError **)error {
+    if (!image) return NO;
+    NSError *writeError = nil;
+    NSString *path = [self wallpaperPath];
     NSData *data = UIImageJPEGRepresentation(image, 0.85);
-    BOOL ok = [data writeToFile:[self wallpaperPath] options:NSDataWritingAtomic error:nil];
-    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Wallpaper: saved=%d bytes=%lu", ok, (unsigned long)data.length]];
-    [[NSNotificationCenter defaultCenter] postNotificationName:@"LCOSWallpaperDidChange" object:nil];
+    BOOL ok = path.length && data.length && [data writeToFile:path options:NSDataWritingAtomic error:&writeError];
+    if (ok) ok = [NSFileManager.defaultManager fileExistsAtPath:path] && [UIImage imageWithContentsOfFile:path] != nil;
+    if (!ok) {
+        if (!writeError) writeError = [NSError errorWithDomain:@"LCOSWallpaper" code:1 userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"壁纸未写入：%@。%@", path ?: @"路径不可用", LCOSDataRootErrorDescription() ?: @"请检查设置页的数据目录诊断。"]}];
+        [[LCOSLogManager sharedManager] logError:writeError];
+        if (error) *error = writeError;
+    }
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Wallpaper: saved=%d bytes=%lu path=%@", ok, (unsigned long)data.length, path ?: @"invalid"]];
+    if (ok) [[NSNotificationCenter defaultCenter] postNotificationName:@"LCOSWallpaperDidChange" object:nil];
+    return ok;
 }
 
 - (void)clearWallpaper {
