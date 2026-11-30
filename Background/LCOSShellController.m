@@ -5,6 +5,7 @@
 #import "LCOSLogManager.h"
 #import "LCOSPassThroughWindow.h"
 #import "LCOSLaunchBridge.h"
+#import "LCOSCore.h"
 
 @interface LCOSEdgeZone : UIView <UIGestureRecognizerDelegate>
 @property (nonatomic, copy) void (^onPan)(UIPanGestureRecognizer *gesture);
@@ -58,6 +59,8 @@
 @property (nonatomic, assign) BOOL lastTaskIsBackground;
 @property (nonatomic, assign) CGFloat startX;
 @property (nonatomic, assign) CGFloat travel;
+@property (nonatomic, assign) BOOL standardGuest;
+@property (nonatomic, assign) CGPoint dwellPoint;
 @property (nonatomic, strong) NSMutableDictionary *taskState;
 @end
 
@@ -96,6 +99,11 @@
 
 - (void)setLauncherView:(UIView *)launcherView { _launcherView = launcherView; }
 
+- (void)enableStandardGuestNavigation {
+    self.standardGuest = YES;
+    [self updateNavigation];
+}
+
 - (void)setupNavigation {
     UIView *root = self.root;
     CGFloat width = root.bounds.size.width;
@@ -125,8 +133,8 @@
         // Dock's independent upward gesture remains available.
         if (self.isBackgroundVisible) [self hideBackground];
     }
-    BOOL allowed = !self.isBackgroundVisible && (self.fromLCOS || nativeNavigationEnabled);
-    if (!self.fromLCOS && (self.launcherView || [self.tasks activeTaskFromLCOS:YES])) allowed = NO;
+    BOOL allowed = self.standardGuest || (!self.isBackgroundVisible && (self.fromLCOS || nativeNavigationEnabled));
+    if (!self.standardGuest && !self.fromLCOS && (self.launcherView || [self.tasks activeTaskFromLCOS:YES])) allowed = NO;
     self.edgeZone.hidden = !allowed;
     // Hidden zones must not compete for the other shell's edge gestures.
     self.edgeZone.userInteractionEnabled = allowed;
@@ -178,6 +186,7 @@
 }
 
 - (void)prepareTaskStage {
+    if (self.standardGuest) return;
     if (self.taskState) return;
     if (!self.activeTask) self.activeTask = [self.tasks activeTaskFromLCOS:self.fromLCOS];
     UIView *task = self.activeTask;
@@ -237,8 +246,13 @@
     } else if (self.transitionActive && gesture.state == UIGestureRecognizerStateChanged) {
         if (self.launchingBackground) return;
         self.travel = MAX(0, self.startX - point.x);
-        if (self.travel >= 8) [self scheduleDwell];
-        else { [self cancelDwell]; self.dwellReached = NO; }
+        if (self.travel >= 8) {
+            if (self.dwellTimer && hypot(point.x - self.dwellPoint.x, point.y - self.dwellPoint.y) > 6) {
+                [self cancelDwell];
+                self.lastTaskIsBackground = NO;
+            }
+            [self scheduleDwellAtPoint:point];
+        } else { [self cancelDwell]; self.dwellReached = NO; }
         [self updateInteractiveProgress];
     } else if (self.transitionActive && (gesture.state == UIGestureRecognizerStateEnded || gesture.state == UIGestureRecognizerStateCancelled || gesture.state == UIGestureRecognizerStateFailed)) {
         [self cancelDwell];
@@ -248,6 +262,12 @@
         BOOL home = gesture.state == UIGestureRecognizerStateEnded && !self.launchingBackground && !dwell &&
             ((self.travel > 24 && velocity < -120) || self.travel > 64);
         if (self.isBackgroundVisible) { [self resetTransition]; return; }
+        if (self.standardGuest && home) {
+            [LCOSCore.sharedInstance returnToLiveContainer];
+            [self resetTransition];
+            return;
+        }
+        if (!self.taskState) home = NO;
         [self finishTransitionHome:home cancelled:gesture.state != UIGestureRecognizerStateEnded];
     }
 }
@@ -328,12 +348,12 @@
     [self updateNavigation];
 }
 
-- (void)scheduleDwell {
+- (void)scheduleDwellAtPoint:(CGPoint)point {
     if (self.dwellTimer || self.launchingBackground || self.dwellReached || self.isBackgroundVisible) return;
-    self.dwellTimer = [NSTimer scheduledTimerWithTimeInterval:0.22 repeats:NO block:^(NSTimer *timer) {
+    self.dwellPoint = point;
+    self.dwellTimer = [NSTimer scheduledTimerWithTimeInterval:0.55 repeats:NO block:^(NSTimer *timer) {
         if (!self.transitionActive || self.isBackgroundVisible) return;
         self.dwellReached = YES;
-        self.launchingBackground = YES;
         [self showBackground];
     }];
 }
@@ -344,13 +364,17 @@
 }
 
 - (void)showBackground {
-    if (!self.fromLCOS && !LCOSNativeInteractionEnabled()) return;
+    if (self.standardGuest || (!self.fromLCOS && !LCOSNativeInteractionEnabled())) {
+        [self resetTransition];
+        return;
+    }
     if (self.isBackgroundVisible) return;
+    self.launchingBackground = YES;
     // Standard mode and native-window tasks have no LCOS virtual switcher.
     // Never replace their real host lifecycle with an empty or borrowed view.
     NSArray<UIView *> *availableTasks = [self.tasks runningTasksFromLCOS:self.fromLCOS];
     UIView *currentTask = self.activeTask ?: [self.tasks activeTaskFromLCOS:self.fromLCOS];
-    if (!currentTask && availableTasks.count == 0) {
+    if (!self.fromLCOS && !currentTask && availableTasks.count == 0) {
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: switcher unavailable without virtual tasks", self.name]];
         [self resetTransition];
         return;
