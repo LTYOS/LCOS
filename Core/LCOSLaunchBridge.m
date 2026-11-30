@@ -1,4 +1,5 @@
 #import "LCOSLaunchBridge.h"
+#import "LCOSDataStore.h"
 #import <objc/message.h>
 
 NSString *const LCOSNativeInteractionPreferenceKey = @"LCOSNativeNavigationEnabled";
@@ -33,18 +34,9 @@ void LCOSSetNativeInteractionEnabled(BOOL enabled) {
 }
 
 void LCOSRecordLaunchSource(NSString *uuid, BOOL fromLCOS) {
-    if (!fromLCOS || uuid.length == 0) return;
-    NSString *path = LCOSGroupFile(@"LCOSLaunchSource.plist");
-    if (path.length) [@{@"source": @"lcos", @"uuid": uuid, @"timestamp": @([NSDate date].timeIntervalSince1970)} writeToFile:path atomically:YES];
+    LCOSRecordLaunchRequest(uuid, fromLCOS);
 }
 
 NSNumber *LCOSConsumeLaunchSource(NSString *uuid) {
-    NSString *path = LCOSGroupFile(@"LCOSLaunchSource.plist");
-    if (!path.length || !uuid.length) return nil;
-    NSDictionary *source = [NSDictionary dictionaryWithContentsOfFile:path];
-    if (![source isKindOfClass:NSDictionary.class] || ![source[@"uuid"] isEqualToString:uuid] ||
-        fabs([NSDate date].timeIntervalSince1970 - [source[@"timestamp"] doubleValue]) > 120 ||
-        ![source[@"source"] isEqualToString:@"lcos"]) return nil;
-    [NSFileManager.defaultManager removeItemAtPath:path error:nil];
-    return @YES;
+    return LCOSConsumeLaunchRequest(uuid) ? @YES : nil;
 }
