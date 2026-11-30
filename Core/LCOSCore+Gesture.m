@@ -24,6 +24,7 @@
 
 - (void)handleThreeFingerLongPress:(UILongPressGestureRecognizer *)gesture {
     if (gesture.state == UIGestureRecognizerStateBegan) {
+        if (self.isGuestNavigation) return;
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOSCore: Three finger long press (%@) - showing settings", gesture == self.overlayLongPressGesture ? @"overlay" : @"launcher"]];
         
         dispatch_async(dispatch_get_main_queue(), ^{
