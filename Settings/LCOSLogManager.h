@@ -10,6 +10,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)logError:(NSError *)error;
 - (void)logMessage:(NSString *)message level:(NSString *)level;
 - (void)forceLog:(NSString *)message; // Instance method (called on sharedManager)
+- (NSString *)diagnosticDescription;
 + (void)clearLogs;
 + (NSData *)exportLogsAsJSON;
 /// The host Tweaks directory adjacent to the LCOS log directory, when available.

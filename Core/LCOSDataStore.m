@@ -3,6 +3,11 @@
 #import <objc/message.h>
 
 static NSTimeInterval const LCOSRequestTTL = 15.0;
+static NSString *LCOSDataRootError = nil;
+
+NSString *LCOSDataRootErrorDescription(void) {
+    return LCOSDataRootError;
+}
 
 NSString *LCOSDataRootDirectory(void) {
     static NSString *root;
@@ -19,7 +24,9 @@ NSString *LCOSDataRootDirectory(void) {
             NSString *documents = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
             root = [documents stringByAppendingPathComponent:@"LCOS"];
         }
-        [NSFileManager.defaultManager createDirectoryAtPath:root withIntermediateDirectories:YES attributes:nil error:nil];
+        NSError *error = nil;
+        BOOL created = root.length && [NSFileManager.defaultManager createDirectoryAtPath:root withIntermediateDirectories:YES attributes:nil error:&error];
+        if (!created) LCOSDataRootError = [NSString stringWithFormat:@"无法创建 LCOS 数据目录：%@", error.localizedDescription ?: @"路径不可用"];
     });
     return root;
 }
@@ -28,7 +35,12 @@ NSString *LCOSDataFile(NSString *component) {
     NSString *root = LCOSDataRootDirectory();
     if (!root.length || !component.length || [component containsString:@".."]) return nil;
     NSString *path = [root stringByAppendingPathComponent:component];
-    [NSFileManager.defaultManager createDirectoryAtPath:path.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+    NSError *error = nil;
+    BOOL created = [NSFileManager.defaultManager createDirectoryAtPath:path.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:&error];
+    if (!created) {
+        LCOSDataRootError = [NSString stringWithFormat:@"无法创建 LCOS 子目录：%@", error.localizedDescription ?: @"路径不可用"];
+        return nil;
+    }
     return path;
 }
 
