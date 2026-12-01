@@ -31,12 +31,7 @@
             // Import at runtime to avoid circular dependency
             Class settingsClass = NSClassFromString(@"LCOSSettingsView");
             if (settingsClass) {
-                id settingsView = [settingsClass alloc];
-                if ([settingsView respondsToSelector:@selector(initWithNibName:bundle:)]) {
-                    settingsView = [settingsView initWithNibName:nil bundle:nil];
-                } else {
-                    settingsView = [settingsView init];
-                }
+                id settingsView = [[settingsClass alloc] init];
                 
                 // Present settings on overlay window's root view controller (within overlay window)
                 // This keeps settings inside overlay window layer (L1-b), not on LiveContainer window
