@@ -29,17 +29,12 @@
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeAlways;
     self.tableView.backgroundColor = UIColor.systemGroupedBackgroundColor;
     self.tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
-    UIButtonConfiguration *configuration = [UIButtonConfiguration plainButtonConfiguration];
-    configuration.title = @"×";
-    configuration.contentInsets = NSDirectionalEdgeInsetsZero;
-    configuration.background.backgroundColor = UIColor.tertiarySystemFillColor;
-    configuration.background.cornerRadius = 16;
-    configuration.titleTextAttributesTransformer = ^NSDictionary *(NSDictionary *attributes) {
-        NSMutableDictionary *updated = [attributes mutableCopy];
-        updated[NSFontAttributeName] = [UIFont systemFontOfSize:24 weight:UIFontWeightLight];
-        return updated;
-    };
-    UIButton *closeButton = [UIButton buttonWithConfiguration:configuration primaryAction:nil];
+    UIButton *closeButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [closeButton setTitle:@"×" forState:UIControlStateNormal];
+    closeButton.titleLabel.font = [UIFont systemFontOfSize:24 weight:UIFontWeightLight];
+    closeButton.backgroundColor = UIColor.tertiarySystemFillColor;
+    closeButton.layer.cornerRadius = 16;
+    closeButton.layer.masksToBounds = YES;
     closeButton.translatesAutoresizingMaskIntoConstraints = NO;
     closeButton.accessibilityLabel = @"退出设置";
     [closeButton addTarget:self action:@selector(closeSettings) forControlEvents:UIControlEventTouchUpInside];
