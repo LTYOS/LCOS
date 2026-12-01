@@ -12,6 +12,7 @@
 - (UIView *)activeTaskFromLCOS:(BOOL)fromLCOS;
 - (void)activateTask:(UIView *)view fromLCOS:(BOOL)fromLCOS;
 - (BOOL)activateTaskWithUUID:(NSString *)uuid fromLCOS:(BOOL)fromLCOS;
+- (BOOL)hasRunningTaskWithUUID:(NSString *)uuid;
 - (BOOL)closeTask:(UIView *)view;
 - (BOOL)hasRunningTasksFromLCOS:(BOOL)fromLCOS;
 - (id)controllerForTask:(UIView *)view;

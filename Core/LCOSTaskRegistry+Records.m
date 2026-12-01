@@ -2,6 +2,10 @@
 #import "LCOSLogManager.h"
 #import <objc/message.h>
 
+static Class LCOSDockManagerClass(void) {
+    return NSClassFromString(@"MultitaskDockManager") ?: NSClassFromString(@"LiveContainerSwiftUI.MultitaskDockManager");
+}
+
 @interface UIViewController (LCOSTaskLifecycle)
 - (BOOL)isAppTerminationRequested;
 - (id)appSceneVC;
@@ -91,17 +95,31 @@
     }
 }
 
-- (BOOL)activateTaskWithUUID:(NSString *)uuid fromLCOS:(BOOL)fromLCOS {
-    if (![uuid isKindOfClass:NSString.class]) return NO;
+- (BOOL)hasRunningTaskWithUUID:(NSString *)uuid {
     for (LCOSTaskRecord *record in self.records) {
-        if (![record.uuid isEqualToString:uuid] || !record.view) continue;
-        record.fromLCOS = fromLCOS;
-        [self activateTask:record.view fromLCOS:fromLCOS];
-        [self presentTaskWhenReady:record.view fromLCOS:fromLCOS attempt:0];
-        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Task: existing UUID activated %@", uuid]];
-        return YES;
+        if ([record.uuid isEqualToString:uuid] && record.view && [self isRunning:record.view]) return YES;
     }
     return NO;
+}
+
+- (BOOL)activateTaskWithUUID:(NSString *)uuid fromLCOS:(BOOL)fromLCOS {
+    if (![uuid isKindOfClass:NSString.class]) return NO;
+    LCOSTaskRecord *record = nil;
+    for (LCOSTaskRecord *candidate in self.records) {
+        if ([candidate.uuid isEqualToString:uuid] && candidate.view) { record = candidate; break; }
+    }
+    if (!record) return NO;
+    Class dock = LCOSDockManagerClass();
+    SEL sharedSelector = NSSelectorFromString(@"shared");
+    SEL frontSelector = NSSelectorFromString(@"bringMultitaskViewToFrontWithUuid:");
+    if (![dock respondsToSelector:sharedSelector] || ![dock instancesRespondToSelector:frontSelector]) return NO;
+    id manager = ((id (*)(id, SEL))objc_msgSend)(dock, sharedSelector);
+    BOOL accepted = manager && ((BOOL (*)(id, SEL, NSString *))objc_msgSend)(manager, frontSelector, uuid);
+    if (!accepted) return NO;
+    record.fromLCOS = fromLCOS;
+    [self presentTaskWhenReady:record.view fromLCOS:fromLCOS attempt:0];
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Task: host foreground requested UUID=%@", uuid]];
+    return YES;
 }
 
 - (BOOL)closeTask:(UIView *)view {

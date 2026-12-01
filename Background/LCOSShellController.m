@@ -170,8 +170,8 @@
 }
 
 - (void)presentTask:(UIView *)task {
-    if (![self.tasks isTaskRunning:task]) {
-        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: task not running yet", self.name]];
+    if (![self.tasks isTaskRunning:task] || !task.superview) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: task not ready for activation", self.name]];
         return;
     }
     self.activeTask = task;
