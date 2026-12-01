@@ -2,9 +2,13 @@
 
 #import <Foundation/Foundation.h>
 
+/// Files the user manages alongside the host Documents/Tweaks directory.
 FOUNDATION_EXPORT NSString *LCOSDataRootDirectory(void);
 FOUNDATION_EXPORT NSString *LCOSDataRootErrorDescription(void);
 FOUNDATION_EXPORT NSString *LCOSDataFile(NSString *component);
+/// Private protocol state shared between LiveContainer and its Guest apps.
+FOUNDATION_EXPORT NSString *LCOSSharedStateRootDirectory(void);
+FOUNDATION_EXPORT NSString *LCOSSharedStateFile(NSString *component);
 FOUNDATION_EXPORT BOOL LCOSWritePropertyListAtomically(id object, NSString *path);
 FOUNDATION_EXPORT NSDictionary *LCOSReadPropertyListDictionary(NSString *path);
 FOUNDATION_EXPORT BOOL LCOSReadDesktopVisible(void);

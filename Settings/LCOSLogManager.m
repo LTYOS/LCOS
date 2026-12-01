@@ -48,7 +48,7 @@ static LCOSLogManager *_sharedInstance = nil;
         if (_pathsResolved) return;
         
         NSFileManager *fm = [NSFileManager defaultManager];
-        NSString *rootPath = LCOSDataRootDirectory();
+        NSString *rootPath = LCOSSharedStateRootDirectory();
         
         _runtimeLogPath = [rootPath stringByAppendingPathComponent:@"logs/runtime.json"];
         _runtimeOldPath = [_runtimeLogPath.stringByDeletingPathExtension stringByAppendingString:@".old.json"];
@@ -74,7 +74,7 @@ static LCOSLogManager *_sharedInstance = nil;
 - (NSString *)diagnosticDescription {
     @synchronized(self) {
         [self resolvePathsIfNeeded];
-        NSMutableString *text = [NSMutableString stringWithFormat:@"数据目录：%@\n日志文件：%@", LCOSDataRootDirectory() ?: @"不可用", self.runtimeLogPath ?: @"不可用"];
+        NSMutableString *text = [NSMutableString stringWithFormat:@"用户数据目录：%@\n共享状态目录：%@\n日志文件：%@", LCOSDataRootDirectory() ?: @"不可用", LCOSSharedStateRootDirectory() ?: @"不可用", self.runtimeLogPath ?: @"不可用"];
         NSString *rootError = LCOSDataRootErrorDescription();
         if (rootError.length || self.lastFailure.length) {
             [text appendFormat:@"\n诊断：%@", self.lastFailure.length ? self.lastFailure : rootError];
@@ -82,6 +82,69 @@ static LCOSLogManager *_sharedInstance = nil;
             [text appendString:@"\n诊断：日志尚未生成。"];
         }
         return text;
+    }
+}
+
+- (NSURL *)moveLogsToVisibleDirectory:(NSError **)error {
+    @synchronized(self) {
+        [self resolvePathsIfNeeded];
+        NSFileManager *fm = NSFileManager.defaultManager;
+        NSString *lockPath = [self.runtimeLogPath stringByAppendingString:@".lock"];
+        int descriptor = open(lockPath.fileSystemRepresentation, O_CREAT | O_RDWR | O_NOFOLLOW, 0600);
+        if (descriptor < 0) {
+            if (error) *error = [NSError errorWithDomain:@"LCOSLogManager" code:20 userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"日志锁文件创建失败：%s", strerror(errno)]}];
+            return nil;
+        }
+        if (flock(descriptor, LOCK_EX) != 0) {
+            close(descriptor);
+            if (error) *error = [NSError errorWithDomain:@"LCOSLogManager" code:21 userInfo:@{NSLocalizedDescriptionKey: @"日志文件加锁失败，请稍后重试。"}];
+            return nil;
+        }
+        NSURL *result = nil;
+        NSError *moveError = nil;
+        @try {
+            NSString *destinationDirectory = LCOSDataFile(@"logs/.keep").stringByDeletingLastPathComponent;
+            if (!destinationDirectory.length) {
+                moveError = [NSError errorWithDomain:@"LCOSLogManager" code:22 userInfo:@{NSLocalizedDescriptionKey: LCOSDataRootErrorDescription() ?: @"无法创建 Documents/LCOS/logs"}];
+            } else {
+                NSMutableArray<NSURL *> *moved = [NSMutableArray array];
+                NSMutableArray<NSDictionary *> *completed = [NSMutableArray array];
+                NSString *stamp = [NSString stringWithFormat:@"%.0f", NSDate.date.timeIntervalSince1970];
+                for (NSString *name in @[@"runtime.json", @"runtime.old.json"]) {
+                    NSString *source = [self.runtimeLogPath.stringByDeletingLastPathComponent stringByAppendingPathComponent:name];
+                    if (![fm fileExistsAtPath:source]) continue;
+                    NSString *target = [destinationDirectory stringByAppendingPathComponent:name];
+                    if ([fm fileExistsAtPath:target]) {
+                        NSString *uniqueName = [NSString stringWithFormat:@"%@-%@", stamp, name];
+                        target = [destinationDirectory stringByAppendingPathComponent:uniqueName];
+                    }
+                    NSError *itemError = nil;
+                    if (![fm moveItemAtPath:source toPath:target error:&itemError]) {
+                        moveError = itemError;
+                        for (NSDictionary *entry in completed.reverseObjectEnumerator) {
+                            [fm moveItemAtPath:entry[@"target"] toPath:entry[@"source"] error:nil];
+                        }
+                        break;
+                    }
+                    [completed addObject:@{@"source": source, @"target": target}];
+                    if (![name hasSuffix:@".lock"]) [moved addObject:[NSURL fileURLWithPath:target]];
+                }
+                if (!moveError) {
+                    if (moved.count == 0) {
+                        moveError = [NSError errorWithDomain:@"LCOSLogManager" code:23 userInfo:@{NSLocalizedDescriptionKey: @"当前没有可导出的日志文件。"}];
+                    } else {
+                        result = destinationDirectory.length ? [NSURL fileURLWithPath:destinationDirectory isDirectory:YES] : nil;
+                    }
+                }
+            }
+        } @catch (NSException *exception) {
+            moveError = [NSError errorWithDomain:@"LCOSLogManager" code:24 userInfo:@{NSLocalizedDescriptionKey: exception.reason ?: @"日志导出异常"}];
+        } @finally {
+            flock(descriptor, LOCK_UN);
+            close(descriptor);
+        }
+        if (!result && error) *error = moveError;
+        return result;
     }
 }
 

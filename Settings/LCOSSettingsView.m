@@ -20,15 +20,34 @@
 @implementation LCOSSettingsView
 
 - (instancetype)init { return [super initWithStyle:UITableViewStyleInsetGrouped]; }
+- (instancetype)initWithNibName:(NSString *)nibNameOrNil bundle:(NSBundle *)nibBundleOrNil {
+    return [self init];
+}
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"LCOS 设置";
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeAlways;
     self.tableView.backgroundColor = UIColor.systemGroupedBackgroundColor;
     self.tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
-    UIBarButtonItem *close = [[UIBarButtonItem alloc] initWithTitle:@"×" style:UIBarButtonItemStylePlain target:self action:@selector(closeSettings)];
-    close.accessibilityLabel = @"退出设置";
-    self.navigationItem.rightBarButtonItem = close;
+    UIButtonConfiguration *configuration = [UIButtonConfiguration plainButtonConfiguration];
+    configuration.title = @"×";
+    configuration.contentInsets = NSDirectionalEdgeInsetsZero;
+    configuration.background.backgroundColor = UIColor.tertiarySystemFillColor;
+    configuration.background.cornerRadius = 16;
+    configuration.titleTextAttributesTransformer = ^NSDictionary *(NSDictionary *attributes) {
+        NSMutableDictionary *updated = [attributes mutableCopy];
+        updated[NSFontAttributeName] = [UIFont systemFontOfSize:24 weight:UIFontWeightLight];
+        return updated;
+    };
+    UIButton *closeButton = [UIButton buttonWithConfiguration:configuration primaryAction:nil];
+    closeButton.translatesAutoresizingMaskIntoConstraints = NO;
+    closeButton.accessibilityLabel = @"退出设置";
+    [closeButton addTarget:self action:@selector(closeSettings) forControlEvents:UIControlEventTouchUpInside];
+    [NSLayoutConstraint activateConstraints:@[
+        [closeButton.widthAnchor constraintEqualToConstant:32],
+        [closeButton.heightAnchor constraintEqualToConstant:32]
+    ]];
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithCustomView:closeButton];
     self.updateStatusLabel = [[UILabel alloc] init];
     self.updateStatusLabel.text = [NSString stringWithFormat:@"当前版本：%@", LCOSUpdateManager.shared.currentVersion];
     [[LCOSLogManager sharedManager] forceLog:@"LCOS Settings viewDidLoad"];
@@ -53,7 +72,7 @@
     return footer;
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 3; }
-- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return section == 2 ? 2 : 1; }
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return section == 2 ? 3 : 1; }
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     return @[@"宿主交互", @"桌面", @"功能与维护"][section];
 }
@@ -81,10 +100,13 @@
     } else if (indexPath.row == 0) {
         cell.textLabel.text = @"开发者功能";
         cell.imageView.image = [UIImage systemImageNamed:@"hammer"];
-    } else {
+    } else if (indexPath.row == 1) {
         cell.textLabel.text = @"检查更新";
         cell.imageView.image = [UIImage systemImageNamed:@"arrow.triangle.2.circlepath"];
         cell.accessoryType = self.updateInProgress ? UITableViewCellAccessoryNone : UITableViewCellAccessoryDisclosureIndicator;
+    } else {
+        cell.textLabel.text = @"导出日志";
+        cell.imageView.image = [UIImage systemImageNamed:@"square.and.arrow.up"];
     }
     return cell;
 }
@@ -94,9 +116,23 @@
         [self.navigationController pushViewController:[[LCOSPersonalizationView alloc] init] animated:YES];
     } else if (indexPath.section == 2 && indexPath.row == 0) {
         [self.navigationController pushViewController:[[LCOSDeveloperSettingsView alloc] init] animated:YES];
-    } else if (indexPath.section == 2) {
+    } else if (indexPath.section == 2 && indexPath.row == 1) {
         [self checkForUpdates];
+    } else if (indexPath.section == 2) {
+        [self exportLogs];
     }
+}
+- (void)exportLogs {
+    NSError *error = nil;
+    NSURL *directory = [[LCOSLogManager sharedManager] moveLogsToVisibleDirectory:&error];
+    if (!directory) {
+        [self presentAlert:@"日志导出失败" message:error.localizedDescription ?: @"未能移动日志，请查看路径诊断。"];
+        return;
+    }
+    UIActivityViewController *activity = [[UIActivityViewController alloc] initWithActivityItems:@[directory] applicationActivities:nil];
+    activity.popoverPresentationController.sourceView = self.tableView;
+    activity.popoverPresentationController.sourceRect = [self.tableView rectForRowAtIndexPath:[NSIndexPath indexPathForRow:2 inSection:2]];
+    [self presentViewController:activity animated:YES completion:nil];
 }
 - (void)closeSettings {
     [self.navigationController dismissViewControllerAnimated:YES completion:nil];
