@@ -13,7 +13,14 @@
     if (![app prepareLaunch]) return;
     NSString *uuid = app.containerFolderName;
     BOOL fromLCOS = app.launchFromLCOSDesktop;
-    if (uuid.length > 0 && [[LCOSTaskRegistry shared] activateTaskWithUUID:uuid fromLCOS:fromLCOS]) {
+    BOOL multitask = [self shouldUseMultitask:app];
+    BOOL shouldTrackVirtualLaunch = multitask && fromLCOS;
+    if (uuid.length > 0 && [[LCOSTaskRegistry shared] hasRunningTaskWithUUID:uuid] && multitask) {
+        if ([[LCOSTaskRegistry shared] activateTaskWithUUID:uuid fromLCOS:fromLCOS]) {
+            [app finishLaunch];
+            return;
+        }
+        [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: existing task foreground unavailable, retaining real task"];
         [app finishLaunch];
         return;
     }
@@ -21,7 +28,7 @@
     NSURLComponents *components = [NSURLComponents componentsWithURL:app.launchURL resolvingAgainstBaseURL:NO];
     components.scheme = [self hostURLScheme];
     NSURL *url = components.URL;
-    if (!url || !LCOSRecordLaunchRequest(uuid, fromLCOS)) {
+    if (!url || (shouldTrackVirtualLaunch && !LCOSRecordLaunchRequest(uuid, fromLCOS))) {
         [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: invalid URL or shared state write failed"];
         [app finishLaunch];
         return;
@@ -34,14 +41,16 @@
     [UIApplication.sharedApplication openURL:url options:@{} completionHandler:^(BOOL success) {
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Launch: deep link accepted=%d", success]];
         if (success) {
-            if (app.launchFromLCOSDesktop && ![self shouldUseMultitask:app]) {
+            if (app.launchFromLCOSDesktop && !multitask) {
                 LCOSMarkStandardGuestSession();
                 [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: host selected standard mode; session persisted"];
             }
-            [self watchLaunchCompletion:app uuid:uuid url:url attempt:0];
+            if (shouldTrackVirtualLaunch) [self watchLaunchCompletion:app uuid:uuid url:url attempt:0];
+            else [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: host accepted first container creation"];
             return;
         }
-        [self launchWithVerifiedFallback:app uuid:uuid url:url];
+        if (!multitask && app.launchFromLCOSDesktop) LCOSMarkStandardGuestSession();
+        [self launchWithVerifiedFallback:app uuid:uuid url:url multitask:multitask];
     }];
 }
 
@@ -61,12 +70,18 @@
     return [NSUserDefaults.standardUserDefaults boolForKey:@"LCLaunchInMultitaskMode"];
 }
 
-+ (void)launchWithVerifiedFallback:(LCOSAppModel *)app uuid:(NSString *)uuid url:(NSURL *)url {
++ (void)launchWithVerifiedFallback:(LCOSAppModel *)app uuid:(NSString *)uuid url:(NSURL *)url multitask:(BOOL)multitask {
+    if (multitask && uuid.length == 0) {
+        [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: no pre-existing UUID; private multitask fallback skipped"];
+        LCOSClearLaunchRequest();
+        [app finishLaunch];
+        return;
+    }
     NSUserDefaults *defaults = [self hostDefaults];
     [defaults setBool:NO forKey:@"LCOpenSideStore"];
     [defaults removeObjectForKey:@"launchAppUrlScheme"];
     [defaults synchronize];
-    if ([self shouldUseMultitask:app] && uuid.length) {
+    if (multitask && uuid.length) {
         Class utils = NSClassFromString(@"LCUtils");
         SEL selector = @selector(launchMultitaskGuestApp:completionHandler:);
         if ([utils respondsToSelector:selector]) {
@@ -120,25 +135,18 @@
 
 + (void)watchLaunchCompletion:(LCOSAppModel *)app uuid:(NSString *)uuid url:(NSURL *)url attempt:(NSUInteger)attempt {
     if ([self hostIsUsingMultitaskContainer:uuid]) {
-        [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: host confirmed multitask container"];
-        LCOSClearStandardGuestSession();
+        [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: host confirmed multitask container; source retained for callback"];
+        [app finishLaunch];
+        return;
+    }
+    if ([[LCOSTaskRegistry shared] hasRunningTaskWithUUID:uuid]) {
+        [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: real task registered; retaining LCOS source until callback"];
         [app finishLaunch];
         return;
     }
     if (attempt >= 30) {
-        BOOL hostBusy = LCOSCore.sharedInstance.overlayWindow.rootViewController.presentedViewController != nil;
-        BOOL nativeLaunching = [NSUserDefaults.standardUserDefaults stringForKey:@"selected"].length > 0;
-        if (hostBusy || nativeLaunching) {
-            LCOSRecordLaunchRequest(uuid, YES);
-            [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: host still signing or preparing; retaining request"];
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                [self watchLaunchCompletion:app uuid:uuid url:url attempt:attempt];
-            });
-            return;
-        }
-        [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: no real host task confirmation after 15 seconds"];
-        LCOSClearLaunchRequest();
-        [self launchWithVerifiedFallback:app uuid:uuid url:url];
+        [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: no real host task confirmation after 15 seconds; host launch retained"];
+        [app finishLaunch];
         return;
     }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{

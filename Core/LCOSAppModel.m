@@ -94,60 +94,16 @@ static NSString *const kLCOSAppsDirectory = @"Applications";
     return components.URL;
 }
 
-- (BOOL)ensureContainerIfNeeded {
-    if (_containerFolderName.length > 0) return YES;
-    Class containerClass = NSClassFromString(@"LCContainer");
-    SEL initSelector = NSSelectorFromString(@"initWithFolderName:name:isShared:");
-    SEL makeSelector = NSSelectorFromString(@"makeLCContainerInfoPlistWithAppIdentifier:keychainGroupId:");
-    if (![containerClass instancesRespondToSelector:initSelector] ||
-        ![containerClass instancesRespondToSelector:makeSelector]) return NO;
-
-    Class appInfoClass = NSClassFromString(@"LCAppInfo");
-    SEL setContainersSelector = NSSelectorFromString(@"setContainers:");
-    SEL setDataUUIDSelector = NSSelectorFromString(@"setDataUUID:");
-    if (![appInfoClass instancesRespondToSelector:setContainersSelector] ||
-        ![appInfoClass instancesRespondToSelector:setDataUUIDSelector]) return NO;
-
-    NSString *uuid = NSUUID.UUID.UUIDString;
-    id container = ((id (*)(id, SEL))objc_msgSend)(containerClass, @selector(alloc));
-    container = ((id (*)(id, SEL, NSString *, NSString *, BOOL))objc_msgSend)(container,
-        initSelector, uuid, uuid, NO);
-    if (!container) return NO;
-
-    id appInfo = ((id (*)(id, SEL))objc_msgSend)(appInfoClass, @selector(alloc));
-    appInfo = ((id (*)(id, SEL, NSString *))objc_msgSend)(appInfo, @selector(initWithBundlePath:), _bundlePath);
-    if (!appInfo) return NO;
-
-    // Match LCAppModel.runApp with checked selectors, never Swift KVC.
-    ((void (*)(id, SEL, NSArray *))objc_msgSend)(appInfo, setContainersSelector, @[container]);
-    ((void (*)(id, SEL, NSString *, NSInteger))objc_msgSend)(container,
-        makeSelector, _bundleIdentifier, 0);
-    ((void (*)(id, SEL, NSString *))objc_msgSend)(appInfo, setDataUUIDSelector, uuid);
-
-    NSString *plistPath = [_bundlePath stringByAppendingPathComponent:@"LCAppInfo.plist"];
-    NSDictionary *savedInfo = [NSDictionary dictionaryWithContentsOfFile:plistPath];
-    if (![savedInfo[@"LCDataUUID"] isEqualToString:uuid]) {
-        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"LCOSAppModel: container save failed for %@", _displayName]];
-        return NO;
-    }
-    _containerFolderName = uuid;
-    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOSAppModel: initialized container %@ for %@", uuid, _displayName]];
-    return YES;
-}
-
 - (BOOL)prepareLaunch {
     if (_isLaunching) return NO;
     _isLaunching = YES;
     self.launchFromLCOSDesktop = [NSUserDefaults.standardUserDefaults boolForKey:@"LCOSLaunchFromDesktop"];
     [NSUserDefaults.standardUserDefaults removeObjectForKey:@"LCOSLaunchFromDesktop"];
-    if (![self ensureContainerIfNeeded]) {
-        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOSAppModel: no verified container for %@", _displayName]];
-        _isLaunching = NO;
-        return NO;
-    }
-    return YES;
+    // The host's LCAppModel.runApp owns first-time container creation. Do not
+    // require a pre-existing UUID or assemble a second LCContainer here.
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Launch: request bundle=%@ UUID=%@", self.bundlePath.lastPathComponent, self.containerFolderName ?: @"host-will-create"]];
+    return self.bundlePath.length > 0;
 }
 
 - (void)finishLaunch {

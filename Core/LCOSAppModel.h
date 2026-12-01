@@ -17,7 +17,6 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) BOOL launchFromLCOSDesktop;
 
 - (instancetype)initWithBundlePath:(NSString *)bundlePath NS_DESIGNATED_INITIALIZER;
-- (BOOL)ensureContainerIfNeeded;
 - (BOOL)prepareLaunch;
 - (void)finishLaunch;
 - (nullable NSURL *)launchURL;

@@ -181,7 +181,6 @@ static void LCOSAppDidExit(id self, SEL _cmd, id scene) {
             [[LCOSLogManager sharedManager] forceLog:@"LCOS Task: UUID temporarily unavailable"];
         }
     }
-    [self activateTask:view fromLCOS:fromLCOS];
     [self presentTaskWhenReady:view fromLCOS:fromLCOS attempt:0];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"LCOS Task: verified %@ controller=%@ UUID=%@ in %@", view.class, [controller class],
@@ -201,17 +200,22 @@ static void LCOSAppDidExit(id self, SEL _cmd, id scene) {
     id shell = ((id (*)(id, SEL))objc_msgSend)(shared, NSSelectorFromString(shellName));
     if (![shell respondsToSelector:@selector(presentTask:)]) return;
     NSValue *key = [self pendingKeyForTask:view];
-    if ([self isRunning:view]) {
+    if ([self isRunning:view] && view.superview) {
         [self.pendingPresentations removeObjectForKey:key];
         ((void (*)(id, SEL, UIView *))objc_msgSend)(shell, @selector(presentTask:), view);
         return;
     }
+    if (self.pendingPresentations[key]) return;
+    if (attempt == 0 || attempt == 10 || attempt >= 30) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Task: awaiting ready running=%d attached=%d shell=%@",
+            [self isRunning:view], view.superview != nil, fromLCOS ? @"LCOSShell" : @"NativeShell"]];
+    }
     if (attempt >= 30) {
         [self.pendingPresentations removeObjectForKey:key];
-        [[LCOSLogManager sharedManager] forceLog:@"LCOS Task: app did not reach running state"];
+        [[LCOSLogManager sharedManager] forceLog:@"LCOS Task: real task not ready for shell activation"];
         return;
     }
-    if (self.pendingPresentations[key]) return;
     self.pendingPresentations[key] = @YES;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         [self.pendingPresentations removeObjectForKey:key];

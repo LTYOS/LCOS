@@ -75,7 +75,6 @@
             CGPoint localPoint = [launcherView convertPoint:point fromView:self];
             if (CGRectContainsPoint(launcherView.bounds, localPoint)) {
                 UIView *target = [launcherView hitTest:localPoint withEvent:event];
-                [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS PassThroughWindow: launcher owns touch target=%@", target.class]];
                 return target ?: launcherView;
             }
         }
@@ -97,7 +96,6 @@
     }
     
     // 4. All other touches pass through to LiveContainer
-    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS PassThroughWindow: hitTest -> nil (passthrough, point=%@)", NSStringFromCGPoint(point)]];
     return nil;
 }
 @end
