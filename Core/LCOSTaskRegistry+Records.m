@@ -2,10 +2,6 @@
 #import "LCOSLogManager.h"
 #import <objc/message.h>
 
-static Class LCOSDockManagerClass(void) {
-    return NSClassFromString(@"MultitaskDockManager") ?: NSClassFromString(@"LiveContainerSwiftUI.MultitaskDockManager");
-}
-
 @interface UIViewController (LCOSTaskLifecycle)
 - (BOOL)isAppTerminationRequested;
 - (id)appSceneVC;
@@ -54,6 +50,7 @@ static Class LCOSDockManagerClass(void) {
     LCOSTaskRecord *record = [self recordForTask:view];
     if (record) [self.records removeObject:record];
     [self.pendingPresentations removeObjectForKey:[self pendingKeyForTask:view]];
+    [self.readyPresenters removeObject:[self pendingKeyForTask:view]];
     if (self.activeNativeTask == view) self.activeNativeTask = nil;
     if (self.activeLCOSTask == view) self.activeLCOSTask = nil;
     [[LCOSLogManager sharedManager] forceLog:@"LCOS Task: task removed"];
@@ -103,23 +100,22 @@ static Class LCOSDockManagerClass(void) {
 }
 
 - (BOOL)activateTaskWithUUID:(NSString *)uuid fromLCOS:(BOOL)fromLCOS {
-    if (![uuid isKindOfClass:NSString.class]) return NO;
+    if (![uuid isKindOfClass:NSString.class] || !uuid.length) return NO;
     LCOSTaskRecord *record = nil;
     for (LCOSTaskRecord *candidate in self.records) {
         if ([candidate.uuid isEqualToString:uuid] && candidate.view) { record = candidate; break; }
     }
-    if (!record) return NO;
-    Class dock = LCOSDockManagerClass();
-    SEL sharedSelector = NSSelectorFromString(@"shared");
-    SEL frontSelector = NSSelectorFromString(@"bringMultitaskViewToFrontWithUuid:");
-    if (![dock respondsToSelector:sharedSelector] || ![dock instancesRespondToSelector:frontSelector]) return NO;
-    id manager = ((id (*)(id, SEL))objc_msgSend)(dock, sharedSelector);
-    BOOL accepted = manager && ((BOOL (*)(id, SEL, NSString *))objc_msgSend)(manager, frontSelector, uuid);
-    if (!accepted) return NO;
+    if (!record || ![self isRunning:record.view] || !record.view.superview) return NO;
+    // The host's Swift bringMultitaskViewToFront method is not Objective-C
+    // exposed. Reuse the verified real view instead of guessing a selector,
+    // creating another task, or changing the host's window ordering.
     record.fromLCOS = fromLCOS;
-    [self presentTaskWhenReady:record.view fromLCOS:fromLCOS attempt:0];
-    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Task: host foreground requested UUID=%@", uuid]];
-    return YES;
+    [record.view.superview bringSubviewToFront:record.view];
+    [self presentTaskWhenReady:record.view fromLCOS:fromLCOS];
+    BOOL activated = [self activeTaskFromLCOS:fromLCOS] == record.view;
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Task: real view foreground UUID=%@ activated=%d", uuid, activated]];
+    return activated;
 }
 
 - (BOOL)closeTask:(UIView *)view {

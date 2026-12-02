@@ -29,10 +29,15 @@
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeAlways;
     self.tableView.backgroundColor = UIColor.systemGroupedBackgroundColor;
     self.tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
-    UIButton *closeButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButton *closeButton = [UIButton buttonWithType:UIButtonTypeCustom];
     [closeButton setTitle:@"×" forState:UIControlStateNormal];
+    [closeButton setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    closeButton.tintColor = UIColor.whiteColor;
     closeButton.titleLabel.font = [UIFont systemFontOfSize:24 weight:UIFontWeightLight];
-    closeButton.backgroundColor = UIColor.tertiarySystemFillColor;
+    closeButton.backgroundColor = [UIColor colorWithWhite:0.35 alpha:0.85];
+    if (@available(iOS 26.0, *)) {
+        closeButton.preferredBehavioralStyle = UIBehavioralStylePad;
+    }
     closeButton.layer.cornerRadius = 16;
     closeButton.layer.masksToBounds = YES;
     closeButton.translatesAutoresizingMaskIntoConstraints = NO;
@@ -42,7 +47,9 @@
         [closeButton.widthAnchor constraintEqualToConstant:32],
         [closeButton.heightAnchor constraintEqualToConstant:32]
     ]];
-    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithCustomView:closeButton];
+    UIBarButtonItem *closeItem = [[UIBarButtonItem alloc] initWithCustomView:closeButton];
+    if (@available(iOS 26.0, *)) closeItem.hidesSharedBackground = YES;
+    self.navigationItem.rightBarButtonItem = closeItem;
     self.updateStatusLabel = [[UILabel alloc] init];
     self.updateStatusLabel.text = [NSString stringWithFormat:@"当前版本：%@", LCOSUpdateManager.shared.currentVersion];
     [[LCOSLogManager sharedManager] forceLog:@"LCOS Settings viewDidLoad"];

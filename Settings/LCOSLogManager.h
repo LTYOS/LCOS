@@ -16,8 +16,6 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable NSURL *)moveLogsToVisibleDirectory:(NSError **)error;
 + (void)clearLogs;
 + (NSData *)exportLogsAsJSON;
-/// The host Tweaks directory adjacent to the LCOS log directory, when available.
-- (nullable NSString *)siblingTweaksDirectory;
 
 @end
 

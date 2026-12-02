@@ -120,28 +120,11 @@ NSString *const kLCOSUpdateErrorDomain = @"LCOSUpdateError";
         if (!standard.length || [paths containsObject:standard]) return;
         [paths addObject:standard];
     };
-    const char *value = getenv("LC_GLOBAL_TWEAKS_FOLDER");
-    if (value) add([NSFileManager.defaultManager stringWithFileSystemRepresentation:value length:strlen(value)]);
-    // Keep the verified installed module as the first candidate. A global
-    // folder may differ from the log-derived host location in Guest apps.
-    NSString *sibling = [[LCOSLogManager sharedManager] siblingTweaksDirectory];
-    add(sibling);
-    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Update: log-derived Tweaks candidate %@", sibling ?: @"(unavailable)"]];
-    @try {
-        Class shared = NSClassFromString(@"LCSharedUtils");
-        SEL groupSelector = NSSelectorFromString(@"appGroupPath");
-        if ([shared respondsToSelector:groupSelector]) {
-            id group = ((id (*)(id, SEL))objc_msgSend)(shared, groupSelector);
-            if ([group isKindOfClass:NSURL.class]) add([[group path] stringByAppendingPathComponent:@"LiveContainer/Tweaks"]);
-            else if ([group isKindOfClass:NSString.class]) add([group stringByAppendingPathComponent:@"LiveContainer/Tweaks"]);
-        }
-    } @catch (NSException *exception) {
-        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Update: App Group path unavailable: %@", exception.name]];
-    }
     const char *home = getenv("LC_HOME_PATH");
     if (home) add([[NSFileManager.defaultManager stringWithFileSystemRepresentation:home length:strlen(home)] stringByAppendingPathComponent:@"Documents/Tweaks"]);
-    NSString *documents = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-    add([documents stringByAppendingPathComponent:@"Tweaks"]);
+    // The installed host module is loaded from LC_HOME_PATH/Documents/Tweaks.
+    // Never derive that path from App Group logs: their sibling Tweaks is a
+    // different shared-guest location, not the module to update.
     return paths;
 }
 
@@ -153,29 +136,32 @@ NSString *const kLCOSUpdateErrorDomain = @"LCOSUpdateError";
 
 - (BOOL)validPluginDirectory:(NSString *)directory error:(NSError **)error {
     NSFileManager *fm = NSFileManager.defaultManager;
-    NSString *failure = nil;
+    NSMutableArray<NSString *> *failures = [NSMutableArray array];
     for (NSString *candidate in [self pluginDirectoryCandidates]) {
         if (directory.length && ![candidate isEqualToString:directory]) continue;
+        NSString *failure = nil;
         BOOL isDirectory = NO;
         if (![fm fileExistsAtPath:candidate isDirectory:&isDirectory] || !isDirectory) {
-            failure = [NSString stringWithFormat:@"插件目录不存在：%@", candidate];
-            continue;
+            failure = @"插件目录不存在";
+        } else {
+            NSString *target = [candidate stringByAppendingPathComponent:@"LCOS.dylib"];
+            if (![fm fileExistsAtPath:target isDirectory:&isDirectory] || isDirectory) {
+                failure = @"目录内没有 LCOS.dylib";
+            } else if (![fm isWritableFileAtPath:candidate] || ![fm isWritableFileAtPath:target]) {
+                failure = @"插件目录或 LCOS.dylib 不可写";
+            }
         }
-        NSString *target = [candidate stringByAppendingPathComponent:@"LCOS.dylib"];
-        if (![fm fileExistsAtPath:target isDirectory:&isDirectory] || isDirectory) {
-            failure = [NSString stringWithFormat:@"插件目录内没有 LCOS.dylib：%@", candidate];
-            continue;
-        }
-        if (![fm isWritableFileAtPath:candidate] || ![fm isWritableFileAtPath:target]) {
-            failure = [NSString stringWithFormat:@"插件目录或 LCOS.dylib 不可写：%@", candidate];
+        if (failure) {
+            [failures addObject:[NSString stringWithFormat:@"%@：%@", candidate, failure]];
             continue;
         }
         self.resolvedPluginDirectory = candidate;
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Update: verified host tweaks directory %@", candidate]];
         return YES;
     }
-    if (error) *error = [self error:9 description:[NSString stringWithFormat:@"%@，已停止更新，旧版本未覆盖。请确认 LCOS.dylib 位于与 LCOS 日志文件夹同级的 Tweaks 内", failure ?: @"未找到已安装的 LCOS.dylib"]];
-    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Update: no verified Tweaks directory: %@", failure ?: @"no candidates"]];
+    NSString *reason = failures.count ? [failures componentsJoinedByString:@"\n"] : @"未找到已安装的 LCOS.dylib";
+    if (error) *error = [self error:9 description:[NSString stringWithFormat:@"%@\n已停止更新，旧版本未覆盖。请确认 LCOS.dylib 位于 LiveContainer 的 Documents/Tweaks 内", reason]];
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Update: no verified Tweaks directory: %@", reason]];
     return NO;
 }
 

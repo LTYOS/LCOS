@@ -12,6 +12,10 @@ static void (*orig_appDidExit)(id, SEL, id);
 static void LCOSAddRunningApp(id self, SEL _cmd, NSString *name, NSString *uuid, UIView *view);
 static void LCOSRemoveRunningApp(id self, SEL _cmd, NSString *uuid);
 static void LCOSAppDidExit(id self, SEL _cmd, id scene);
+static void (*orig_appDidInitialize)(id, SEL, id, NSError *);
+static void (*orig_presenterReady)(id, SEL);
+static void LCOSAppDidInitialize(id self, SEL _cmd, id scene, NSError *error);
+static void LCOSPresenterReady(id self, SEL _cmd);
 
 @implementation LCOSTaskRegistry
 
@@ -27,6 +31,7 @@ static void LCOSAppDidExit(id self, SEL _cmd, id scene);
     if (self) {
         _records = [NSMutableArray array];
         _pendingPresentations = [NSMutableDictionary dictionary];
+        _readyPresenters = [NSMutableSet set];
         [self installHooksIfPossible];
     }
     return self;
@@ -46,33 +51,43 @@ static Class LCOSSwiftClass(NSString *name) {
         return;
     }
     @try {
+        Class decorated = LCOSSwiftClass(@"DecoratedAppSceneViewController");
+        Class scene = LCOSSwiftClass(@"AppSceneViewController");
+        if (!decorated || !scene) {
+            [[LCOSLogManager sharedManager] forceLog:@"LCOS Task: lifecycle classes unavailable; hooks not installed"];
+            return;
+        }
         Method add = class_getInstanceMethod(dock, @selector(addRunningApp:appUUID:view:));
         Method remove = class_getInstanceMethod(dock, @selector(removeRunningApp:));
-        if (add) {
-            NSMethodSignature *signature = [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(add)];
-            if (signature.numberOfArguments == 5 && signature.methodReturnType[0] == 'v') {
-                orig_addRunningApp = (void *)method_getImplementation(add);
-                method_setImplementation(add, (IMP)LCOSAddRunningApp);
-            }
-        }
-        if (remove) {
-            NSMethodSignature *signature = [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(remove)];
-            if (signature.numberOfArguments == 3 && signature.methodReturnType[0] == 'v') {
-                orig_removeRunningApp = (void *)method_getImplementation(remove);
-                method_setImplementation(remove, (IMP)LCOSRemoveRunningApp);
-            }
-        }
-        Class decorated = LCOSSwiftClass(@"DecoratedAppSceneViewController");
         Method exit = class_getInstanceMethod(decorated, @selector(appSceneVCAppDidExit:));
-        if (exit) {
-            NSMethodSignature *signature = [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(exit)];
-            if (signature.numberOfArguments == 3 && signature.methodReturnType[0] == 'v') {
-                orig_appDidExit = (void *)method_getImplementation(exit);
-                method_setImplementation(exit, (IMP)LCOSAppDidExit);
+        Method initialized = class_getInstanceMethod(decorated, @selector(appSceneVC:didInitializeWithError:));
+        Method presenter = class_getInstanceMethod(scene, @selector(setUpAppPresenter));
+        BOOL compatible = add && remove && exit && initialized && presenter &&
+            ![LCOSTaskRegistry instancesRespondToSelector:@selector(lcosTaskRegistryLifecycleMarker)];
+        if (!compatible) {
+            [[LCOSLogManager sharedManager] forceLog:@"LCOS Task: lifecycle interfaces unavailable; hooks not installed"];
+            return;
+        }
+        struct { Method method; IMP replacement; IMP *original; NSInteger arguments; } hooks[] = {
+            { add, (IMP)LCOSAddRunningApp, (IMP *)&orig_addRunningApp, 5 },
+            { remove, (IMP)LCOSRemoveRunningApp, (IMP *)&orig_removeRunningApp, 3 },
+            { exit, (IMP)LCOSAppDidExit, (IMP *)&orig_appDidExit, 3 },
+            { initialized, (IMP)LCOSAppDidInitialize, (IMP *)&orig_appDidInitialize, 4 },
+            { presenter, (IMP)LCOSPresenterReady, (IMP *)&orig_presenterReady, 2 },
+        };
+        for (NSUInteger index = 0; index < sizeof(hooks) / sizeof(hooks[0]); index++) {
+            NSMethodSignature *signature = [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(hooks[index].method)];
+            if (signature.numberOfArguments != hooks[index].arguments || signature.methodReturnType[0] != 'v') {
+                [[LCOSLogManager sharedManager] forceLog:@"LCOS Task: lifecycle signature mismatch; hooks not installed"];
+                return;
             }
+        }
+        for (NSUInteger index = 0; index < sizeof(hooks) / sizeof(hooks[0]); index++) {
+            *hooks[index].original = method_getImplementation(hooks[index].method);
+            method_setImplementation(hooks[index].method, hooks[index].replacement);
         }
         self.hooksInstalled = YES;
-        [[LCOSLogManager sharedManager] forceLog:@"LCOS Task: verified runtime hooks installed"];
+        [[LCOSLogManager sharedManager] forceLog:@"LCOS Task: verified lifecycle hooks installed"];
     } @catch (NSException *exception) {
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Task: hook setup skipped: %@", exception.name]];
     }
@@ -84,6 +99,7 @@ static void LCOSAddRunningApp(id self, SEL _cmd, NSString *name, NSString *uuid,
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Task: host callback %@", view.class]];
     Class core = NSClassFromString(@"LCOSCore");
     id shared = ((id (*)(id, SEL))objc_msgSend)(core, @selector(sharedInstance));
+    if (![shared isKindOfClass:core]) return;
     BOOL sharedSource = LCOSConsumeLaunchSource(uuid).boolValue;
     if (!sharedSource && LCOSPeekLaunchRequest(uuid)) LCOSRecordLaunchRequest(uuid, YES);
     BOOL fromLCOS = sharedSource || LCOSPeekLaunchRequest(uuid);
@@ -99,10 +115,22 @@ static void LCOSRemoveRunningApp(id self, SEL _cmd, NSString *uuid) {
 }
 
 static void LCOSAppDidExit(id self, SEL _cmd, id scene) {
-    // This callback is the verified lifecycle exit, unlike a missing private
-    // view delegate during a transition.
     [[LCOSTaskRegistry shared] unregisterTaskWithController:self];
     if (orig_appDidExit) orig_appDidExit(self, _cmd, scene);
+}
+
+static void LCOSAppDidInitialize(id self, SEL _cmd, id scene, NSError *error) {
+    if (orig_appDidInitialize) orig_appDidInitialize(self, _cmd, scene, error);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[LCOSTaskRegistry shared] taskDidFinishInitialization:self error:error];
+    });
+}
+
+static void LCOSPresenterReady(id self, SEL _cmd) {
+    if (orig_presenterReady) orig_presenterReady(self, _cmd);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[LCOSTaskRegistry shared] taskPresenterDidBecomeReady:self];
+    });
 }
 
 - (id)controllerForTask:(UIView *)view {
@@ -181,47 +209,83 @@ static void LCOSAppDidExit(id self, SEL _cmd, id scene) {
             [[LCOSLogManager sharedManager] forceLog:@"LCOS Task: UUID temporarily unavailable"];
         }
     }
-    [self presentTaskWhenReady:view fromLCOS:fromLCOS attempt:0];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"LCOS Task: verified %@ controller=%@ UUID=%@ in %@", view.class, [controller class],
         existing.uuid ?: @"pending", fromLCOS ? @"LCOSShell" : @"NativeShell"]];
+    [self registerTask:view fromLCOS:fromLCOS lifecycleReady:NO];
     return YES;
+}
+
+- (void)registerTask:(UIView *)view fromLCOS:(BOOL)fromLCOS lifecycleReady:(BOOL)lifecycleReady {
+    LCOSTaskRecord *record = [self recordForTask:view];
+    if (!record) return;
+    record.fromLCOS = fromLCOS;
+    NSValue *key = [self pendingKeyForTask:view];
+    if (lifecycleReady) self.pendingPresentations[key] = @YES;
+    [self presentTaskIfReady:view];
+}
+
+- (BOOL)hasLifecycleRegistration:(UIView *)view {
+    return self.pendingPresentations[[self pendingKeyForTask:view]].boolValue;
+}
+
+- (void)taskDidFinishInitialization:(UIViewController *)controller error:(NSError *)error {
+    for (LCOSTaskRecord *record in [self.records copy]) {
+        if (record.controller != controller) continue;
+        if (error) {
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"LCOS Task: host initialization failed UUID=%@ error=%@",
+                record.uuid ?: @"pending", error.localizedDescription ?: @"unknown"]];
+            [self.pendingPresentations removeObjectForKey:[self pendingKeyForTask:record.view]];
+            if (record.fromLCOS && record.uuid.length) {
+                LCOSClearLaunchRequest();
+                [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: real host task initialization failed; source request cleared"];
+            }
+            continue;
+        }
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Task: host initialization ready UUID=%@ running=%d",
+            record.uuid ?: @"pending", [self isRunning:record.view]]];
+        [self registerTask:record.view fromLCOS:record.fromLCOS lifecycleReady:YES];
+        return;
+    }
+}
+
+- (void)taskPresenterDidBecomeReady:(id)scene {
+    for (LCOSTaskRecord *record in [self.records copy]) {
+        if ([self sceneForRecord:record] != scene) continue;
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Task: presenter ready UUID=%@", record.uuid ?: @"pending"]];
+        [self.readyPresenters addObject:[self pendingKeyForTask:record.view]];
+        [self presentTaskIfReady:record.view];
+        return;
+    }
+}
+
+- (void)presentTaskWhenReady:(UIView *)view fromLCOS:(BOOL)fromLCOS {
+    [self registerTask:view fromLCOS:fromLCOS lifecycleReady:NO];
+    LCOSTaskRecord *record = [self recordForTask:view];
+    if (record && [self isRunning:view] && view.superview) [self presentTaskIfReady:view];
+}
+
+- (void)presentTaskIfReady:(UIView *)view {
+    LCOSTaskRecord *record = [self recordForTask:view];
+    if (!record || ![self hasLifecycleRegistration:view] || ![self.readyPresenters containsObject:[self pendingKeyForTask:view]]) return;
+    Class core = NSClassFromString(@"LCOSCore");
+    id shared = ((id (*)(id, SEL))objc_msgSend)(core, @selector(sharedInstance));
+    if (!core || ![shared isKindOfClass:core]) return;
+    NSString *shellName = record.fromLCOS ? @"lcosShell" : @"nativeShell";
+    id shell = ((id (*)(id, SEL))objc_msgSend)(shared, NSSelectorFromString(shellName));
+    if (![shell respondsToSelector:@selector(presentTask:)]) return;
+    if (![self isRunning:view] || !view.superview) return;
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Task: activating verified task UUID=%@ shell=%@",
+        record.uuid ?: @"pending", record.fromLCOS ? @"LCOSShell" : @"NativeShell"]];
+    ((void (*)(id, SEL, UIView *))objc_msgSend)(shell, @selector(presentTask:), view);
 }
 
 - (NSValue *)pendingKeyForTask:(UIView *)view {
     return [NSValue valueWithNonretainedObject:view];
-}
-
-- (void)presentTaskWhenReady:(UIView *)view fromLCOS:(BOOL)fromLCOS attempt:(NSUInteger)attempt {
-    if (![self recordForTask:view]) return;
-    Class core = NSClassFromString(@"LCOSCore");
-    id shared = ((id (*)(id, SEL))objc_msgSend)(core, @selector(sharedInstance));
-    NSString *shellName = fromLCOS ? @"lcosShell" : @"nativeShell";
-    id shell = ((id (*)(id, SEL))objc_msgSend)(shared, NSSelectorFromString(shellName));
-    if (![shell respondsToSelector:@selector(presentTask:)]) return;
-    NSValue *key = [self pendingKeyForTask:view];
-    if ([self isRunning:view] && view.superview) {
-        [self.pendingPresentations removeObjectForKey:key];
-        ((void (*)(id, SEL, UIView *))objc_msgSend)(shell, @selector(presentTask:), view);
-        return;
-    }
-    if (self.pendingPresentations[key]) return;
-    if (attempt == 0 || attempt == 10 || attempt >= 30) {
-        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"LCOS Task: awaiting ready running=%d attached=%d shell=%@",
-            [self isRunning:view], view.superview != nil, fromLCOS ? @"LCOSShell" : @"NativeShell"]];
-    }
-    if (attempt >= 30) {
-        [self.pendingPresentations removeObjectForKey:key];
-        [[LCOSLogManager sharedManager] forceLog:@"LCOS Task: real task not ready for shell activation"];
-        return;
-    }
-    self.pendingPresentations[key] = @YES;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [self.pendingPresentations removeObjectForKey:key];
-        if (![self recordForTask:view]) return;
-        [self presentTaskWhenReady:view fromLCOS:fromLCOS attempt:attempt + 1];
-    });
 }
 
 
