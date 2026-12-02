@@ -9,8 +9,12 @@
 @property (nonatomic, weak) UIView *activeLCOSTask;
 @property (nonatomic, assign) BOOL hooksInstalled;
 @property (nonatomic, strong) NSMutableDictionary<NSValue *, NSNumber *> *pendingPresentations;
+@property (nonatomic, strong) NSMutableSet<NSValue *> *readyPresenters;
 - (LCOSTaskRecord *)recordForTask:(UIView *)view;
 - (BOOL)isRunning:(UIView *)view;
-- (void)presentTaskWhenReady:(UIView *)view fromLCOS:(BOOL)fromLCOS attempt:(NSUInteger)attempt;
+- (void)presentTaskWhenReady:(UIView *)view fromLCOS:(BOOL)fromLCOS;
+- (void)presentTaskIfReady:(UIView *)view;
+- (BOOL)hasLifecycleRegistration:(UIView *)view;
+- (void)registerTask:(UIView *)view fromLCOS:(BOOL)fromLCOS lifecycleReady:(BOOL)lifecycleReady;
 - (NSValue *)pendingKeyForTask:(UIView *)view;
 @end

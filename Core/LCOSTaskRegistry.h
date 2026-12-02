@@ -4,6 +4,8 @@
 @interface LCOSTaskRegistry : NSObject
 + (instancetype)shared;
 - (BOOL)registerTask:(UIView *)view fromLCOS:(BOOL)fromLCOS;
+- (void)taskDidFinishInitialization:(UIViewController *)controller error:(NSError *)error;
+- (void)taskPresenterDidBecomeReady:(id)scene;
 - (void)unregisterTask:(UIView *)view;
 - (void)unregisterTaskWithUUID:(NSString *)uuid;
 - (void)unregisterTaskWithController:(UIViewController *)controller;
