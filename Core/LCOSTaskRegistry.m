@@ -63,7 +63,7 @@ static Class LCOSSwiftClass(NSString *name) {
         Method initialized = class_getInstanceMethod(decorated, @selector(appSceneVC:didInitializeWithError:));
         Method presenter = class_getInstanceMethod(scene, @selector(setUpAppPresenter));
         BOOL compatible = add && remove && exit && initialized && presenter &&
-            ![self instancesRespondToSelector:@selector(lcosTaskRegistryLifecycleMarker)];
+            ![LCOSTaskRegistry instancesRespondToSelector:@selector(lcosTaskRegistryLifecycleMarker)];
         if (!compatible) {
             [[LCOSLogManager sharedManager] forceLog:@"LCOS Task: lifecycle interfaces unavailable; hooks not installed"];
             return;
