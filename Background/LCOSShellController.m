@@ -374,7 +374,7 @@
     // Never replace their real host lifecycle with an empty or borrowed view.
     NSArray<UIView *> *availableTasks = [self.tasks runningTasksFromLCOS:self.fromLCOS];
     UIView *currentTask = self.activeTask ?: [self.tasks activeTaskFromLCOS:self.fromLCOS];
-    if (!self.fromLCOS && !currentTask && availableTasks.count == 0) {
+    if (!currentTask && availableTasks.count == 0) {
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: switcher unavailable without virtual tasks", self.name]];
         [self resetTransition];
         return;
@@ -392,6 +392,9 @@
     self.switcher = [[LCOSBackgroundView alloc] initWithFrame:self.root.bounds];
     self.switcher.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     self.switcher.backgroundColor = self.fromLCOS ? UIColor.clearColor : [UIColor colorWithWhite:0.10 alpha:0.35];
+    if (self.fromLCOS && self.launcherView && self.launcherView != self.switcher) {
+        [self.root insertSubview:self.launcherView belowSubview:self.navigationBar];
+    }
     self.switcher.onHome = ^{ [self hideBackground]; };
     self.switcher.onActivateTask = ^BOOL(UIView *task) {
         return [[LCOSTaskRegistry shared] isTaskRunning:task];
@@ -421,20 +424,11 @@
     NSMutableArray<UIView *> *tasks = [[self.tasks runningTasksFromLCOS:self.fromLCOS] mutableCopy];
     if (presentedTask && [self.tasks isTaskRunning:presentedTask] && ![tasks containsObject:presentedTask]) [tasks addObject:presentedTask];
     [self.switcher setLiveTaskViews:tasks];
-    // A desktop switcher has the desktop as its backdrop, not the foreground
-    // guest app's window. NativeShell keeps its existing task-host backdrop.
+    // Keep the desktop below the switcher. Never use a guest window as its
+    // backdrop, and do not add a blur merely to imitate an active task.
     UIView *host = self.fromLCOS ? self.launcherView : presentedTask.superview;
-    // Never blur an arbitrary lower guest window as an LCOS desktop backdrop.
-    [self.switcher setBackdropActive:self.fromLCOS || !host];
+    [self.switcher setBackdropActive:!self.fromLCOS && !host];
     self.hostBlurViews = [NSMutableArray array];
-    if (self.fromLCOS && self.launcherView) {
-        UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialDark]];
-        blur.frame = self.launcherView.bounds;
-        blur.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        blur.userInteractionEnabled = NO;
-        [self.launcherView addSubview:blur];
-        [self.hostBlurViews addObject:blur];
-    }
     NSMutableArray<UIView *> *hosts = [NSMutableArray array];
     for (UIView *task in self.switcher.taskViews) {
         UIView *taskHost = task.superview;
