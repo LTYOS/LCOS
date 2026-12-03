@@ -1,5 +1,6 @@
 #import "LCOSTaskRegistry+Private.h"
 #import "LCOSVirtualWindowCoordinator.h"
+#import "LCOSLogManager.h"
 #import <objc/message.h>
 
 @interface UIViewController (LCOSTaskLifecycle)

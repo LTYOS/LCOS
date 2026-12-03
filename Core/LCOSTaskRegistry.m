@@ -3,6 +3,7 @@
 #import "LCOSLaunchBridge.h"
 #import "LCOSVirtualWindowCoordinator.h"
 #import "LCOSLaunchCoordinator.h"
+#import "LCOSDataStore.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
 
