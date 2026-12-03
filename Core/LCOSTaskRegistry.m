@@ -155,18 +155,19 @@ static void LCOSAddRunningApp(id self, SEL _cmd, NSString *name, NSString *uuid,
     Class core = NSClassFromString(@"LCOSCore");
     id shared = ((id (*)(id, SEL))objc_msgSend)(core, @selector(sharedInstance));
     if (![shared isKindOfClass:core]) return;
+    LCOSTaskRegistry *registry = [LCOSTaskRegistry shared];
     BOOL sharedSource = LCOSConsumeLaunchSource(uuid).boolValue;
     if (!sharedSource && LCOSPeekLaunchRequest(uuid)) LCOSRecordLaunchRequest(uuid, YES);
     BOOL fromLCOS = sharedSource || LCOSPeekLaunchRequest(uuid);
     if (!fromLCOS) {
-        LCOSTaskRecord *existing = [[LCOSTaskRegistry shared] recordForTask:view];
+        LCOSTaskRecord *existing = [registry recordForTask:view];
         if (existing.fromLCOS && [existing.uuid isEqualToString:uuid]) fromLCOS = YES;
     }
-    if (!fromLCOS) fromLCOS = [[LCOSTaskRegistry shared] claimPendingVirtualLaunchForUUID:uuid controller:[self controllerForTask:view]];
+    if (!fromLCOS) fromLCOS = [registry claimPendingVirtualLaunchForUUID:uuid controller:[registry controllerForTask:view]];
     [NSUserDefaults.standardUserDefaults removeObjectForKey:@"LCOSLaunchFromDesktop"];
     if (fromLCOS) LCOSClearStandardGuestSession();
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Task: launch source=%@ shared=%@", fromLCOS ? @"LCOSShell" : @"NativeShell", sharedSource ? @"lcos" : @"none"]];
-    [[LCOSTaskRegistry shared] registerTask:view fromLCOS:fromLCOS];
+    [registry registerTask:view fromLCOS:fromLCOS];
 }
 
 static void LCOSRemoveRunningApp(id self, SEL _cmd, NSString *uuid) {
