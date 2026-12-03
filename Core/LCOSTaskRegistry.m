@@ -1,7 +1,8 @@
 #import "LCOSTaskRegistry+Private.h"
 #import "LCOSLogManager.h"
 #import "LCOSLaunchBridge.h"
-#import "LCOSDataStore.h"
+#import "LCOSVirtualWindowCoordinator.h"
+#import "LCOSLaunchCoordinator.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
 
@@ -32,6 +33,7 @@ static void LCOSPresenterReady(id self, SEL _cmd);
         _records = [NSMutableArray array];
         _pendingPresentations = [NSMutableDictionary dictionary];
         _readyPresenters = [NSMutableSet set];
+        (void)[LCOSVirtualWindowCoordinator shared];
         [self installHooksIfPossible];
     }
     return self;
@@ -93,16 +95,73 @@ static Class LCOSSwiftClass(NSString *name) {
     }
 }
 
+- (BOOL)beginVirtualLaunchForBundleName:(NSString *)bundleName uuid:(NSString *)uuid {
+    if (!bundleName.length) return NO;
+    self.pendingVirtualBundleName = bundleName;
+    self.pendingVirtualUUID = uuid.length ? uuid : nil;
+    self.pendingVirtualLaunchDate = NSDate.date;
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Launch: host dispatch prepared bundle=%@ UUID=%@", bundleName, uuid.length ? uuid : @"pending-host-uuid"]];
+    return YES;
+}
+
+- (void)cancelVirtualLaunchForUUID:(NSString *)uuid {
+    if (uuid.length && self.pendingVirtualUUID.length && ![self.pendingVirtualUUID isEqualToString:uuid]) return;
+    self.pendingVirtualBundleName = nil;
+    self.pendingVirtualUUID = nil;
+    self.pendingVirtualLaunchDate = nil;
+}
+
+- (BOOL)claimPendingVirtualLaunchForUUID:(NSString *)uuid controller:(UIViewController *)controller {
+    if (![controller isKindOfClass:UIViewController.class] ||
+        ![controller respondsToSelector:NSSelectorFromString(@"appSceneVC")]) return NO;
+    id scene = ((id (*)(id, SEL))objc_msgSend)(controller, NSSelectorFromString(@"appSceneVC"));
+    if (!self.pendingVirtualBundleName || !self.pendingVirtualLaunchDate ||
+        NSDate.date.timeIntervalSince1970 - self.pendingVirtualLaunchDate.timeIntervalSince1970 > 15.0) {
+        [self cancelVirtualLaunchForUUID:nil];
+        return NO;
+    }
+    SEL bundleSelector = NSSelectorFromString(@"bundleId");
+    SEL uuidSelector = NSSelectorFromString(@"dataUUID");
+    NSString *bundle = [scene respondsToSelector:bundleSelector] ? ((id (*)(id, SEL))objc_msgSend)(scene, bundleSelector) : nil;
+    NSString *realUUID = [scene respondsToSelector:uuidSelector] ? ((id (*)(id, SEL))objc_msgSend)(scene, uuidSelector) : nil;
+    NSString *identityUUID = uuid.length ? uuid : ([realUUID isKindOfClass:NSString.class] ? realUUID : nil);
+    BOOL bundleMatches = [bundle isKindOfClass:NSString.class] &&
+        ([bundle isEqualToString:self.pendingVirtualBundleName] || [bundle.lastPathComponent isEqualToString:self.pendingVirtualBundleName]);
+    BOOL uuidMatches = identityUUID.length > 0 && (!self.pendingVirtualUUID || [identityUUID isEqualToString:self.pendingVirtualUUID]);
+    if (!bundleMatches || !uuidMatches) return NO;
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Launch: verified host task identity bundle=%@ UUID=%@", bundle, identityUUID]];
+    [self cancelVirtualLaunchForUUID:nil];
+    return YES;
+}
+
+- (BOOL)completeVirtualLaunchForTask:(UIView *)view {
+    LCOSTaskRecord *record = [self recordForTask:view];
+    if (!record || !record.fromLCOS || ![self isRunning:view] || !view.superview || !view.window) return NO;
+    if (![self hasLifecycleRegistration:view] || ![self.readyPresenters containsObject:[self pendingKeyForTask:view]]) return NO;
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Launch: host task ready, desktop handoff UUID=%@", record.uuid ?: @"pending"]];
+    LCOSClearLaunchRequest();
+    [self cancelVirtualLaunchForUUID:nil];
+    return YES;
+}
+
 static void LCOSAddRunningApp(id self, SEL _cmd, NSString *name, NSString *uuid, UIView *view) {
     if (orig_addRunningApp) orig_addRunningApp(self, _cmd, name, uuid, view);
     if (![view isKindOfClass:UIView.class]) return;
-    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Task: host callback %@", view.class]];
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Task: host callback %@ name=%@ UUID=%@ windowScene=%@", view.class, name ?: @"unknown", uuid ?: @"pending", view.window.windowScene ?: nil]];
     Class core = NSClassFromString(@"LCOSCore");
     id shared = ((id (*)(id, SEL))objc_msgSend)(core, @selector(sharedInstance));
     if (![shared isKindOfClass:core]) return;
     BOOL sharedSource = LCOSConsumeLaunchSource(uuid).boolValue;
     if (!sharedSource && LCOSPeekLaunchRequest(uuid)) LCOSRecordLaunchRequest(uuid, YES);
     BOOL fromLCOS = sharedSource || LCOSPeekLaunchRequest(uuid);
+    if (!fromLCOS) {
+        LCOSTaskRecord *existing = [[LCOSTaskRegistry shared] recordForTask:view];
+        if (existing.fromLCOS && [existing.uuid isEqualToString:uuid]) fromLCOS = YES;
+    }
+    if (!fromLCOS) fromLCOS = [[LCOSTaskRegistry shared] claimPendingVirtualLaunchForUUID:uuid controller:[self controllerForTask:view]];
     [NSUserDefaults.standardUserDefaults removeObjectForKey:@"LCOSLaunchFromDesktop"];
     if (fromLCOS) LCOSClearStandardGuestSession();
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Task: launch source=%@ shared=%@", fromLCOS ? @"LCOSShell" : @"NativeShell", sharedSource ? @"lcos" : @"none"]];
@@ -120,6 +179,8 @@ static void LCOSAppDidExit(id self, SEL _cmd, id scene) {
 }
 
 static void LCOSAppDidInitialize(id self, SEL _cmd, id scene, NSError *error) {
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Launch: host initialization callback controller=%@ scene=%@ error=%@", [self class], scene, error.localizedDescription ?: @"none"]];
     if (orig_appDidInitialize) orig_appDidInitialize(self, _cmd, scene, error);
     dispatch_async(dispatch_get_main_queue(), ^{
         [[LCOSTaskRegistry shared] taskDidFinishInitialization:self error:error];
@@ -239,6 +300,8 @@ static void LCOSPresenterReady(id self, SEL _cmd) {
             [self.pendingPresentations removeObjectForKey:[self pendingKeyForTask:record.view]];
             if (record.fromLCOS && record.uuid.length) {
                 LCOSClearLaunchRequest();
+                [self cancelVirtualLaunchForUUID:record.uuid];
+                [LCOSLaunchCoordinator cancelPendingVirtualLaunch];
                 [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: real host task initialization failed; source request cleared"];
             }
             continue;
@@ -278,10 +341,15 @@ static void LCOSPresenterReady(id self, SEL _cmd) {
     id shell = ((id (*)(id, SEL))objc_msgSend)(shared, NSSelectorFromString(shellName));
     if (![shell respondsToSelector:@selector(presentTask:)]) return;
     if (![self isRunning:view] || !view.superview) return;
+    if (![[LCOSVirtualWindowCoordinator shared] activateTask:view controller:record.controller fromLCOS:record.fromLCOS]) {
+        [[LCOSLogManager sharedManager] forceLog:@"LCOS Window: presentation deferred until real host layout is available"];
+        return;
+    }
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"LCOS Task: activating verified task UUID=%@ shell=%@",
         record.uuid ?: @"pending", record.fromLCOS ? @"LCOSShell" : @"NativeShell"]];
     ((void (*)(id, SEL, UIView *))objc_msgSend)(shell, @selector(presentTask:), view);
+    [LCOSLaunchCoordinator completeLaunchIfTaskReady:view];
 }
 
 - (NSValue *)pendingKeyForTask:(UIView *)view {

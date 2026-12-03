@@ -37,9 +37,17 @@ static BOOL LCOSIsLiveContainerHost(void) {
 static BOOL LCOSAutoRestoreEnabled(void);
 static void (*orig_makeKeyAndVisible)(id self, SEL _cmd);
 static void lcos_makeKeyAndVisible(id self, SEL _cmd) {
+    static BOOL lcosHostMainWindowCaptured = NO;
+    if (orig_makeKeyAndVisible) orig_makeKeyAndVisible(self, _cmd);
     if ([NSThread isMainThread]) {
         UIWindow *window = (UIWindow *)self;
-        if (![window isKindOfClass:[LCOSPassThroughWindow class]]) {
+        // The first real host window is the only auto-restore trigger. Calling
+        // the original implementation first avoids changing UIKit's ordering;
+        // later app/task windows must never remount the desktop over a launch.
+        BOOL hostMainWindow = !lcosHostMainWindowCaptured && ![window isKindOfClass:[LCOSPassThroughWindow class]] &&
+            window.rootViewController && window.windowScene.activationState != UISceneActivationStateUnattached;
+        if (hostMainWindow) lcosHostMainWindowCaptured = YES;
+        if (hostMainWindow) {
             LCOSCore *core = [LCOSCore sharedInstance];
             if (!core.overlayWindow) [core initialize];
             if (LCOSAutoRestoreEnabled() && !core.isBackgroundVisible && [[NSUserDefaults standardUserDefaults] boolForKey:@"LCOSLauncherVisible"] && !core.isLauncherVisible) {
@@ -55,7 +63,6 @@ static void lcos_makeKeyAndVisible(id self, SEL _cmd) {
             }
         }
     }
-    if (orig_makeKeyAndVisible) orig_makeKeyAndVisible(self, _cmd);
 }
 
 @implementation LCOSCore

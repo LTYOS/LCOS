@@ -4,6 +4,9 @@
 @interface LCOSTaskRegistry : NSObject
 + (instancetype)shared;
 - (BOOL)registerTask:(UIView *)view fromLCOS:(BOOL)fromLCOS;
+- (BOOL)beginVirtualLaunchForBundleName:(NSString *)bundleName uuid:(NSString *)uuid;
+- (void)cancelVirtualLaunchForUUID:(NSString *)uuid;
+- (BOOL)completeVirtualLaunchForTask:(UIView *)view;
 - (void)taskDidFinishInitialization:(UIViewController *)controller error:(NSError *)error;
 - (void)taskPresenterDidBecomeReady:(id)scene;
 - (void)unregisterTask:(UIView *)view;

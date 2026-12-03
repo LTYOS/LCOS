@@ -1,5 +1,5 @@
 #import "LCOSTaskRegistry+Private.h"
-#import "LCOSLogManager.h"
+#import "LCOSVirtualWindowCoordinator.h"
 #import <objc/message.h>
 
 @interface UIViewController (LCOSTaskLifecycle)
@@ -49,6 +49,7 @@
 - (void)unregisterTask:(UIView *)view {
     LCOSTaskRecord *record = [self recordForTask:view];
     if (record) [self.records removeObject:record];
+    [[LCOSVirtualWindowCoordinator shared] taskDidExit:view];
     [self.pendingPresentations removeObjectForKey:[self pendingKeyForTask:view]];
     [self.readyPresenters removeObject:[self pendingKeyForTask:view]];
     if (self.activeNativeTask == view) self.activeNativeTask = nil;
@@ -85,6 +86,9 @@
 }
 
 - (void)activateTask:(UIView *)view fromLCOS:(BOOL)fromLCOS {
+    if (fromLCOS) {
+        if (![[LCOSVirtualWindowCoordinator shared] activateTask:view controller:[self controllerForTask:view] fromLCOS:YES]) return;
+    }
     if (fromLCOS) self.activeLCOSTask = view;
     else self.activeNativeTask = view;
     for (UIView *other in [self runningTasksFromLCOS:fromLCOS]) {
@@ -109,8 +113,8 @@
     // The host's Swift bringMultitaskViewToFront method is not Objective-C
     // exposed. Reuse the verified real view instead of guessing a selector,
     // creating another task, or changing the host's window ordering.
-    record.fromLCOS = fromLCOS;
-    [record.view.superview bringSubviewToFront:record.view];
+    // Ownership never changes for an already registered UUID. Going through
+    // the real foreground path also applies LCOS chrome before activation.
     [self presentTaskWhenReady:record.view fromLCOS:fromLCOS];
     BOOL activated = [self activeTaskFromLCOS:fromLCOS] == record.view;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
