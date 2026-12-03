@@ -103,6 +103,9 @@ static NSUInteger LCOSPendingVirtualGeneration = 0;
     }
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"LCOS Launch: deep link dispatch %@ UUID=%@ desktop=%d", app.displayName, uuid ?: @"host-will-create", fromLCOS]];
+    [self logLaunchWindowStateWithReason:@"before dispatch"];
+    if (virtualLaunch) [self restoreHostWindowKeyBeforeDispatch];
+    [self logLaunchWindowStateWithReason:@"after dispatch preparation"];
 
     // The host owns signing, JIT, container creation and its final mode choice.
     // URL acceptance is not a launch result; the desktop remains visible until
@@ -125,6 +128,53 @@ static NSUInteger LCOSPendingVirtualGeneration = 0;
         [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: host rejected deep link; no private launch fallback"];
         [app finishLaunch];
     }];
+}
+
++ (UIWindow *)keyWindowForLaunch {
+    SEL keySelector = NSSelectorFromString(@"keyWindow");
+    if (@available(iOS 13.0, *)) {
+        UIWindowScene *fallback = nil;
+        for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+            if (![scene isKindOfClass:UIWindowScene.class]) continue;
+            UIWindowScene *windowScene = (UIWindowScene *)scene;
+            if (!fallback) fallback = windowScene;
+            if (windowScene.activationState != UISceneActivationStateForegroundActive) continue;
+            if (![windowScene respondsToSelector:keySelector]) continue;
+            id window = ((id (*)(id, SEL))objc_msgSend)(windowScene, keySelector);
+            if ([window isKindOfClass:UIWindow.class]) return window;
+        }
+        if (fallback && [fallback respondsToSelector:keySelector]) {
+            id window = ((id (*)(id, SEL))objc_msgSend)(fallback, keySelector);
+            if ([window isKindOfClass:UIWindow.class]) return window;
+        }
+        return nil;
+    }
+    SEL appKeySelector = NSSelectorFromString(@"keyWindow");
+    if (![UIApplication.sharedApplication respondsToSelector:appKeySelector]) return nil;
+    id window = ((id (*)(id, SEL))objc_msgSend)(UIApplication.sharedApplication, appKeySelector);
+    return [window isKindOfClass:UIWindow.class] ? window : nil;
+}
+
++ (void)logLaunchWindowStateWithReason:(NSString *)reason {
+    UIWindow *key = [self keyWindowForLaunch];
+    UIWindow *overlay = LCOSCore.sharedInstance.overlayWindow;
+    UIWindow *host = [LCOSCore capturedHostMainWindow];
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Launch: window state %@ key=%@ root=%@ overlayKey=%d hostKey=%d host=%@",
+        reason, NSStringFromClass(key.class), NSStringFromClass(key.rootViewController.class),
+        overlay.isKeyWindow ? 1 : 0, host.isKeyWindow ? 1 : 0, NSStringFromClass(host.class)]];
+}
+
+// LiveContainer's multitask launcher decorates the key window's root controller
+// (MultitaskSupport/DecoratedAppSceneViewController). While the LCOS desktop sits
+// on a higher-level overlay window it may own key status, so hand key back to the
+// host window first and keep the dispatch identical to a native-interface launch.
++ (void)restoreHostWindowKeyBeforeDispatch {
+    UIWindow *host = [LCOSCore capturedHostMainWindow];
+    UIWindow *key = [self keyWindowForLaunch];
+    if (!host || host.isHidden || key == host) return;
+    [host makeKeyAndVisible];
+    [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: host main window restored as key before dispatch"];
 }
 
 + (BOOL)shouldUseMultitask:(LCOSAppModel *)app {

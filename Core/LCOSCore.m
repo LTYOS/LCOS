@@ -36,6 +36,9 @@ static BOOL LCOSIsLiveContainerHost(void) {
 // becomes visible, synchronously restore the desktop so no native frame is shown.
 static BOOL LCOSAutoRestoreEnabled(void);
 static void (*orig_makeKeyAndVisible)(id self, SEL _cmd);
+// The first real host window is also the only one LiveContainer itself owns;
+// desktop launches must hand key status back to it before dispatching.
+static __weak UIWindow *LCOSCapturedHostMainWindow = nil;
 static void lcos_makeKeyAndVisible(id self, SEL _cmd) {
     static BOOL lcosHostMainWindowCaptured = NO;
     if (orig_makeKeyAndVisible) orig_makeKeyAndVisible(self, _cmd);
@@ -46,7 +49,10 @@ static void lcos_makeKeyAndVisible(id self, SEL _cmd) {
         // later app/task windows must never remount the desktop over a launch.
         BOOL hostMainWindow = !lcosHostMainWindowCaptured && ![window isKindOfClass:[LCOSPassThroughWindow class]] &&
             window.rootViewController && window.windowScene.activationState != UISceneActivationStateUnattached;
-        if (hostMainWindow) lcosHostMainWindowCaptured = YES;
+        if (hostMainWindow) {
+            lcosHostMainWindowCaptured = YES;
+            LCOSCapturedHostMainWindow = window;
+        }
         if (hostMainWindow) {
             LCOSCore *core = [LCOSCore sharedInstance];
             if (!core.overlayWindow) [core initialize];
@@ -66,6 +72,10 @@ static void lcos_makeKeyAndVisible(id self, SEL _cmd) {
 }
 
 @implementation LCOSCore
+
++ (UIWindow *)capturedHostMainWindow {
+    return LCOSCapturedHostMainWindow;
+}
 
 + (void)load {
     // LCSharedUtils' host markers are not guaranteed to be initialized when
