@@ -6,6 +6,7 @@
 #import "LCOSPassThroughWindow.h"
 #import "LCOSLaunchBridge.h"
 #import "LCOSCore.h"
+#import "LCOSVirtualWindowCoordinator.h"
 
 @interface LCOSEdgeZone : UIView <UIGestureRecognizerDelegate>
 @property (nonatomic, copy) void (^onPan)(UIPanGestureRecognizer *gesture);
@@ -326,6 +327,7 @@
     self.activeTask = returningTask;
     self.hasActiveTask = returningTask != nil;
     [self restoreNativeWindowInteraction];
+    if (self.fromLCOS) [[LCOSVirtualWindowCoordinator shared] leaveLCOSForeground];
     [self resetTransition];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: returned home, tasks hidden", self.name]];
 }

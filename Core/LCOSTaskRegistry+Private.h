@@ -10,6 +10,9 @@
 @property (nonatomic, assign) BOOL hooksInstalled;
 @property (nonatomic, strong) NSMutableDictionary<NSValue *, NSNumber *> *pendingPresentations;
 @property (nonatomic, strong) NSMutableSet<NSValue *> *readyPresenters;
+@property (nonatomic, copy) NSString *pendingVirtualBundleName;
+@property (nonatomic, copy) NSString *pendingVirtualUUID;
+@property (nonatomic, strong) NSDate *pendingVirtualLaunchDate;
 - (LCOSTaskRecord *)recordForTask:(UIView *)view;
 - (BOOL)isRunning:(UIView *)view;
 - (void)presentTaskWhenReady:(UIView *)view fromLCOS:(BOOL)fromLCOS;
@@ -17,4 +20,5 @@
 - (BOOL)hasLifecycleRegistration:(UIView *)view;
 - (void)registerTask:(UIView *)view fromLCOS:(BOOL)fromLCOS lifecycleReady:(BOOL)lifecycleReady;
 - (NSValue *)pendingKeyForTask:(UIView *)view;
+- (BOOL)claimPendingVirtualLaunchForUUID:(NSString *)uuid controller:(UIViewController *)controller;
 @end
