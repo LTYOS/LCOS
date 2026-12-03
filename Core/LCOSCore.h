@@ -20,6 +20,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, strong, nullable) LCOSShellController *lcosShell;
 
 + (instancetype)sharedInstance;
+/// LiveContainer 自己的主窗口（首个真实宿主窗口），桌面前台派发启动前用于恢复 key。
++ (nullable UIWindow *)capturedHostMainWindow;
 - (void)initialize;
 - (void)showLauncher;
 - (void)showLauncherImmediately;
