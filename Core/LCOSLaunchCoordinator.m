@@ -5,6 +5,7 @@
 #import "LCOSTaskRegistry.h"
 #import "LCOSLogManager.h"
 #import "LCOSCore.h"
+#import "LCOSVirtualWindowCoordinator.h"
 #import <objc/message.h>
 
 @interface LCOSLaunchCoordinator ()
@@ -52,6 +53,20 @@ static NSInteger LCOSPreviousMaximizePreference = -1;
     LCOSPreviousMaximizePreference = -1;
 }
 
+// The host draws a 44pt window bar on every new multitask window and only hides
+// it once its Dock is collapsed, with a 0.3s animation. Collapsing before the
+// dispatch means the new window is created already barless.
++ (void)suppressHostChromeForLaunch {
+    [[LCOSVirtualWindowCoordinator shared] setHostChromeSuppressed:YES controller:nil];
+    [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: host Dock pre-collapsed for fullscreen creation"];
+}
+
++ (void)restoreHostChromeAfterFailedLaunch {
+    if ([[LCOSTaskRegistry shared] hasRunningTasksFromLCOS:YES]) return;
+    [[LCOSVirtualWindowCoordinator shared] setHostChromeSuppressed:NO controller:nil];
+    [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: host Dock restored after failed launch"];
+}
+
 + (void)clearPendingVirtualApp:(LCOSAppModel *)app {
     if (app && LCOSPendingVirtualApp != app) return;
     LCOSPendingVirtualApp = nil;
@@ -76,6 +91,7 @@ static NSInteger LCOSPreviousMaximizePreference = -1;
         [[LCOSTaskRegistry shared] cancelVirtualLaunchForUUID:LCOSPendingVirtualUUID];
         [self clearPendingVirtualApp:app];
         [self restoreHostMaximizePreference];
+        [self restoreHostChromeAfterFailedLaunch];
         [app finishLaunch];
         [self showLaunchFailure:@"LiveContainer 尚未确认应用已启动，请稍后重试；若问题持续，请导出日志。"];
     });
@@ -86,6 +102,7 @@ static NSInteger LCOSPreviousMaximizePreference = -1;
     if (!app) return;
     [self clearPendingVirtualApp:app];
     [self restoreHostMaximizePreference];
+    [self restoreHostChromeAfterFailedLaunch];
     [app finishLaunch];
     [self showLaunchFailure:@"LiveContainer 未能初始化该应用，请检查宿主状态或稍后重试。"];
 }
@@ -96,13 +113,16 @@ static NSInteger LCOSPreviousMaximizePreference = -1;
     if (LCOSPendingVirtualUUID.length && ![app.containerFolderName isEqualToString:LCOSPendingVirtualUUID]) return;
     [self clearPendingVirtualApp:app];
     [app finishLaunch];
-    // Launch handoff: instant, and it must not overwrite which layer the user was
-    // in, so the next launch restores the desktop they actually left.
-    BOOL dismissed = [LCOSCore.sharedInstance hideLauncherForLaunchHandoff];
-    [self restoreHostMaximizePreference];
-    [[LCOSLogManager sharedManager] forceLog:dismissed ?
-        @"LCOS Launch: desktop handoff complete" :
-        @"LCOS Launch: desktop handoff deferred"];
+    // The window was decorated in this turn. Let the chrome suppression and the
+    // first fullscreen layout land before removing the desktop that covers them,
+    // so no frame of the host window bar can be seen.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        BOOL dismissed = [LCOSCore.sharedInstance hideLauncherForLaunchHandoff];
+        [self restoreHostMaximizePreference];
+        [[LCOSLogManager sharedManager] forceLog:dismissed ?
+            @"LCOS Launch: desktop handoff complete" :
+            @"LCOS Launch: desktop handoff deferred"];
+    });
 }
 
 + (void)launchApp:(LCOSAppModel *)app {
@@ -146,6 +166,7 @@ static NSInteger LCOSPreviousMaximizePreference = -1;
         LCOSPendingVirtualUUID = uuid;
         LCOSPendingVirtualGeneration++;
         [self preserveHostMaximizePreference];
+        [self suppressHostChromeForLaunch];
         [self armVirtualLaunchTimeout:app];
     }
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
@@ -161,6 +182,7 @@ static NSInteger LCOSPreviousMaximizePreference = -1;
             [[LCOSTaskRegistry shared] cancelVirtualLaunchForUUID:uuid];
             [self clearPendingVirtualApp:app];
             [self restoreHostMaximizePreference];
+            [self restoreHostChromeAfterFailedLaunch];
             [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: host key restore failed, dispatch aborted"];
             [app finishLaunch];
             return;
@@ -187,6 +209,7 @@ static NSInteger LCOSPreviousMaximizePreference = -1;
             [[LCOSTaskRegistry shared] cancelVirtualLaunchForUUID:uuid];
             [self clearPendingVirtualApp:app];
             [self restoreHostMaximizePreference];
+            [self restoreHostChromeAfterFailedLaunch];
         }
         [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: host rejected deep link; no private launch fallback"];
         [app finishLaunch];
