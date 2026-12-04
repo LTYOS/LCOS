@@ -142,6 +142,11 @@
     if (self.isBackgroundVisible) return nil;
     if (self.isGuestNavigation) return self.lcosShell.navigationZone;
     if (self.isLauncherVisible) return self.lcosShell.navigationZone;
+    // A desktop-launched virtual task keeps LCOS as the system shell even though
+    // the desktop itself is hidden. The native shell has its navigation disabled
+    // for such a task, so routing the edge there makes the pass-through window
+    // drop the touch entirely and back/switcher become unreachable.
+    if ([[LCOSTaskRegistry shared] activeTaskFromLCOS:YES]) return self.lcosShell.navigationZone;
     return self.nativeShell.navigationZone;
 }
 
