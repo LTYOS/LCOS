@@ -25,6 +25,8 @@ extern NSString *const kLCOSLauncherVisibleKey;
 @property (nonatomic, assign) BOOL dockShouldOpenAfterPreparing;
 @property (nonatomic, assign) BOOL launcherTransitionActive;
 @property (nonatomic, assign) BOOL launcherDismissActive;
+/// 桌面因启动交接而"挂起"：仍挂在 overlay 上但 hidden，回桌面时直接显示，绝不重建。
+@property (nonatomic, assign) BOOL launcherSuspended;
 @property (nonatomic, assign) CGPoint dockGestureStart;
 @property (nonatomic, strong) LCOSNavigationBar *navigationBar;
 @property (nonatomic, strong) LCOSBackgroundView *backgroundView;

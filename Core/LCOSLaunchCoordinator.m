@@ -16,6 +16,8 @@
 + (BOOL)isHostWindowKey:(UIWindow *)host;
 + (void)logLaunchWindowStateWithReason:(NSString *)reason;
 + (BOOL)restoreHostWindowKeyBeforeDispatch;
++ (void)dispatchLaunchURL:(NSURL *)url app:(LCOSAppModel *)app fromLCOS:(BOOL)fromLCOS
+                multitask:(BOOL)multitask virtualLaunch:(BOOL)virtualLaunch;
 @end
 
 @implementation LCOSLaunchCoordinator
@@ -53,12 +55,13 @@ static NSInteger LCOSPreviousMaximizePreference = -1;
     LCOSPreviousMaximizePreference = -1;
 }
 
-// The host draws a 44pt window bar on every new multitask window and only hides
-// it once its Dock is collapsed, with a 0.3s animation. Collapsing before the
-// dispatch means the new window is created already barless.
+// The host draws a 44pt window bar on every new multitask window and hides it
+// itself when its Dock is collapsed and the window is maximized. The collapse
+// now happens before the dispatch, in prepareHostForFullscreenCreation..., so
+// this step only records that chrome is suppressed for this launch.
 + (void)suppressHostChromeForLaunch {
     [[LCOSVirtualWindowCoordinator shared] setHostChromeSuppressed:YES controller:nil];
-    [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: host Dock pre-collapsed for fullscreen creation"];
+    [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: host chrome suppressed for fullscreen creation"];
 }
 
 + (void)restoreHostChromeAfterFailedLaunch {
@@ -141,13 +144,23 @@ static NSInteger LCOSPreviousMaximizePreference = -1;
         @"LCOS Launch: request mode multitask=%d windowMode=%ld UUID=%@; host remains launch owner",
         multitask, (long)windowMode, uuid.length ? uuid : @"host-will-create"]];
     if (uuid.length > 0 && [[LCOSTaskRegistry shared] hasRunningTaskWithUUID:uuid] && virtualLaunch) {
-        if ([[LCOSTaskRegistry shared] activateTaskWithUUID:uuid fromLCOS:fromLCOS]) {
+        // An already running task still needs the host's chrome state settled
+        // before the desktop uncovers it, otherwise its old window bar shows for
+        // the 0.3s the host spends collapsing the Dock.
+        [[LCOSVirtualWindowCoordinator shared] prepareHostForFullscreenCreationWithCompletion:^(BOOL collapsed) {
+            if (!collapsed) {
+                [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: host Dock not collapsed for existing task; window bar may appear"];
+            }
+            if ([[LCOSTaskRegistry shared] activateTaskWithUUID:uuid fromLCOS:fromLCOS]) {
+                [app finishLaunch];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [LCOSCore.sharedInstance hideLauncherForLaunchHandoff];
+                });
+                return;
+            }
+            [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: existing task foreground unavailable, retaining real task and desktop"];
             [app finishLaunch];
-            [LCOSCore.sharedInstance hideLauncherForLaunchHandoff];
-            return;
-        }
-        [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: existing task foreground unavailable, retaining real task and desktop"];
-        [app finishLaunch];
+        }];
         return;
     }
 
@@ -166,9 +179,25 @@ static NSInteger LCOSPreviousMaximizePreference = -1;
         LCOSPendingVirtualUUID = uuid;
         LCOSPendingVirtualGeneration++;
         [self preserveHostMaximizePreference];
-        [self suppressHostChromeForLaunch];
         [self armVirtualLaunchTimeout:app];
+        // The host's own rule is hideWindowBar = isCollapsed && isMaximized,
+        // evaluated in the new window's first layout. Collapse and wait for the
+        // published state before dispatching, then let the host hide its bar.
+        [[LCOSVirtualWindowCoordinator shared] prepareHostForFullscreenCreationWithCompletion:^(BOOL collapsed) {
+            if (!collapsed) {
+                [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: host Dock not collapsed at dispatch; window bar may appear"];
+            }
+            [self suppressHostChromeForLaunch];
+            [self dispatchLaunchURL:url app:app fromLCOS:fromLCOS multitask:multitask virtualLaunch:YES];
+        }];
+        return;
     }
+    [self dispatchLaunchURL:url app:app fromLCOS:fromLCOS multitask:multitask virtualLaunch:NO];
+}
+
++ (void)dispatchLaunchURL:(NSURL *)url app:(LCOSAppModel *)app fromLCOS:(BOOL)fromLCOS
+                multitask:(BOOL)multitask virtualLaunch:(BOOL)virtualLaunch {
+    NSString *uuid = app.containerFolderName;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"LCOS Launch: deep link dispatch %@ UUID=%@ desktop=%d", app.displayName, uuid ?: @"host-will-create", fromLCOS]];
     [self logLaunchWindowStateWithReason:@"before dispatch"];

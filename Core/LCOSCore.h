@@ -31,12 +31,14 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)showLauncherImmediately;
 /// 隐藏桌面。内部交接（任务登记后收尾）不走 shell 切换门禁；返回是否真的开始隐藏。
 - (BOOL)hideLauncher;
-/// 启动交接专用：立即摘除桌面（无动画），且不改写下次启动要落回的层。
+/// 启动交接专用：立即隐藏桌面（无动画），保留挂载不清体，且不改写下次启动要落回的层。
 - (BOOL)hideLauncherForLaunchHandoff;
 /// 宿主登记完桌面派发的虚拟任务后，把 key 交还 overlay，保持桌面与任务视图的前台状态。
 - (void)restoreOverlayKeyIfDesktopActive;
 /// 任务激活后刷新交互状态：pass-through 窗口的触控区等缓存值必须立即跟上当前 shell。
 - (void)refreshInteractionState;
+/// 系统层级契约：LiveContainer → 桌面 → 后台 → 应用 → 导航与手势区。任何挂载后都走这里。
+- (void)layoutSystemLayers;
 - (void)toggleLauncher;
 - (void)showBackground;
 - (void)hideBackground;

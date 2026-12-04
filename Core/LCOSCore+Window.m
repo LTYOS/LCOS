@@ -128,10 +128,13 @@
 
 @implementation LCOSCore (Window)
 
-// Layer contract, bottom to top: LiveContainer host window (native UI and the app
-// virtual windows it hosts) < overlay desktop < background switcher < navigation
-// and gesture chrome. Mounting code must never rely on insertion order; every
-// mount ends here.
+// Layer contract, bottom to top: LiveContainer host window (native UI and the
+// app virtual windows it hosts) -> LCOS desktop -> background switcher ->
+// navigation bar and edge gesture zones. The desktop lives in the overlay window
+// above the host, so "below the app" means it stays mounted but hidden whenever
+// a task or the switcher is in front; it is only torn down when the user leaves
+// LCOS for LiveContainer. Mounting code must never rely on insertion order;
+// every mount ends here.
 - (void)layoutSystemLayers {
     UIWindow *overlay = self.overlayWindow;
     UIView *root = overlay.rootViewController.view;
