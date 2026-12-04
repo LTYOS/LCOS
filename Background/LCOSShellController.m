@@ -189,6 +189,11 @@
     task.alpha = 1;
     task.userInteractionEnabled = YES;
     [self updateNavigation];
+    // The pass-through window caches the edge zone; refresh it now that this
+    // shell owns the foreground task, and show the bar once so the way back is
+    // discoverable without hunting for the edge.
+    [LCOSCore.sharedInstance refreshInteractionState];
+    if (self.fromLCOS) [self showTapFeedback];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: task active", self.name]];
 }
 
