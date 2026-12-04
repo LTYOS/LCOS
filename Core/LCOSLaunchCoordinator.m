@@ -29,6 +29,10 @@ static NSUInteger LCOSPendingVirtualGeneration = 0;
 // -1 = no preset is active. Restored as soon as the host has built its window.
 static NSInteger LCOSPreviousMaximizePreference = -1;
 
++ (BOOL)pendingVirtualLaunchActive {
+    return LCOSPendingVirtualApp != nil;
+}
+
 + (NSUserDefaults *)hostAppDefaults {
     SEL defaultsSelector = NSSelectorFromString(@"lcUserDefaults");
     if (![NSUserDefaults respondsToSelector:defaultsSelector]) return [NSUserDefaults standardUserDefaults];

@@ -20,4 +20,8 @@
 - (BOOL)isFullscreenSettledForView:(UIView *)view;
 - (void)taskDidExit:(UIView *)view;
 - (void)leaveLCOSForeground;
+/// 桌面启动时宿主窗口在首帧之前是空的：先整层藏起来，任务登记后再由 shell 淡入。
+/// 这两条必须成对使用，避免某个应用永远不可见。
+- (BOOL)isAppearanceDeferredForView:(UIView *)view;
+- (void)clearDeferredAppearanceForView:(UIView *)view;
 @end

@@ -1,5 +1,8 @@
 #import "LCOSVirtualWindowCoordinator.h"
 #import "LCOSHostingViewLift.h"
+#import "LCOSLaunchCoordinator.h"
+#import "LCOSTaskRegistry.h"
+#import "LCOSCore+Private.h"
 #import "LCOSLogManager.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -13,6 +16,8 @@
 @property (nonatomic, strong) NSHashTable<UIViewController *> *layoutSettledWindows;
 @property (nonatomic, strong) NSHashTable<UIViewController *> *loggedWindows;
 @property (nonatomic, strong) NSHashTable<UIView *> *configuredTasks;
+/// 首帧前被整层藏起来的、由桌面启动的任务视图（等任务登记后由 shell 淡入）。
+@property (nonatomic, strong) NSHashTable<UIView *> *deferredAppearanceTasks;
 @property (nonatomic, assign) BOOL savedHostCollapseValid;
 @property (nonatomic, assign) BOOL savedHostCollapse;
 @property (nonatomic, assign) BOOL chromeSuppressed;
@@ -27,6 +32,7 @@
 - (BOOL)reallyApplyStructuralFullscreen:(UIViewController *)controller allowLayout:(BOOL)allowLayout;
 - (void)assertSystemChromeForWindowIfNeeded:(id)window;
 - (void)installFullscreenConstraintsForWindow:(UIViewController *)controller;
+- (void)revealDeferredAppearanceForView:(UIView *)view animated:(BOOL)animated;
 @end
 
 static void (*orig_showDock)(id, SEL);
@@ -43,6 +49,29 @@ static void LCOSUpdateVerticalConstraints(id self, SEL _cmd);
 static void LCOSWindowDidLayoutSubviews(id self, SEL _cmd);
 static void LCOSSetUpAppPresenter(id self, SEL _cmd);
 static void LCOSAppSceneVCAppDidExit(id self, SEL _cmd, id scene);
+
+
+// 宿主的 hideDock / toggleDockCollapse 都把真正的动画丢到下一个主队列 tick 才执行，
+// performWithoutAnimation 包不住它。这里临时关闭全局动画，等它的 tick 过去再恢复；
+// 用计数保证同一轮里的多次调用不会互相提前解除。
+static NSInteger LCOSHostAnimationSuppressionDepth = 0;
+static BOOL LCOSHostAnimationsWereEnabled = YES;
+
+static void LCOSRunHostAnimationFree(dispatch_block_t block) {
+    if (!block) return;
+    if (LCOSHostAnimationSuppressionDepth == 0) {
+        LCOSHostAnimationsWereEnabled = UIView.areAnimationsEnabled;
+        [UIView setAnimationsEnabled:NO];
+    }
+    LCOSHostAnimationSuppressionDepth += 1;
+    block();
+    dispatch_async(dispatch_get_main_queue(), ^{
+        LCOSHostAnimationSuppressionDepth -= 1;
+        if (LCOSHostAnimationSuppressionDepth == 0 && LCOSHostAnimationsWereEnabled) {
+            [UIView setAnimationsEnabled:YES];
+        }
+    });
+}
 
 static const void *LCOSFullscreenConstraintsKey = &LCOSFullscreenConstraintsKey;
 
@@ -71,6 +100,7 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
         _layoutSettledWindows = [NSHashTable weakObjectsHashTable];
         _loggedWindows = [NSHashTable weakObjectsHashTable];
         _configuredTasks = [NSHashTable weakObjectsHashTable];
+        _deferredAppearanceTasks = [NSHashTable weakObjectsHashTable];
         [self installDockHooksIfPossible];
         [self installWindowHooksIfPossible];
     }
@@ -277,6 +307,23 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
     //    frame: content top/bottom pinned to the window and a zero-height bar.
     [self installFullscreenConstraintsForWindow:controller];
 
+    // 6. 桌面启动：宿主的应用窗口在首帧之前是一张空窗口，而桌面就在它下面。
+    //    先把这一层整体藏起来，等任务登记、shell 接手时再淡入——冷启动时用户
+    //    看到的是桌面而不是黑屏；这也是将来"从图标放大"动画的落点。原生路径
+    //    不动：宿主自己已经用 animateViewAppearance 包了出场。
+    if (first && [LCOSLaunchCoordinator pendingVirtualLaunchActive]) {
+        [self.deferredAppearanceTasks addObject:view];
+        view.alpha = 0;
+        view.transform = CGAffineTransformMakeScale(0.92, 0.92);
+        view.layer.cornerRadius = 26;
+        view.layer.masksToBounds = YES;
+        __weak UIView *weakView = view;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self revealDeferredAppearanceForView:weakView animated:YES];
+        });
+        [[LCOSLogManager sharedManager] forceLog:@"LCOS Window: task appearance deferred until ready"];
+    }
+
     if (allowLayout) {
         [view setNeedsLayout];
         [view layoutIfNeeded];
@@ -288,6 +335,35 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
             bar ? 1 : 0, handle ? 1 : 0]];
     }
     return YES;
+}
+
+- (BOOL)isAppearanceDeferredForView:(UIView *)view {
+    return view && [self.deferredAppearanceTasks containsObject:view];
+}
+
+- (void)clearDeferredAppearanceForView:(UIView *)view {
+    if (view) [self.deferredAppearanceTasks removeObject:view];
+}
+
+// 保底：任务若没有走到 shell 的出场动画（登记失败、被别的路径直接显示），
+// 0.8 秒后自行露出，绝不让一个应用永久停留在不可见状态。
+- (void)revealDeferredAppearanceForView:(UIView *)view animated:(BOOL)animated {
+    if (!view || ![self.deferredAppearanceTasks containsObject:view]) return;
+    [self.deferredAppearanceTasks removeObject:view];
+    void (^apply)(void) = ^{
+        view.alpha = 1;
+        view.transform = CGAffineTransformIdentity;
+        view.layer.cornerRadius = 0;
+    };
+    if (animated) {
+        [UIView animateWithDuration:0.2 delay:0 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState animations:apply completion:^(BOOL finished) {
+            if (finished) view.layer.masksToBounds = NO;
+        }];
+    } else {
+        apply();
+        view.layer.masksToBounds = NO;
+    }
+    [[LCOSLogManager sharedManager] forceLog:@"LCOS Window: task appearance auto-revealed"];
 }
 
 - (void)installFullscreenConstraintsForWindow:(UIViewController *)controller {
@@ -392,7 +468,9 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
         return;
     }
     self.hostCollapsePrepared = YES;
-    ((void (*)(id, SEL))objc_msgSend)(manager, toggleCollapsed);
+    LCOSRunHostAnimationFree(^{
+        ((void (*)(id, SEL))objc_msgSend)(manager, toggleCollapsed);
+    });
     [self waitForHostDockCollapseAttempt:0 completion:completion];
 }
 
@@ -418,7 +496,11 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
     if (self.chromeSuppressed == suppressed) {
         if (suppressed) {
             SEL hide = NSSelectorFromString(@"hideDock");
-            if ([manager respondsToSelector:hide]) ((void (*)(id, SEL))objc_msgSend)(manager, hide);
+            if ([manager respondsToSelector:hide]) {
+                LCOSRunHostAnimationFree(^{
+                    ((void (*)(id, SEL))objc_msgSend)(manager, hide);
+                });
+            }
         }
         return;
     }
@@ -431,7 +513,10 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
             self.savedHostCollapseValid = YES;
         }
         if (!self.hostCollapsePrepared && self.savedHostCollapseValid && !self.savedHostCollapse && [manager respondsToSelector:toggleCollapsed]) {
-            ((void (*)(id, SEL))objc_msgSend)(manager, toggleCollapsed);
+            // 折叠动画同样是"dock 图标在动"，抑制阶段不允许被看见。
+            LCOSRunHostAnimationFree(^{
+                ((void (*)(id, SEL))objc_msgSend)(manager, toggleCollapsed);
+            });
         }
     } else if (self.savedHostCollapseValid && [manager respondsToSelector:toggleCollapsed]) {
         if (!self.savedHostCollapse) ((void (*)(id, SEL))objc_msgSend)(manager, toggleCollapsed);
@@ -445,7 +530,11 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
     self.transitionGeneration++;
     NSUInteger generation = self.transitionGeneration;
     if (suppressed) {
-        if ([manager respondsToSelector:visibility]) ((void (*)(id, SEL))objc_msgSend)(manager, visibility);
+        if ([manager respondsToSelector:visibility]) {
+            LCOSRunHostAnimationFree(^{
+                ((void (*)(id, SEL))objc_msgSend)(manager, visibility);
+            });
+        }
     } else {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             if (generation != self.transitionGeneration || self.chromeSuppressed || self.LCOSForeground) return;
@@ -465,9 +554,11 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
 }
 
 static void LCOSShowDock(id self, SEL _cmd) {
-    if (orig_showDock) orig_showDock(self, _cmd);
     LCOSVirtualWindowCoordinator *coordinator = [LCOSVirtualWindowCoordinator shared];
-    if (coordinator.LCOSForeground && !coordinator.chromeSuppressed) [coordinator setHostChromeSuppressed:YES controller:nil];
+    // 抑制期间直接不显示。先让宿主的 showDock 播一遍入场弹簧、再把它藏回去，
+    // 用户看到的就是"dock 图标隐藏动画"——原生列表启动应用时尤其明显。
+    if (coordinator.LCOSForeground || coordinator.chromeSuppressed) return;
+    if (orig_showDock) orig_showDock(self, _cmd);
 }
 
 static void LCOSHideDock(id self, SEL _cmd) {
@@ -507,12 +598,25 @@ static void LCOSAppSceneVCAppDidExit(id self, SEL _cmd, id scene) {
     if (![self isKindOfClass:UIViewController.class]) return;
     // 还有别的多任务窗口时不能把任务容器放回 SwiftUI：桌面就挂在它下面，
     // 放回去等于把仍在运行的应用压到桌面之后，应用会直接看不见。
-    LCOSVirtualWindowCoordinator *coordinator = [LCOSVirtualWindowCoordinator shared];
-    if (coordinator.configuredWindows.count > 1) {
-        [[LCOSLogManager sharedManager] forceLog:@"LCOS Window: hosting kept lifted, other tasks remain"];
+    // 判断必须用"真实在运行的任务数"，不能用 configuredWindows（弱表）：退出中的
+    // 控制器在 curl 播完前还活着，会被误算成"还有别的任务"，容器就继续压在桌面上。
+    UIView *exitingView = [self isKindOfClass:UIViewController.class] ? ((UIViewController *)self).view : nil;
+    LCOSTaskRegistry *registry = [LCOSTaskRegistry shared];
+    NSUInteger others = 0;
+    for (UIView *task in [registry runningTasksFromLCOS:YES]) if (task != exitingView) others++;
+    for (UIView *task in [registry runningTasksFromLCOS:NO]) if (task != exitingView) others++;
+    if (others > 0) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Window: hosting kept lifted, other tasks remain count=%lu", (unsigned long)others]];
         return;
     }
     [LCOSHostingViewLift restoreForWindow:self];
+    // 只有 LCOS 桌面在前台时才把它抬回来；原生列表启动的任务退出后必须让原生界面
+    // 露出来，不能把桌面盖上去。
+    if ([LCOSCore sharedInstance].isLauncherVisible) {
+        [[LCOSCore sharedInstance] reassertDesktopLayerOrder];
+    }
+    [[LCOSLogManager sharedManager] forceLog:@"LCOS Window: hosting restored (last task)"];
 }
 
 // MARK: - Task lifecycle

@@ -32,7 +32,9 @@
 - (BOOL)mountDesktopInHostWindow {
     if (self.isGuestNavigation) return NO;
     if (self.desktopInHostWindow) return YES;
-    UIWindow *host = [LCOSCore capturedHostMainWindow];
+    // 主动扫描一次宿主窗口；捕获到之后桌面才能第一次就挂对地方。
+    UIWindow *host = [LCOSCore resolveHostMainWindowEarly];
+    if (!host) host = [LCOSCore capturedHostMainWindow];
     UIView *desktop = self.launcherContainer.view;
     if (!host || !desktop) {
         [[LCOSLogManager sharedManager] forceLog:@"LCOS Desktop: host window unavailable, staying in overlay"];
@@ -61,6 +63,8 @@
         if (!self.isLauncherVisible) return;
         if (![self mountDesktopInHostWindow]) return;
         [[LCOSLogManager sharedManager] forceLog:@"LCOS Desktop: migrated into host window"];
+        // 桌面在 overlay 里被"挂起"过时要把它重新露出来，迁移完成后不能再保持隐藏。
+        if (self.isLauncherVisible) self.launcherContainer.view.hidden = NO;
     }
     [[LCOSDesktopMount shared] reassert];
 }
