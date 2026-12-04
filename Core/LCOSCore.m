@@ -39,35 +39,41 @@ static void (*orig_makeKeyAndVisible)(id self, SEL _cmd);
 // The first real host window is also the only one LiveContainer itself owns;
 // desktop launches must hand key status back to it before dispatching.
 static __weak UIWindow *LCOSCapturedHostMainWindow = nil;
+// A desktop launch is being handed to the host: the startup restore must not
+// remount the desktop and steal key status back in the middle of it.
+static NSTimeInterval LCOSLaunchDispatchStartedAt = 0;
 static void lcos_makeKeyAndVisible(id self, SEL _cmd) {
-    static BOOL lcosHostMainWindowCaptured = NO;
     if (orig_makeKeyAndVisible) orig_makeKeyAndVisible(self, _cmd);
-    if ([NSThread isMainThread]) {
-        UIWindow *window = (UIWindow *)self;
-        // The first real host window is the only auto-restore trigger. Calling
-        // the original implementation first avoids changing UIKit's ordering;
-        // later app/task windows must never remount the desktop over a launch.
-        BOOL hostMainWindow = !lcosHostMainWindowCaptured && ![window isKindOfClass:[LCOSPassThroughWindow class]] &&
-            window.rootViewController && window.windowScene.activationState != UISceneActivationStateUnattached;
-        if (hostMainWindow) {
-            lcosHostMainWindowCaptured = YES;
-            LCOSCapturedHostMainWindow = window;
-        }
-        if (hostMainWindow) {
-            LCOSCore *core = [LCOSCore sharedInstance];
-            if (!core.overlayWindow) [core initialize];
-            if (LCOSAutoRestoreEnabled() && !core.isBackgroundVisible && [[NSUserDefaults standardUserDefaults] boolForKey:@"LCOSLauncherVisible"] && !core.isLauncherVisible) {
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    if (core.isLauncherVisible || core.isBackgroundVisible) return;
-                    @try {
-                        [core showLauncherImmediately];
-                    } @catch (NSException *exception) {
-                        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Launcher: startup restore exception %@", exception.reason]];
-                        [core cancelDockPreparation];
-                    }
-                });
+    if (![NSThread isMainThread]) return;
+    UIWindow *window = (UIWindow *)self;
+    // The weak reference doubles as the "already captured" marker: if the host
+    // ever rebuilds its window, the old one goes away and the next real host
+    // window takes its place. A separate one-shot flag would leave the capture
+    // empty forever after such a rebuild.
+    BOOL hostMainWindow = LCOSCapturedHostMainWindow == nil &&
+        ![window isKindOfClass:[LCOSPassThroughWindow class]] &&
+        window.windowLevel == UIWindowLevelNormal &&
+        window.rootViewController &&
+        window.windowScene.activationState != UISceneActivationStateUnattached;
+    if (!hostMainWindow) return;
+    LCOSCapturedHostMainWindow = window;
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Window: host main window captured %@ root=%@ sceneState=%ld",
+        NSStringFromClass(window.class), NSStringFromClass(window.rootViewController.class),
+        (long)window.windowScene.activationState]];
+    LCOSCore *core = [LCOSCore sharedInstance];
+    if (!core.overlayWindow) [core initialize];
+    if (LCOSAutoRestoreEnabled() && ![LCOSCore isLaunchDispatchInProgress] && !core.isBackgroundVisible &&
+        [[NSUserDefaults standardUserDefaults] boolForKey:@"LCOSLauncherVisible"] && !core.isLauncherVisible) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (core.isLauncherVisible || core.isBackgroundVisible) return;
+            @try {
+                [core showLauncherImmediately];
+            } @catch (NSException *exception) {
+                [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Launcher: startup restore exception %@", exception.reason]];
+                [core cancelDockPreparation];
             }
-        }
+        });
     }
 }
 
@@ -75,6 +81,21 @@ static void lcos_makeKeyAndVisible(id self, SEL _cmd) {
 
 + (UIWindow *)capturedHostMainWindow {
     return LCOSCapturedHostMainWindow;
+}
+
++ (void)beginLaunchDispatch {
+    LCOSLaunchDispatchStartedAt = [NSDate timeIntervalSinceReferenceDate];
+}
+
++ (void)endLaunchDispatch {
+    LCOSLaunchDispatchStartedAt = 0;
+}
+
++ (BOOL)isLaunchDispatchInProgress {
+    if (LCOSLaunchDispatchStartedAt <= 0) return NO;
+    // Self-healing: a dispatch that never reports back must not leave the
+    // startup restore disabled.
+    return ([NSDate timeIntervalSinceReferenceDate] - LCOSLaunchDispatchStartedAt) < 30.0;
 }
 
 + (void)load {
@@ -247,6 +268,21 @@ static BOOL LCOSAutoRestoreEnabled(void) {
     }
     
     [[LCOSLogManager sharedManager] forceLog:@"LCOSCore: initialize COMPLETE"];
+}
+
+// After the host has decorated and registered a desktop-launched virtual task,
+// the desktop (and the task view it presents) is what receives input; take key
+// back from the host window so LCOS keeps its presentation state.
+- (void)restoreOverlayKeyIfDesktopActive {
+    // Deferred: the host is still finishing its decoration block right now, so
+    // hand key back on the next main-queue turn instead of in the middle of it.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIWindow *overlay = self.overlayWindow;
+        if (!overlay || overlay.hidden || overlay.isKeyWindow) return;
+        if (!self.isLauncherVisible) return;
+        [overlay makeKeyAndVisible];
+        [[LCOSLogManager sharedManager] forceLog:@"LCOS Window: overlay key restored after host task registration"];
+    });
 }
 
 // Register gesture recognizers on overlay window (three-finger long press for settings)

@@ -22,10 +22,16 @@ NS_ASSUME_NONNULL_BEGIN
 + (instancetype)sharedInstance;
 /// LiveContainer 自己的主窗口（首个真实宿主窗口），桌面前台派发启动前用于恢复 key。
 + (nullable UIWindow *)capturedHostMainWindow;
+/// 桌面前台派发虚拟窗口启动期间置位，阻止启动恢复把桌面重新抬回前台抢走 key。
++ (void)beginLaunchDispatch;
++ (void)endLaunchDispatch;
++ (BOOL)isLaunchDispatchInProgress;
 - (void)initialize;
 - (void)showLauncher;
 - (void)showLauncherImmediately;
 - (void)hideLauncher;
+/// 宿主登记完桌面派发的虚拟任务后，把 key 交还 overlay，保持桌面与任务视图的前台状态。
+- (void)restoreOverlayKeyIfDesktopActive;
 - (void)toggleLauncher;
 - (void)showBackground;
 - (void)hideBackground;

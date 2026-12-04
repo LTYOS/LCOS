@@ -168,6 +168,14 @@ static void LCOSAddRunningApp(id self, SEL _cmd, NSString *name, NSString *uuid,
     if (fromLCOS) LCOSClearStandardGuestSession();
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Task: launch source=%@ shared=%@", fromLCOS ? @"LCOSShell" : @"NativeShell", sharedSource ? @"lcos" : @"none"]];
     [registry registerTask:view fromLCOS:fromLCOS];
+    // The host finished decorating its window; the desktop is what the user
+    // sees again, so take key status back from the host window.
+    if (fromLCOS) {
+        SEL restoreSelector = NSSelectorFromString(@"restoreOverlayKeyIfDesktopActive");
+        if ([shared respondsToSelector:restoreSelector]) {
+            ((void (*)(id, SEL))objc_msgSend)(shared, restoreSelector);
+        }
+    }
 }
 
 static void LCOSRemoveRunningApp(id self, SEL _cmd, NSString *uuid) {
