@@ -8,41 +8,11 @@
 #import "LCOSCore.h"
 #import "LCOSVirtualWindowCoordinator.h"
 #import "LCOSEdgeZone.h"
+#import "LCOSCore+Private.h"
 #import <QuartzCore/QuartzCore.h>
 
 
-@interface LCOSShellController ()
-@property (nonatomic, assign) BOOL fromLCOS;
-@property (nonatomic, assign) BOOL hasActiveTask;
-@property (nonatomic, assign) BOOL isBackgroundVisible;
-@property (nonatomic, weak) UIWindow *overlay;
-@property (nonatomic, weak) UIView *launcherView;
-@property (nonatomic, weak) UIView *navigationZone;
-@property (nonatomic, weak) UIView *backgroundView;
-@property (nonatomic, strong) LCOSNavigationBar *navigationBar;
-@property (nonatomic, strong) LCOSEdgeZone *edgeZone;
-@property (nonatomic, strong) UIView *taskStage;
-@property (nonatomic, weak) UIView *activeTask;
-@property (nonatomic, strong) LCOSBackgroundView *switcher;
-@property (nonatomic, strong) NSMutableArray<UIVisualEffectView *> *hostBlurViews;
-@property (nonatomic, strong) NSTimer *dwellTimer;
-@property (nonatomic, assign) BOOL transitionActive;
-@property (nonatomic, assign) BOOL launchingBackground;
-@property (nonatomic, assign) BOOL openingSwitcher;
-@property (nonatomic, assign) BOOL dwellReached;
-@property (nonatomic, assign) BOOL lastTaskIsBackground;
-@property (nonatomic, assign) CGFloat startX;
-@property (nonatomic, assign) CGFloat travel;
-@property (nonatomic, assign) BOOL standardGuest;
-@property (nonatomic, assign) CGPoint dwellPoint;
-@property (nonatomic, strong) NSMutableDictionary *taskState;
-/// "Home" 在 LCOS 里就是桌面：任务隐藏后必须重新挂回，否则落点是宿主原生界面。
-- (void)restoreLCOShome;
-/// 同上，但不立即重算穿透区域：调用方要在同一个 CATransaction 里完成翻面。
-- (void)restoreLCOShomeRefreshingInteraction:(BOOL)refresh;
-/// 桌面在 LCOS 前台且没有应用在舞台上：此时边缘手势进后台，不是"返回桌面"。
-- (BOOL)isDesktopFrontmost;
-@end
+#import "LCOSShellController+Private.h"
 
 @implementation LCOSShellController
 
@@ -124,14 +94,21 @@
         // Dock's independent upward gesture remains available.
         if (self.isBackgroundVisible) [self hideBackground];
     }
+    BOOL nativeTaskFrontmost = [self.tasks activeTaskFromLCOS:NO] != nil;
+    BOOL lcosTaskFrontmost = [self.tasks activeTaskFromLCOS:YES] != nil;
     BOOL allowed = self.standardGuest || (!self.isBackgroundVisible && (self.fromLCOS || nativeNavigationEnabled));
-    if (!self.standardGuest && !self.fromLCOS && (self.launcherView || [self.tasks activeTaskFromLCOS:YES])) allowed = NO;
+    if (!self.standardGuest && !self.fromLCOS && (self.launcherView || lcosTaskFrontmost)) allowed = NO;
+    // 边缘只归真正拥有前台的那套 shell：原生任务在前台时 LCOS 桌面的 zone 即使
+    // 还挂着也不能占住右边缘，否则原生界面里的右滑会被它吃掉。
+    if (self.fromLCOS && nativeTaskFrontmost && !LCOSCore.sharedInstance.isLauncherVisible) allowed = NO;
     self.edgeZone.hidden = !allowed;
     // Hidden zones must not compete for the other shell's edge gestures.
     self.edgeZone.userInteractionEnabled = allowed;
     // The LCOS shell owns the right edge of its own desktop and of every task it
     // launched, so the edge stays reachable at any height after the bar fades.
-    self.edgeZone.extendsToFullEdge = self.fromLCOS && allowed;
+    BOOL ownsForeground = self.fromLCOS &&
+        (LCOSCore.sharedInstance.isLauncherVisible || lcosTaskFrontmost);
+    self.edgeZone.extendsToFullEdge = allowed && ownsForeground;
     if (!allowed) {
         [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(fadeNavigationBar) object:nil];
         [self.navigationBar.layer removeAllAnimations];
@@ -142,27 +119,6 @@
     [self.root bringSubviewToFront:self.navigationBar];
 }
 
-- (void)showTapFeedback {
-    if (self.isBackgroundVisible || self.transitionActive) return;
-    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(fadeNavigationBar) object:nil];
-    [self.navigationBar.layer removeAllAnimations];
-    self.navigationBar.transform = CGAffineTransformIdentity;
-    self.navigationBar.alpha = 0.85;
-    [UIView animateWithDuration:0.12 delay:0 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction animations:^{
-        self.navigationBar.transform = CGAffineTransformMakeTranslation(-3, 0);
-    } completion:^(BOOL finished) {
-        [UIView animateWithDuration:0.42 delay:0 usingSpringWithDamping:0.78 initialSpringVelocity:0.15 options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction animations:^{
-            self.navigationBar.transform = CGAffineTransformIdentity;
-        } completion:nil];
-    }];
-    [self performSelector:@selector(fadeNavigationBar) withObject:nil afterDelay:1.5];
-}
-
-- (void)fadeNavigationBar {
-    if (self.transitionActive) return;
-    [UIView animateWithDuration:0.3 animations:^{ self.navigationBar.alpha = 0; }];
-}
-
 - (void)presentTask:(UIView *)task {
     if (![self.tasks isTaskRunning:task] || !task.superview) {
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: task not ready for activation", self.name]];
@@ -171,6 +127,7 @@
     self.activeTask = task;
     self.hasActiveTask = YES;
     [self.tasks activateTask:task fromLCOS:self.fromLCOS];
+    [LCOSCore.sharedInstance reassertDesktopLayerOrder];
     [task.layer removeAllAnimations];
     task.hidden = NO;
     task.alpha = 1;
@@ -270,7 +227,7 @@
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: navigation began", self.name]];
     } else if (self.transitionActive && gesture.state == UIGestureRecognizerStateChanged) {
         CGPoint translation = [gesture translationInView:self.overlay];
-        if (translation.x >= -6 || fabs(translation.y) > fabs(translation.x) * 1.5) {
+        if (translation.x >= -6 || fabs(translation.y) > fabs(translation.x) * 2.0) {
             self.travel = 0;
             [self cancelDwell];
             self.dwellReached = NO;
@@ -292,7 +249,7 @@
             self.openingSwitcher = NO;
             CGFloat edgeVelocity = [gesture velocityInView:self.overlay].x;
             BOOL swipe = gesture.state == UIGestureRecognizerStateEnded &&
-                (self.travel >= 12 || (self.travel >= 4 && edgeVelocity < -120));
+                (self.travel >= 8 || (self.travel >= 4 && edgeVelocity < -120));
             if (swipe) {
                 [self showBackground];
             } else {
@@ -342,7 +299,15 @@
 
 - (void)finishTransitionHome:(BOOL)home cancelled:(BOOL)cancelled {
     if (home) {
-        [UIView animateWithDuration:0.22 animations:^{
+        if (!LCOSCore.sharedInstance.desktopInHostWindow) {
+            // 退回模式：桌面藏在 overlay 里，任何淡出都会先露出 LiveContainer。
+            [self returnHome];
+            return;
+        }
+        // 结构式层级：桌面就在任务层下面，任务缩小、淡出时露出的是桌面。
+        // 这也是以后做"缩回桌面"动画的正确位置，不会露出宿主界面。
+        [UIView animateWithDuration:0.24 delay:0 options:UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionBeginFromCurrentState animations:^{
+            self.activeTask.transform = CGAffineTransformMakeScale(0.94, 0.94);
             self.activeTask.alpha = 0;
             self.navigationBar.alpha = 0;
         } completion:^(BOOL finished) { [self returnHome]; }];
@@ -377,6 +342,7 @@
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     [UIView performWithoutAnimation:^{
+        if (self.fromLCOS) [LCOSCore.sharedInstance reassertDesktopLayerOrder];
         if (self.fromLCOS) [self restoreLCOShomeRefreshingInteraction:NO];
         for (UIView *task in [self.tasks runningTasksFromLCOS:self.fromLCOS]) {
             task.hidden = YES;
