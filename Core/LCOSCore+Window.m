@@ -102,14 +102,36 @@
 
 @implementation LCOSCore (Window)
 
+// Layer contract, bottom to top: LiveContainer host window (native UI and the app
+// virtual windows it hosts) < overlay desktop < background switcher < navigation
+// and gesture chrome. Mounting code must never rely on insertion order; every
+// mount ends here.
+- (void)layoutSystemLayers {
+    UIWindow *overlay = self.overlayWindow;
+    UIView *root = overlay.rootViewController.view;
+    if (!root) return;
+    UIView *launcher = self.launcherContainer.view;
+    if (launcher.superview == root) [root bringSubviewToFront:launcher];
+    if ([overlay isKindOfClass:LCOSPassThroughWindow.class]) {
+        UIView *switcher = ((LCOSPassThroughWindow *)overlay).backgroundView;
+        if (switcher.superview == root) [root bringSubviewToFront:switcher];
+    }
+    [self.lcosShell bringSystemChromeToFront];
+    [self.nativeShell bringSystemChromeToFront];
+    if (self.rightEdgeZone.superview == root) [root bringSubviewToFront:self.rightEdgeZone];
+    if (self.navigationBar.superview == root) [root bringSubviewToFront:self.navigationBar];
+}
+
 - (void)showBackground {
     if (self.isLauncherVisible) [self.lcosShell showBackground];
     else [self.nativeShell showBackground];
+    [self layoutSystemLayers];
 }
 
 - (void)hideBackground {
     [self.nativeShell hideBackground];
     [self.lcosShell hideBackground];
+    [self layoutSystemLayers];
 }
 
 - (BOOL)isBackgroundVisible {

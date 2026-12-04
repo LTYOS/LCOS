@@ -33,6 +33,9 @@ extern NSString *const kLCOSLauncherVisibleKey;
 @property (nonatomic, assign) BOOL isGuestNavigation;
 
 - (void)finishHidingLauncher;
+- (void)finishHidingLauncherPreservingState:(BOOL)preserveState;
+/// 系统层级契约：桌面 → 后台 → 导航与手势区（overlay 内），用户每次挂载后校正。
+- (void)layoutSystemLayers;
 - (void)cancelDockPreparation;
 - (void)updateInteractionState;
 - (void)saveLauncherState;
