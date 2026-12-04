@@ -37,8 +37,7 @@
 - (void)restoreLCOShomeRefreshingInteraction:(BOOL)refresh;
 /// 桌面在 LCOS 前台且没有应用在舞台上：此时边缘手势进后台，不是"返回桌面"。
 - (BOOL)isDesktopFrontmost;
-@end
-
-/// 导航条可见性：点按亮起、1.5 秒后淡出。拆到 +Navigation 里，供 shell 主体跨文件调用。
+/// 导航条可见性：点按亮起、1.5 秒后淡出。实现在 +Navigation 里，供 shell 主体跨文件调用。
 - (void)showTapFeedback;
 - (void)fadeNavigationBar;
+@end
