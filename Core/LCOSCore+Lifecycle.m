@@ -202,6 +202,21 @@
 }
 
 - (void)finishHidingLauncher {
+    [self finishHidingLauncherPreservingState:NO];
+}
+
+// The desktop leaves because a verified task took the foreground. It must not
+// animate across the app being revealed, and it must not rewrite which shell the
+// user was in: the next launch restores whatever layer the user last chose.
+- (BOOL)hideLauncherForLaunchHandoff {
+    if (!self.isLauncherVisible) return NO;
+    self.launcherDismissActive = NO;
+    [[LCOSLogManager sharedManager] forceLog:@"LCOSCore: hideLauncher (launch handoff)"];
+    [self finishHidingLauncherPreservingState:YES];
+    return YES;
+}
+
+- (void)finishHidingLauncherPreservingState:(BOOL)preserveState {
         self.launcherDismissActive = NO;
         [NSNotificationCenter.defaultCenter postNotificationName:@"LCOSLauncherGestureActive" object:@NO];
         [self setLauncherRoundedCorners:NO];
@@ -225,11 +240,14 @@
         self.overlayLongPressGesture.enabled = YES;
         [[LCOSLogManager sharedManager] forceLog:@"LCOSCore: overlayLongPressGesture enabled (launcher hidden)"];
         
-        // Save state
-        [self saveLauncherState];
+        // Only a user-initiated exit changes where the next launch lands.
+        if (preserveState) {
+            [[LCOSLogManager sharedManager] forceLog:@"LCOSCore: launcher state kept for next launch"];
+        } else {
+            [self saveLauncherState];
+        }
         self.launcherTransitionActive = NO;
-        [self.overlayWindow.rootViewController.view bringSubviewToFront:self.rightEdgeZone];
-        [self.overlayWindow.rootViewController.view bringSubviewToFront:self.navigationBar];
+        [self layoutSystemLayers];
         [self updateInteractionState];
 }
 

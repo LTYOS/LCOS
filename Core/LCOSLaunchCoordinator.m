@@ -22,6 +22,35 @@
 static LCOSAppModel *LCOSPendingVirtualApp = nil;
 static NSString *LCOSPendingVirtualUUID = nil;
 static NSUInteger LCOSPendingVirtualGeneration = 0;
+// 1 = the host previously wanted windowed launches, 0 = already maximized,
+// -1 = no preset is active. Restored as soon as the host has built its window.
+static NSInteger LCOSPreviousMaximizePreference = -1;
+
++ (NSUserDefaults *)hostAppDefaults {
+    SEL defaultsSelector = NSSelectorFromString(@"lcUserDefaults");
+    if (![NSUserDefaults respondsToSelector:defaultsSelector]) return [NSUserDefaults standardUserDefaults];
+    id defaults = ((id (*)(id, SEL))objc_msgSend)(NSUserDefaults.class, defaultsSelector);
+    return [defaults isKindOfClass:NSUserDefaults.class] ? (NSUserDefaults *)defaults : [NSUserDefaults standardUserDefaults];
+}
+
+// LiveContainer's DecoratedAppSceneViewController reads LCLaunchMultitaskMaximized
+// while it is being created. Asking for fullscreen afterwards always leaves one
+// visible windowed frame, so the preference is set before the dispatch instead.
++ (void)preserveHostMaximizePreference {
+    if (LCOSPreviousMaximizePreference >= 0) return;
+    NSUserDefaults *defaults = [self hostAppDefaults];
+    LCOSPreviousMaximizePreference = [defaults boolForKey:@"LCLaunchMultitaskMaximized"] ? 1 : 0;
+    [defaults setBool:YES forKey:@"LCLaunchMultitaskMaximized"];
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Launch: host window preset fullscreen previous=%ld", (long)LCOSPreviousMaximizePreference]];
+}
+
++ (void)restoreHostMaximizePreference {
+    if (LCOSPreviousMaximizePreference < 0) return;
+    [[self hostAppDefaults] setBool:LCOSPreviousMaximizePreference == 1 forKey:@"LCLaunchMultitaskMaximized"];
+    [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: host window preference restored"];
+    LCOSPreviousMaximizePreference = -1;
+}
 
 + (void)clearPendingVirtualApp:(LCOSAppModel *)app {
     if (app && LCOSPendingVirtualApp != app) return;
@@ -46,6 +75,7 @@ static NSUInteger LCOSPendingVirtualGeneration = 0;
         LCOSClearLaunchRequest();
         [[LCOSTaskRegistry shared] cancelVirtualLaunchForUUID:LCOSPendingVirtualUUID];
         [self clearPendingVirtualApp:app];
+        [self restoreHostMaximizePreference];
         [app finishLaunch];
         [self showLaunchFailure:@"LiveContainer 尚未确认应用已启动，请稍后重试；若问题持续，请导出日志。"];
     });
@@ -55,6 +85,7 @@ static NSUInteger LCOSPendingVirtualGeneration = 0;
     LCOSAppModel *app = LCOSPendingVirtualApp;
     if (!app) return;
     [self clearPendingVirtualApp:app];
+    [self restoreHostMaximizePreference];
     [app finishLaunch];
     [self showLaunchFailure:@"LiveContainer 未能初始化该应用，请检查宿主状态或稍后重试。"];
 }
@@ -65,9 +96,12 @@ static NSUInteger LCOSPendingVirtualGeneration = 0;
     if (LCOSPendingVirtualUUID.length && ![app.containerFolderName isEqualToString:LCOSPendingVirtualUUID]) return;
     [self clearPendingVirtualApp:app];
     [app finishLaunch];
-    BOOL dismissed = [LCOSCore.sharedInstance hideLauncher];
+    // Launch handoff: instant, and it must not overwrite which layer the user was
+    // in, so the next launch restores the desktop they actually left.
+    BOOL dismissed = [LCOSCore.sharedInstance hideLauncherForLaunchHandoff];
+    [self restoreHostMaximizePreference];
     [[LCOSLogManager sharedManager] forceLog:dismissed ?
-        @"LCOS Launch: desktop dismissed after verified host presentation" :
+        @"LCOS Launch: desktop handoff complete" :
         @"LCOS Launch: desktop handoff deferred"];
 }
 
@@ -89,7 +123,7 @@ static NSUInteger LCOSPendingVirtualGeneration = 0;
     if (uuid.length > 0 && [[LCOSTaskRegistry shared] hasRunningTaskWithUUID:uuid] && virtualLaunch) {
         if ([[LCOSTaskRegistry shared] activateTaskWithUUID:uuid fromLCOS:fromLCOS]) {
             [app finishLaunch];
-            [LCOSCore.sharedInstance hideLauncher];
+            [LCOSCore.sharedInstance hideLauncherForLaunchHandoff];
             return;
         }
         [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: existing task foreground unavailable, retaining real task and desktop"];
@@ -111,6 +145,7 @@ static NSUInteger LCOSPendingVirtualGeneration = 0;
         LCOSPendingVirtualApp = app;
         LCOSPendingVirtualUUID = uuid;
         LCOSPendingVirtualGeneration++;
+        [self preserveHostMaximizePreference];
         [self armVirtualLaunchTimeout:app];
     }
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
@@ -125,6 +160,7 @@ static NSUInteger LCOSPendingVirtualGeneration = 0;
             LCOSClearLaunchRequest();
             [[LCOSTaskRegistry shared] cancelVirtualLaunchForUUID:uuid];
             [self clearPendingVirtualApp:app];
+            [self restoreHostMaximizePreference];
             [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: host key restore failed, dispatch aborted"];
             [app finishLaunch];
             return;
@@ -150,6 +186,7 @@ static NSUInteger LCOSPendingVirtualGeneration = 0;
             LCOSClearLaunchRequest();
             [[LCOSTaskRegistry shared] cancelVirtualLaunchForUUID:uuid];
             [self clearPendingVirtualApp:app];
+            [self restoreHostMaximizePreference];
         }
         [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: host rejected deep link; no private launch fallback"];
         [app finishLaunch];

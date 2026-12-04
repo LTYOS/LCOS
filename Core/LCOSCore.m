@@ -187,6 +187,14 @@ static BOOL LCOSAutoRestoreEnabled(void) {
 #pragma clang diagnostic pop
         if ([guestInfo isKindOfClass:NSDictionary.class]) {
             self.isGuestNavigation = YES;
+            // A guest hosted inside a virtual window is only the app surface of the
+            // host desktop: navigation, back and the switcher belong to the host
+            // process, whose task registry actually holds the task. Building a
+            // second, empty interaction layer here would swallow those gestures.
+            if (!LCOSHasStandardGuestSession()) {
+                [[LCOSLogManager sharedManager] forceLog:@"LCOSCore: virtual-window guest dormant; host owns navigation"];
+                return;
+            }
             [[LCOSLogManager sharedManager] forceLog:@"LCOSCore: guest app detected, enabling navigation only"];
         } else {
         // The host has no guestAppInfo. Wait for LiveContainerMain to publish
@@ -302,6 +310,7 @@ static BOOL LCOSAutoRestoreEnabled(void) {
     [self.nativeShell updateNavigation];
     [self.lcosShell updateNavigation];
     ((LCOSPassThroughWindow *)self.overlayWindow).backgroundView = self.nativeShell.isBackgroundVisible ? self.nativeShell.backgroundView : self.lcosShell.backgroundView;
+    [self layoutSystemLayers];
     ((LCOSPassThroughWindow *)self.overlayWindow).navigationTouchZone = self.navigationTouchZone;
     self.overlayWindow.hidden = NO;
 }

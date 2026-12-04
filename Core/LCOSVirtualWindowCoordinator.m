@@ -158,20 +158,45 @@ static void LCOSHideDock(id self, SEL _cmd) {
         [[LCOSLogManager sharedManager] forceLog:@"LCOS Window: real host maximize interface unavailable"];
         return NO;
     }
+    BOOL firstConfigure = ![self.configuredTasks containsObject:view];
     @try {
-        [self.configuredTasks addObject:view];
+        if (firstConfigure) [self.configuredTasks addObject:view];
         self.LCOSForeground = YES;
-        if (!((BOOL (*)(id, SEL))objc_msgSend)(controller, maximized)) {
+        BOOL alreadyMaximized = ((BOOL (*)(id, SEL))objc_msgSend)(controller, maximized);
+        if (!alreadyMaximized) {
             [controller viewIfLoaded];
-            ((void (*)(id, SEL))objc_msgSend)(controller, maximize);
+            // Nothing of this transition may be visible: the app has to appear
+            // already filling the desktop, never windowed then shrinking.
+            BOOL animationsEnabled = UIView.areAnimationsEnabled;
+            [UIView setAnimationsEnabled:NO];
+            @try { ((void (*)(id, SEL))objc_msgSend)(controller, maximize); }
+            @finally { [UIView setAnimationsEnabled:animationsEnabled]; }
             [[LCOSLogManager sharedManager] forceLog:@"LCOS Window: host maximize requested for LCOS task"];
         }
         [self setHostChromeSuppressed:YES controller:controller];
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (!view.superview || !view.window) return;
-            [self setHostChromeSuppressed:YES controller:controller];
-            [[LCOSLogManager sharedManager] forceLog:@"LCOS Window: LCOS task maximized; host Dock isolated"];
-        });
+        if (firstConfigure) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!view.superview || !view.window) return;
+                [self setHostChromeSuppressed:YES controller:controller];
+                // The host decorates its window before it is attached, so trust
+                // geometry rather than isMaximized: a windowed frame is repaired
+                // here, silently, before the user can see it.
+                CGRect bounds = view.superview.bounds;
+                BOOL covers = fabs(view.frame.size.width - bounds.size.width) <= 1.0 &&
+                              fabs(view.frame.size.height - bounds.size.height) <= 1.0;
+                BOOL maximizedNow = ((BOOL (*)(id, SEL))objc_msgSend)(controller, maximized);
+                if (!covers) {
+                    BOOL animationsEnabled = UIView.areAnimationsEnabled;
+                    [UIView setAnimationsEnabled:NO];
+                    @try { ((void (*)(id, SEL))objc_msgSend)(controller, maximize); }
+                    @finally { [UIView setAnimationsEnabled:animationsEnabled]; }
+                    maximizedNow = ((BOOL (*)(id, SEL))objc_msgSend)(controller, maximized);
+                }
+                [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                    @"LCOS Window: maximize check frame=%@ bounds=%@ isMaximized=%d covers=%d",
+                    NSStringFromCGRect(view.frame), NSStringFromCGRect(bounds), maximizedNow, covers]];
+            });
+        }
         return YES;
     } @catch (NSException *exception) {
         [self.configuredTasks removeObject:view];
