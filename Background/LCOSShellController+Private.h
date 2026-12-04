@@ -5,6 +5,7 @@
 #import "LCOSNavigationBar.h"
 #import "LCOSEdgeZone.h"
 #import "LCOSBackgroundView.h"
+#import "LCOSTaskRegistry.h"
 
 @interface LCOSShellController ()
 @property (nonatomic, assign) BOOL fromLCOS;
@@ -22,6 +23,12 @@
 @property (nonatomic, strong) NSMutableArray<UIVisualEffectView *> *hostBlurViews;
 @property (nonatomic, strong) NSTimer *dwellTimer;
 @property (nonatomic, assign) BOOL transitionActive;
+/// 本次触摸是否还在手指下（Began..Ended）。转场自愈要用它区分"正在滑"和"卡住"。
+@property (nonatomic, assign) BOOL edgeGestureActive;
+/// 桌面无后台任务时按下边缘：整次手势都不响应。
+@property (nonatomic, assign) BOOL edgeRejected;
+/// 转场起手时间。超过 1 秒仍没有手势在飞，说明状态卡住了。
+@property (nonatomic, assign) NSTimeInterval transitionArmedAt;
 @property (nonatomic, assign) BOOL launchingBackground;
 @property (nonatomic, assign) BOOL openingSwitcher;
 @property (nonatomic, assign) BOOL dwellReached;
@@ -42,4 +49,17 @@
 - (void)fadeNavigationBar;
 /// 日志前缀：LCOSShell / NativeShell。
 - (NSString *)name;
+- (LCOSTaskRegistry *)tasks;
+/// 边缘手势与转场（实现在 +Edge）。热区几何不在这里，永远留在 overlay 原位。
+- (void)handleEdge:(UIPanGestureRecognizer *)gesture;
+- (void)armEdgeTransition;
+- (void)updateInteractiveProgress;
+- (void)finishTransitionHome:(BOOL)home cancelled:(BOOL)cancelled;
+- (void)prepareTaskStage;
+- (void)restoreTaskStage;
+- (void)resetTransition;
+- (void)cancelTransition;
+- (void)returnHome;
+- (void)scheduleDwellAtPoint:(CGPoint)point;
+- (void)cancelDwell;
 @end

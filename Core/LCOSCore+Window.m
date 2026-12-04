@@ -93,15 +93,16 @@
         }
     }
     // A right-edge touch that reached this point was not inside the resolved
-    // navigation zone. Log the first few so a dead edge can be told apart from
-    // an app that simply ignored the drag.
+    // navigation zone. Log the first few and name the reason, so a dead edge
+    // can be told apart from an app that simply ignored the drag.
     if (event && event.type == UIEventTypeTouches && point.x >= self.bounds.size.width - 34.0) {
         static NSUInteger LCOSEdgeMissLogs = 0;
         if (LCOSEdgeMissLogs < 20) {
             LCOSEdgeMissLogs += 1;
+            NSString *reason = !zone ? @"none" : (zone.hidden ? @"zone-hidden" : @"not-in-strip");
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                @"LCOS Touch: right edge miss x=%.0f y=%.0f zone=%@ hidden=%d",
-                point.x, point.y, zone ? NSStringFromClass(zone.class) : @"none",
+                @"LCOS Touch: zone rejected reason=%@ x=%.0f y=%.0f zone=%@ hidden=%d",
+                reason, point.x, point.y, zone ? NSStringFromClass(zone.class) : @"none",
                 zone ? (int)zone.hidden : -1]];
         }
     }
@@ -197,16 +198,28 @@
 - (UIView *)navigationTouchZone {
     if (self.isBackgroundVisible) return nil;
     if (self.isGuestNavigation) return self.lcosShell.navigationZone;
-    // 边缘只归真正拥有前台的那一套 shell。原生任务在前台时 LCOS 桌面的 zone
-    // 不能抢它——否则原生界面里的右滑会被桌面吃掉，最后以"没有虚拟任务"收场。
-    if ([[LCOSTaskRegistry shared] activeTaskFromLCOS:NO]) return self.nativeShell.navigationZone;
-    if (self.isLauncherVisible) return self.lcosShell.navigationZone;
-    // A desktop-launched virtual task keeps LCOS as the system shell even though
-    // the desktop itself is hidden. The native shell has its navigation disabled
-    // for such a task, so routing the edge there would drop the touch entirely.
-    if ([[LCOSTaskRegistry shared] activeTaskFromLCOS:YES]) return self.lcosShell.navigationZone;
-    if (self.launcherContainer) return self.lcosShell.navigationZone;
-    return self.nativeShell.navigationZone;
+    // 谁拥有前台，边缘就归谁；但最终只交出"可见"的那个 zone。1.0.119 起这里
+    // 按 activeNativeTask 优先返回，粘性的原生任务会让两套 shell 的 zone 同时
+    // hidden，边缘就彻底没有入口——这是"条淡出后再也点不动"的真正来源。
+    LCOSTaskRegistry *registry = [LCOSTaskRegistry shared];
+    UIView *preferred = nil;
+    UIView *fallback = nil;
+    if ([registry activeTaskFromLCOS:YES]) {
+        preferred = self.lcosShell.navigationZone;
+        fallback = self.nativeShell.navigationZone;
+    } else if ([registry activeTaskFromLCOS:NO]) {
+        preferred = self.nativeShell.navigationZone;
+        fallback = self.lcosShell.navigationZone;
+    } else if (self.isLauncherVisible || self.launcherContainer) {
+        preferred = self.lcosShell.navigationZone;
+        fallback = self.nativeShell.navigationZone;
+    } else {
+        preferred = self.nativeShell.navigationZone;
+        fallback = self.lcosShell.navigationZone;
+    }
+    if (preferred && !preferred.hidden) return preferred;
+    if (fallback && !fallback.hidden) return fallback;
+    return preferred;
 }
 
 @end

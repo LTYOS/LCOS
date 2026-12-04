@@ -5,6 +5,7 @@
 #import "LCOSCore+Private.h"
 #import "LCOSLogManager.h"
 #import <objc/runtime.h>
+#import <QuartzCore/QuartzCore.h>
 #import <objc/message.h>
 
 @interface LCOSVirtualWindowCoordinator ()
@@ -594,13 +595,32 @@ static void LCOSSetUpAppPresenter(id self, SEL _cmd) {
 }
 
 static void LCOSAppSceneVCAppDidExit(id self, SEL _cmd, id scene) {
+    UIViewController *controller = [self isKindOfClass:UIViewController.class] ? (UIViewController *)self : nil;
+    UIView *exitingView = controller.view;
+    // 回调里视图可能先被宿主移出父视图，容器指针必须现在记下来。
+    UIView *hosting = exitingView.superview;
     if (orig_appSceneVCAppDidExit) orig_appSceneVCAppDidExit(self, _cmd, scene);
-    if (![self isKindOfClass:UIViewController.class]) return;
+    // 宿主在 appSceneVCAppDidExit 里对 self.view 固定播 0.4 秒 CurlUp 翻页。
+    // 只把视图 hidden 停不下来：hidden 不清 layer 的备份帧，翻页仍有最后一帧可翻。
+    // 必须把已经挂到 layer 上的动画清掉再让窗口离场——同仓库 LCOrbit 的 -Exited
+    // 就是这么做的，是唯一有实证的解法（LC-SS 的 MultitaskSupport 与上游一致，没解）。
+    // 只有应用真的不在了才收掉窗口：宿主的"异常终止提示页"分支会保留视图，
+    // 那里不能抢走它的画面。
+    SEL runningSelector = NSSelectorFromString(@"isAppRunning");
+    BOOL stillRunning = NO;
+    if ([scene respondsToSelector:runningSelector]) {
+        stillRunning = ((BOOL (*)(id, SEL))objc_msgSend)(scene, runningSelector);
+    }
+    if (exitingView && !stillRunning) {
+        [exitingView.layer removeAllAnimations];
+        exitingView.hidden = YES;
+        [exitingView removeFromSuperview];
+        [[LCOSLogManager sharedManager] forceLog:@"LCOS Window: host exit animation cancelled"];
+    }
+    if (!controller) return;
     // 还有别的多任务窗口时不能把任务容器放回 SwiftUI：桌面就挂在它下面，
     // 放回去等于把仍在运行的应用压到桌面之后，应用会直接看不见。
-    // 判断必须用"真实在运行的任务数"，不能用 configuredWindows（弱表）：退出中的
-    // 控制器在 curl 播完前还活着，会被误算成"还有别的任务"，容器就继续压在桌面上。
-    UIView *exitingView = [self isKindOfClass:UIViewController.class] ? ((UIViewController *)self).view : nil;
+    // 判断必须用"真实在运行的任务数"，不能用 configuredWindows（弱表）。
     LCOSTaskRegistry *registry = [LCOSTaskRegistry shared];
     NSUInteger others = 0;
     for (UIView *task in [registry runningTasksFromLCOS:YES]) if (task != exitingView) others++;
@@ -610,7 +630,7 @@ static void LCOSAppSceneVCAppDidExit(id self, SEL _cmd, id scene) {
             @"LCOS Window: hosting kept lifted, other tasks remain count=%lu", (unsigned long)others]];
         return;
     }
-    [LCOSHostingViewLift restoreForWindow:self];
+    [LCOSHostingViewLift restoreHostingView:hosting];
     // 只有 LCOS 桌面在前台时才把它抬回来；原生列表启动的任务退出后必须让原生界面
     // 露出来，不能把桌面盖上去。
     if ([LCOSCore sharedInstance].isLauncherVisible) {
