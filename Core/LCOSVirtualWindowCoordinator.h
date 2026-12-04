@@ -2,18 +2,26 @@
 
 #import <UIKit/UIKit.h>
 
-/// Applies LiveContainer's real maximized layout to LCOS-owned virtual tasks.
-/// NativeShell tasks retain the host's window bar and floating Dock.
+/// Takes over the presentation of every LiveContainer multitask window, no
+/// matter whether it was opened from the LCOS desktop or from LiveContainer's
+/// own app list: fullscreen geometry, no window bar, no resize handle and no
+/// floating Dock strip. The takeover is structural (constraints), so it holds
+/// across the host's own layout passes instead of racing them.
 @interface LCOSVirtualWindowCoordinator : NSObject
 + (instancetype)shared;
 - (BOOL)activateTask:(UIView *)view controller:(UIViewController *)controller fromLCOS:(BOOL)fromLCOS;
-/// 折叠/恢复宿主 Dock 与窗口栏。LCOS 全屏任务在窗口创建前就要折叠，否则宿主会先画出顶部栏再收掉。
+/// 折叠/恢复宿主 Dock。只用于 guest 安全区，窗口栏已由结构式全屏接管。
 - (void)setHostChromeSuppressed:(BOOL)suppressed controller:(UIViewController *)controller;
 /// 派发前折叠宿主 Dock，并等到 isCollapsed 真正翻转。
-/// 宿主会在新窗口的第一次布局里用 isCollapsed && isMaximized 决定是否隐藏窗口栏，
-/// 所以状态必须早于窗口创建成立，否则第一帧就会画出那条 44pt 窗口栏。
 - (void)prepareHostForFullscreenCreationWithCompletion:(void (^)(BOOL collapsed))completion;
 - (BOOL)isHostDockCollapsed;
+/// 结构式全屏是否已经落到该任务视图上，并且窗口完成过一次布局。
+/// 启动交接必须等它为真才能撤桌面，否则先露出的是宿主空帧。
+- (BOOL)isFullscreenSettledForView:(UIView *)view;
+/// 轮询等待 isFullscreenSettledForView:，最多 timeout 秒。
+- (void)awaitFullscreenSettledForView:(UIView *)view
+                              timeout:(NSTimeInterval)timeout
+                           completion:(void (^)(BOOL settled))completion;
 - (void)taskDidExit:(UIView *)view;
 - (void)leaveLCOSForeground;
 @end
