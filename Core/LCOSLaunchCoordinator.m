@@ -116,19 +116,15 @@ static NSInteger LCOSPreviousMaximizePreference = -1;
     if (LCOSPendingVirtualUUID.length && ![app.containerFolderName isEqualToString:LCOSPendingVirtualUUID]) return;
     [self clearPendingVirtualApp:app];
     [app finishLaunch];
-    // The desktop covers the task until the host has actually laid the guest out
-    // in its final fullscreen geometry. Removing it any earlier exposes the
-    // host's empty window for a frame, which is the flash a desktop launch used
-    // to show.
-    [[LCOSVirtualWindowCoordinator shared] awaitFullscreenSettledForView:task timeout:0.5 completion:^(BOOL settled) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            BOOL dismissed = [LCOSCore.sharedInstance hideLauncherForLaunchHandoff];
-            [self restoreHostMaximizePreference];
-            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                @"LCOS Launch: desktop handoff complete settled=%d%@", settled,
-                dismissed ? @"" : @" deferred"]];
-        });
-    }];
+    // 结构式层级：桌面挂载在宿主窗口、任务层之下，任务窗口自己盖住它。
+    // 这里不再等"首帧落地"——那个信号只由宿主布局回调提供，实测永远晚于撤桌面，
+    // 等它只会按超时盲撤，然后露出宿主空窗（闪一下的成因）。
+    [self restoreHostMaximizePreference];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        BOOL dismissed = [LCOSCore.sharedInstance hideLauncherForLaunchHandoff];
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Launch: desktop handoff complete (structural, dismissed=%d)", dismissed]];
+    });
 }
 
 + (void)launchApp:(LCOSAppModel *)app {
@@ -156,14 +152,11 @@ static NSInteger LCOSPreviousMaximizePreference = -1;
             }
             if ([[LCOSTaskRegistry shared] activateTaskWithUUID:uuid fromLCOS:fromLCOS]) {
                 [app finishLaunch];
-                UIView *existing = [[LCOSTaskRegistry shared] activeTaskFromLCOS:fromLCOS];
-                [[LCOSVirtualWindowCoordinator shared] awaitFullscreenSettledForView:existing timeout:0.5 completion:^(BOOL settled) {
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        BOOL dismissed = [LCOSCore.sharedInstance hideLauncherForLaunchHandoff];
-                        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                            @"LCOS Launch: existing task handoff settled=%d dismissed=%d", settled, dismissed]];
-                    });
-                }];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    BOOL dismissed = [LCOSCore.sharedInstance hideLauncherForLaunchHandoff];
+                    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                        @"LCOS Launch: existing task handoff (structural, dismissed=%d)", dismissed]];
+                });
                 return;
             }
             [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: existing task foreground unavailable, retaining real task and desktop"];

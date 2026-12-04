@@ -97,7 +97,7 @@
     // an app that simply ignored the drag.
     if (event && event.type == UIEventTypeTouches && point.x >= self.bounds.size.width - 34.0) {
         static NSUInteger LCOSEdgeMissLogs = 0;
-        if (LCOSEdgeMissLogs < 5) {
+        if (LCOSEdgeMissLogs < 20) {
             LCOSEdgeMissLogs += 1;
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
                 @"LCOS Touch: right edge miss x=%.0f y=%.0f zone=%@ hidden=%d",
@@ -108,7 +108,7 @@
     // 1. While the desktop is visible, hit-test its own view hierarchy only.
     // Calling super here would also include sibling NativeShell edge zones,
     // allowing the inactive shell to steal navigation and background gestures.
-    if (self.launcherContainer && [self.launcherContainer isViewLoaded]) {
+    if (![LCOSCore sharedInstance].desktopInHostWindow && self.launcherContainer && [self.launcherContainer isViewLoaded]) {
         UIView *launcherView = self.launcherContainer.view;
         if (launcherView && !launcherView.hidden && launcherView.alpha > 0.01) {
             CGPoint localPoint = [launcherView convertPoint:point fromView:self];
@@ -122,9 +122,14 @@
     // 3. For 3+ finger touches, return self so window's gesture recognizers work
     // BUT only when launcher is NOT visible (launcher has its own gesture)
     // We check this by seeing if launcherContainer is set and visible
-    BOOL launcherVisible = (self.launcherContainer && [self.launcherContainer isViewLoaded] && 
-                           self.launcherContainer.view && !self.launcherContainer.view.hidden && 
+    // 结构式层级下桌面常驻可见（只是被任务盖住），"可见"不再等于"在前台"，
+    // 所以前台判定以 core 的状态为准，避免应用在前台时 3 指事件被误判。
+    BOOL launcherVisible = [LCOSCore sharedInstance].isLauncherVisible;
+    if (!launcherVisible && ![LCOSCore sharedInstance].desktopInHostWindow) {
+        launcherVisible = (self.launcherContainer && [self.launcherContainer isViewLoaded] &&
+                           self.launcherContainer.view && !self.launcherContainer.view.hidden &&
                            self.launcherContainer.view.alpha > 0.01);
+    }
     
     if (!launcherVisible && event && event.type == UIEventTypeTouches) {
         NSSet *touches = [event allTouches];
@@ -153,7 +158,12 @@
     UIView *root = overlay.rootViewController.view;
     if (!root) return;
     UIView *launcher = self.launcherContainer.view;
-    if (launcher.superview == root) [root bringSubviewToFront:launcher];
+    if (self.desktopInHostWindow) {
+        // 桌面在宿主窗口里，顺序由挂载层维护；overlay 只留后台、导航条和手势区。
+        [self reassertDesktopLayerOrder];
+    } else if (launcher.superview == root) {
+        [root bringSubviewToFront:launcher];
+    }
     if ([overlay isKindOfClass:LCOSPassThroughWindow.class]) {
         UIView *switcher = ((LCOSPassThroughWindow *)overlay).backgroundView;
         if (switcher.superview == root) [root bringSubviewToFront:switcher];
@@ -187,16 +197,14 @@
 - (UIView *)navigationTouchZone {
     if (self.isBackgroundVisible) return nil;
     if (self.isGuestNavigation) return self.lcosShell.navigationZone;
+    // 边缘只归真正拥有前台的那一套 shell。原生任务在前台时 LCOS 桌面的 zone
+    // 不能抢它——否则原生界面里的右滑会被桌面吃掉，最后以"没有虚拟任务"收场。
+    if ([[LCOSTaskRegistry shared] activeTaskFromLCOS:NO]) return self.nativeShell.navigationZone;
     if (self.isLauncherVisible) return self.lcosShell.navigationZone;
     // A desktop-launched virtual task keeps LCOS as the system shell even though
     // the desktop itself is hidden. The native shell has its navigation disabled
-    // for such a task, so routing the edge there makes the pass-through window
-    // drop the touch entirely and back/switcher become unreachable.
+    // for such a task, so routing the edge there would drop the touch entirely.
     if ([[LCOSTaskRegistry shared] activeTaskFromLCOS:YES]) return self.lcosShell.navigationZone;
-    // The desktop is only destroyed when the user leaves LCOS, so a mounted
-    // launcher means LCOS still owns the shell even while the desktop is hidden
-    // behind a task. Returning the native shell's zone here hands back a hidden
-    // view and the pass-through window silently drops the edge swipe.
     if (self.launcherContainer) return self.lcosShell.navigationZone;
     return self.nativeShell.navigationZone;
 }

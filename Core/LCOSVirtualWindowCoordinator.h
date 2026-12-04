@@ -15,13 +15,9 @@
 /// 派发前折叠宿主 Dock，并等到 isCollapsed 真正翻转。
 - (void)prepareHostForFullscreenCreationWithCompletion:(void (^)(BOOL collapsed))completion;
 - (BOOL)isHostDockCollapsed;
-/// 结构式全屏是否已经落到该任务视图上，并且窗口完成过一次布局。
-/// 启动交接必须等它为真才能撤桌面，否则先露出的是宿主空帧。
+/// 诊断用：结构式全屏是否已落到该任务视图上、guest 内容是否有尺寸。
+/// 启动交接不再等待它——桌面在宿主窗口里位于任务之下，撤桌面已不存在。
 - (BOOL)isFullscreenSettledForView:(UIView *)view;
-/// 轮询等待 isFullscreenSettledForView:，最多 timeout 秒。
-- (void)awaitFullscreenSettledForView:(UIView *)view
-                              timeout:(NSTimeInterval)timeout
-                           completion:(void (^)(BOOL settled))completion;
 - (void)taskDidExit:(UIView *)view;
 - (void)leaveLCOSForeground;
 @end

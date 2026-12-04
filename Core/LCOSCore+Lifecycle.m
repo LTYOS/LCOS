@@ -29,13 +29,54 @@
     }
 }
 
+- (BOOL)mountDesktopInHostWindow {
+    if (self.isGuestNavigation) return NO;
+    if (self.desktopInHostWindow) return YES;
+    UIWindow *host = [LCOSCore capturedHostMainWindow];
+    UIView *desktop = self.launcherContainer.view;
+    if (!host || !desktop) {
+        [[LCOSLogManager sharedManager] forceLog:@"LCOS Desktop: host window unavailable, staying in overlay"];
+        self.desktopInHostWindow = NO;
+        return NO;
+    }
+    BOOL mounted = [[LCOSDesktopMount shared] mountView:desktop hostWindow:host];
+    self.desktopInHostWindow = mounted;
+    if (!mounted) {
+        [[LCOSLogManager sharedManager] forceLog:@"LCOS Desktop: mount failed, staying in overlay"];
+    }
+    return mounted;
+}
+
+- (void)unmountDesktopFromHostWindow {
+    if (!self.desktopInHostWindow) return;
+    [[LCOSDesktopMount shared] unmount];
+    self.desktopInHostWindow = NO;
+}
+
+- (void)reassertDesktopLayerOrder {
+    if (!self.launcherContainer) return;
+    if (!self.desktopInHostWindow) {
+        // 启动早期宿主窗口可能还没捕获到：那时先退回 overlay，等窗口就绪的
+        // 第一次布局再把桌面迁进宿主窗口（同一个视图，不重建）。
+        if (!self.isLauncherVisible) return;
+        if (![self mountDesktopInHostWindow]) return;
+        [[LCOSLogManager sharedManager] forceLog:@"LCOS Desktop: migrated into host window"];
+    }
+    [[LCOSDesktopMount shared] reassert];
+}
+
 - (void)showLauncher {
     // The desktop was suspended by a launch handoff, not destroyed. Resuming it
     // is not a shell switch, so it must never be gated, and it never rebuilds.
     if (self.launcherSuspended && self.launcherContainer && self.launcherView) {
         [[LCOSLogManager sharedManager] forceLog:@"LCOS Launcher: presentation resumed"];
         self.overlayWindow.hidden = NO;
-        self.launcherContainer.view.hidden = NO;
+        if (self.desktopInHostWindow) {
+            // 桌面一直挂载且可见，任务层在它上面；回桌面只要把层级校准回来。
+            [self reassertDesktopLayerOrder];
+        } else {
+            self.launcherContainer.view.hidden = NO;
+        }
         self.launcherContainer.view.alpha = 1.0;
         self.launcherContainer.view.transform = CGAffineTransformIdentity;
         if (self.launcherView.isViewLoaded) {
@@ -151,7 +192,11 @@
     [self.lcosShell setLauncherView:self.launcherContainer.view];
     [[LCOSLogManager sharedManager] forceLog:@"LCOS Launcher: controllers mounted"];
     
-    // Set launcherContainer on pass-through window for touch handling
+    // 桌面挂进宿主窗口、多任务容器之下（结构式层级）。挂载失败时才退回 overlay。
+    [self mountDesktopInHostWindow];
+
+    // overlay 仍要记住桌面控制器：hitTest 用它判断"桌面是否在前台"，决定三指触摸
+    // 交给桌面自己的手势还是 overlay 的设置手势。布局顺序由挂载层单独维护。
     if ([self.overlayWindow isKindOfClass:[LCOSPassThroughWindow class]]) {
         ((LCOSPassThroughWindow *)self.overlayWindow).launcherContainer = self.launcherContainer;
     }
@@ -250,8 +295,17 @@
         // LCOS for good (three-finger exit), which is the only path that tears
         // it down.
         if (preserveState && self.launcherContainer && self.launcherView) {
-            self.launcherContainer.view.hidden = YES;
-            if (self.launcherView.isViewLoaded) self.launcherView.view.hidden = YES;
+            if (self.desktopInHostWindow) {
+                // 结构式层级：桌面留在宿主窗口、任务层之下。任务是盖住它，不是把它藏起来，
+                // 所以打开应用与回到桌面都不需要去显隐整个窗口。
+                self.launcherContainer.view.alpha = 1.0;
+                if (self.launcherView.isViewLoaded) self.launcherView.view.alpha = 1.0;
+                [self reassertDesktopLayerOrder];
+                [[LCOSLogManager sharedManager] forceLog:@"LCOSCore: desktop kept below task (structural)"];
+            } else {
+                self.launcherContainer.view.hidden = YES;
+                if (self.launcherView.isViewLoaded) self.launcherView.view.hidden = YES;
+            }
             self.isLauncherVisible = NO;
             self.launcherSuspended = YES;
             self.overlayLongPressGesture.enabled = YES;
@@ -264,6 +318,7 @@
             return;
         }
 
+        [self unmountDesktopFromHostWindow];
         [self.launcherView willMoveToParentViewController:nil];
         if (self.launcherView.isViewLoaded) [self.launcherView.view removeFromSuperview];
         [self.launcherView removeFromParentViewController];
