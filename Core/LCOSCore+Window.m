@@ -122,6 +122,10 @@
     if (self.navigationBar.superview == root) [root bringSubviewToFront:self.navigationBar];
 }
 
+- (void)refreshInteractionState {
+    [self updateInteractionState];
+}
+
 - (void)showBackground {
     if (self.isLauncherVisible) [self.lcosShell showBackground];
     else [self.nativeShell showBackground];

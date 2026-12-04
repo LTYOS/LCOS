@@ -149,52 +149,56 @@ static void LCOSHideDock(id self, SEL _cmd) {
     if (orig_hideDock) orig_hideDock(self, _cmd);
 }
 
+// The host hides its 44pt window bar only after its Dock collapses, through a
+// 0.3s animation, which is the flash a desktop launch used to show. Apply the
+// final fullscreen state directly instead, the way the proven fullscreen
+// multitasking implementation does, and never ask the host to animate a
+// maximize (that method also toggles back to windowed when already maximized).
++ (UIView *)hostViewForKey:(NSString *)key onController:(UIViewController *)controller {
+    @try {
+        id value = [controller valueForKey:key];
+        return [value isKindOfClass:UIView.class] ? value : nil;
+    } @catch (NSException *exception) {
+        return nil;
+    }
+}
+
++ (BOOL)applyFullscreenToTaskView:(UIView *)view controller:(UIViewController *)controller {
+    if (!view.superview) return NO;
+    UIView *hosting = view.superview;
+    if (!CGRectEqualToRect(view.frame, hosting.bounds)) view.frame = hosting.bounds;
+    view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    view.layer.cornerRadius = 0;
+    view.layer.borderWidth = 0;
+    @try { [controller setValue:@YES forKey:@"isMaximized"]; } @catch (NSException *exception) {}
+    UIView *bar = [self hostViewForKey:@"navigationBar" onController:controller];
+    UIView *handle = [self hostViewForKey:@"resizeHandle" onController:controller];
+    if (bar) { bar.hidden = YES; bar.alpha = 0; }
+    if (handle) { handle.hidden = YES; handle.alpha = 0; }
+    return bar != nil;
+}
+
 - (BOOL)activateTask:(UIView *)view controller:(UIViewController *)controller fromLCOS:(BOOL)fromLCOS {
     if (!fromLCOS) return YES;
     if (![view isKindOfClass:UIView.class] || ![controller isKindOfClass:UIViewController.class]) return NO;
-    SEL maximize = @selector(maximizeWindow);
-    SEL maximized = @selector(isMaximized);
-    if (![controller respondsToSelector:maximize] || ![controller respondsToSelector:maximized]) {
-        [[LCOSLogManager sharedManager] forceLog:@"LCOS Window: real host maximize interface unavailable"];
-        return NO;
-    }
     BOOL firstConfigure = ![self.configuredTasks containsObject:view];
     @try {
         if (firstConfigure) [self.configuredTasks addObject:view];
         self.LCOSForeground = YES;
-        BOOL alreadyMaximized = ((BOOL (*)(id, SEL))objc_msgSend)(controller, maximized);
-        if (!alreadyMaximized) {
-            [controller viewIfLoaded];
-            // Nothing of this transition may be visible: the app has to appear
-            // already filling the desktop, never windowed then shrinking.
-            BOOL animationsEnabled = UIView.areAnimationsEnabled;
-            [UIView setAnimationsEnabled:NO];
-            @try { ((void (*)(id, SEL))objc_msgSend)(controller, maximize); }
-            @finally { [UIView setAnimationsEnabled:animationsEnabled]; }
-            [[LCOSLogManager sharedManager] forceLog:@"LCOS Window: host maximize requested for LCOS task"];
-        }
         [self setHostChromeSuppressed:YES controller:controller];
+        [LCOSVirtualWindowCoordinator applyFullscreenToTaskView:view controller:controller];
         if (firstConfigure) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (!view.superview || !view.window) return;
                 [self setHostChromeSuppressed:YES controller:controller];
-                // The host decorates its window before it is attached, so trust
-                // geometry rather than isMaximized: a windowed frame is repaired
-                // here, silently, before the user can see it.
-                CGRect bounds = view.superview.bounds;
-                BOOL covers = fabs(view.frame.size.width - bounds.size.width) <= 1.0 &&
-                              fabs(view.frame.size.height - bounds.size.height) <= 1.0;
-                BOOL maximizedNow = ((BOOL (*)(id, SEL))objc_msgSend)(controller, maximized);
-                if (!covers) {
-                    BOOL animationsEnabled = UIView.areAnimationsEnabled;
-                    [UIView setAnimationsEnabled:NO];
-                    @try { ((void (*)(id, SEL))objc_msgSend)(controller, maximize); }
-                    @finally { [UIView setAnimationsEnabled:animationsEnabled]; }
-                    maximizedNow = ((BOOL (*)(id, SEL))objc_msgSend)(controller, maximized);
-                }
+                // The host lays its decoration out before the view is attached,
+                // so verify and repair once more before the desktop uncovers it.
+                BOOL barHidden = [LCOSVirtualWindowCoordinator applyFullscreenToTaskView:view controller:controller];
                 [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                    @"LCOS Window: maximize check frame=%@ bounds=%@ isMaximized=%d covers=%d",
-                    NSStringFromCGRect(view.frame), NSStringFromCGRect(bounds), maximizedNow, covers]];
+                    @"LCOS Window: fullscreen applied bar=%d frame=%@ bounds=%@ hidden=%d",
+                    barHidden, NSStringFromCGRect(view.frame),
+                    NSStringFromCGRect(view.superview ? view.superview.bounds : CGRectZero),
+                    view.hidden]];
             });
         }
         return YES;

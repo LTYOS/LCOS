@@ -35,6 +35,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)hideLauncherForLaunchHandoff;
 /// 宿主登记完桌面派发的虚拟任务后，把 key 交还 overlay，保持桌面与任务视图的前台状态。
 - (void)restoreOverlayKeyIfDesktopActive;
+/// 任务激活后刷新交互状态：pass-through 窗口的触控区等缓存值必须立即跟上当前 shell。
+- (void)refreshInteractionState;
 - (void)toggleLauncher;
 - (void)showBackground;
 - (void)hideBackground;
