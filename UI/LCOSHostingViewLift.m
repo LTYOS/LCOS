@@ -1,4 +1,5 @@
 #import "LCOSHostingViewLift.h"
+#import "LCOSLogManager.h"
 #import <objc/runtime.h>
 
 @interface LCOSHostingPlacement : NSObject
@@ -18,14 +19,25 @@ static const void *LCOSHostingPlacementKey = &LCOSHostingPlacementKey;
     return [NSStringFromClass(view.class).lowercaseString containsString:@"virtualwindowshostview"];
 }
 
-+ (void)liftForWindow:(UIViewController *)controller {
-    if (![controller isKindOfClass:UIViewController.class]) return;
-    UIView *hosting = controller.view.superview;
-    if (!hosting || ![self isHostingView:hosting]) return;
-    UIView *root = controller.parentViewController.view;
-    if (!root || root == hosting || [root isDescendantOfView:hosting]) return;
-    UIWindow *host = root.window;
-    if (!host) return;
++ (UIView *)hostingViewInRoot:(UIView *)root {
+    if (!root) return nil;
+    for (UIView *subview in root.subviews) {
+        if ([self isHostingView:subview]) return subview;
+        UIView *found = [self hostingViewInRoot:subview];
+        if (found) return found;
+    }
+    return nil;
+}
+
++ (UIView *)liftedHostingViewInWindow:(UIWindow *)window {
+    if (![window isKindOfClass:UIWindow.class] || !window) return nil;
+    UIViewController *rootController = window.rootViewController;
+    if (!rootController || !rootController.isViewLoaded) return nil;
+    UIView *root = rootController.view;
+    if (!root) return nil;
+    UIView *hosting = [self hostingViewInRoot:root];
+    if (!hosting) return nil;
+
     LCOSHostingPlacement *placement = objc_getAssociatedObject(hosting, LCOSHostingPlacementKey);
     if (!placement) {
         placement = [LCOSHostingPlacement new];
@@ -37,21 +49,33 @@ static const void *LCOSHostingPlacementKey = &LCOSHostingPlacementKey;
     }
     if (hosting.superview != root) [root addSubview:hosting];
     [root bringSubviewToFront:hosting];
-    CGRect bounds = [root convertRect:host.bounds fromView:host];
-    if (bounds.size.width <= 0 || bounds.size.height <= 0) return;
-    if (!CGRectEqualToRect(hosting.frame, bounds)) hosting.frame = bounds;
+    CGRect bounds = root.bounds;
+    if (bounds.size.width > 0 && bounds.size.height > 0 && !CGRectEqualToRect(hosting.frame, bounds)) {
+        hosting.frame = bounds;
+    }
     hosting.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    return hosting;
+}
+
++ (void)liftForWindow:(UIViewController *)controller {
+    if (![controller isKindOfClass:UIViewController.class] || !controller) return;
+    UIView *view = controller.view;
+    if (!view) return;
+    UIWindow *window = view.window;
+    if (!window) return;
+    (void)[self liftedHostingViewInWindow:window];
 }
 
 + (void)restoreForWindow:(UIViewController *)controller {
-    if (![controller isKindOfClass:UIViewController.class]) return;
+    if (![controller isKindOfClass:UIViewController.class] || !controller) return;
     UIView *hosting = controller.view.superview;
     if (!hosting) return;
     LCOSHostingPlacement *placement = objc_getAssociatedObject(hosting, LCOSHostingPlacementKey);
     if (!placement) return;
     UIView *parent = placement.parent;
     if (parent && hosting.superview != parent) {
-        [parent insertSubview:hosting atIndex:MIN(placement.index, parent.subviews.count)];
+        NSUInteger index = MIN(placement.index, parent.subviews.count);
+        [parent insertSubview:hosting atIndex:index];
     }
     if (placement.frame.size.width > 0 && placement.frame.size.height > 0) hosting.frame = placement.frame;
     hosting.autoresizingMask = placement.autoresizing;
