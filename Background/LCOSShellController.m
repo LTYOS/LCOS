@@ -32,9 +32,11 @@
 - (void)handlePan:(UIPanGestureRecognizer *)gesture { if (self.onPan) self.onPan(gesture); }
 - (void)handleTap:(UITapGestureRecognizer *)gesture { if (gesture.state == UIGestureRecognizerStateEnded && self.onTap) self.onTap(); }
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)recognizer {
-    if (![recognizer isKindOfClass:UIPanGestureRecognizer.class]) return YES;
-    CGPoint velocity = [(UIPanGestureRecognizer *)recognizer velocityInView:self];
-    return velocity.x < -10 && fabs(velocity.x) > fabs(velocity.y);
+    // No velocity gate: a slow or slightly diagonal edge drag used to fail here
+    // and the gesture never began, which made the navigation bar look dead once
+    // it had faded. The pan always begins; handleEdge only advances on a real
+    // leftward drag, so the app's own gestures are not stolen.
+    return YES;
 }
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)recognizer shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other { return NO; }
 @end
@@ -56,6 +58,7 @@
 @property (nonatomic, strong) NSTimer *dwellTimer;
 @property (nonatomic, assign) BOOL transitionActive;
 @property (nonatomic, assign) BOOL launchingBackground;
+@property (nonatomic, assign) BOOL openingSwitcher;
 @property (nonatomic, assign) BOOL dwellReached;
 @property (nonatomic, assign) BOOL lastTaskIsBackground;
 @property (nonatomic, assign) CGFloat startX;
@@ -65,6 +68,8 @@
 @property (nonatomic, strong) NSMutableDictionary *taskState;
 /// "Home" 在 LCOS 里就是桌面：任务隐藏后必须重新挂回，否则落点是宿主原生界面。
 - (void)restoreLCOShome;
+/// 桌面在 LCOS 前台且没有应用在舞台上：此时边缘手势进后台，不是"返回桌面"。
+- (BOOL)isDesktopFrontmost;
 @end
 
 @implementation LCOSShellController
@@ -240,21 +245,47 @@
 - (void)handleEdge:(UIPanGestureRecognizer *)gesture {
     CGPoint point = [gesture locationInView:self.overlay];
     if (gesture.state == UIGestureRecognizerStateBegan) {
-        if (self.transitionActive || self.isBackgroundVisible || self.overlay.rootViewController.presentedViewController) {
+        if (self.isBackgroundVisible || self.overlay.rootViewController.presentedViewController) {
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: edge begin rejected (background or modal)", self.name]];
+            [self resetTransition];
             gesture.enabled = NO;
             gesture.enabled = YES;
             return;
         }
-        self.transitionActive = YES;
+        if (self.transitionActive) {
+            // A previous gesture left the transition set without ever ending;
+            // without this recovery every later touch is swallowed silently.
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: edge begin recovered stale transition", self.name]];
+            [self resetTransition];
+        }
         self.launchingBackground = NO;
         self.dwellReached = NO;
         self.startX = point.x;
         self.travel = 0;
         self.lastTaskIsBackground = NO;
+        self.openingSwitcher = NO;
+
+        // The desktop is never the task to dismiss. With something in the
+        // background its edge opens the switcher; with nothing running it does
+        // not respond at all, the way iOS treats a home screen with no cards.
+        if (self.isDesktopFrontmost) {
+            if (![self.tasks hasRunningTasksFromLCOS:self.fromLCOS]) {
+                [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: edge ignored, no background task", self.name]];
+                return;
+            }
+            self.transitionActive = YES;
+            self.openingSwitcher = YES;
+            self.navigationBar.transform = CGAffineTransformIdentity;
+            self.navigationBar.alpha = 1;
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: edge begin (desktop to switcher)", self.name]];
+            return;
+        }
+
+        self.transitionActive = YES;
         [self prepareTaskStage];
         if (self.hasActiveTask && !self.taskState) {
-            self.transitionActive = NO;
-            self.navigationBar.alpha = 0;
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: edge begin rejected (no verified task stage)", self.name]];
+            [self resetTransition];
             gesture.enabled = NO;
             gesture.enabled = YES;
             return;
@@ -263,8 +294,15 @@
         self.navigationBar.alpha = 1;
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: navigation began", self.name]];
     } else if (self.transitionActive && gesture.state == UIGestureRecognizerStateChanged) {
-        if (self.launchingBackground) return;
-        self.travel = MAX(0, self.startX - point.x);
+        CGPoint translation = [gesture translationInView:self.overlay];
+        if (translation.x >= -6 || fabs(translation.y) > fabs(translation.x)) {
+            self.travel = 0;
+            [self cancelDwell];
+            self.dwellReached = NO;
+            return;
+        }
+        self.travel = MAX(0, -translation.x);
+        if (self.openingSwitcher || self.launchingBackground) return;
         if (self.travel >= 8) {
             if (self.dwellTimer && hypot(point.x - self.dwellPoint.x, point.y - self.dwellPoint.y) > 6) {
                 [self cancelDwell];
@@ -275,6 +313,16 @@
         [self updateInteractiveProgress];
     } else if (self.transitionActive && (gesture.state == UIGestureRecognizerStateEnded || gesture.state == UIGestureRecognizerStateCancelled || gesture.state == UIGestureRecognizerStateFailed)) {
         [self cancelDwell];
+        if (self.openingSwitcher) {
+            self.openingSwitcher = NO;
+            if (gesture.state == UIGestureRecognizerStateEnded && self.travel >= 24) {
+                [self showBackground];
+            } else {
+                [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: desktop edge cancelled", self.name]];
+                [self resetTransition];
+            }
+            return;
+        }
         BOOL dwell = self.dwellReached;
         self.dwellReached = NO;
         CGFloat velocity = [gesture velocityInView:self.overlay].x;
@@ -289,6 +337,10 @@
         if (!self.taskState) home = NO;
         [self finishTransitionHome:home cancelled:gesture.state != UIGestureRecognizerStateEnded];
     }
+}
+
+- (BOOL)isDesktopFrontmost {
+    return self.fromLCOS && LCOSCore.sharedInstance.isLauncherVisible;
 }
 
 - (void)updateInteractiveProgress {
@@ -337,6 +389,10 @@
     }
     UIView *returningTask = self.activeTask;
     [self restoreTaskStage];
+    // The desktop covers the host window, so it must come back before the task
+    // is hidden; the other order exposes LiveContainer's native interface for
+    // exactly the frames the desktop used to be rebuilt in.
+    if (self.fromLCOS) [self restoreLCOShome];
     for (UIView *task in [self.tasks runningTasksFromLCOS:self.fromLCOS]) {
         task.hidden = YES;
         task.alpha = 0;
@@ -348,12 +404,11 @@
     if (self.fromLCOS) [[LCOSVirtualWindowCoordinator shared] leaveLCOSForeground];
     [self resetTransition];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: returned home, tasks hidden", self.name]];
-    if (self.fromLCOS) [self restoreLCOShome];
 }
 
-// "Home" in LCOS means the LCOS desktop. The desktop is removed during a launch
-// handoff, so returning from a task must mount it again; leaving nothing mounted
-// is what dropped every return onto LiveContainer's native interface.
+// "Home" in LCOS means the LCOS desktop. A launch handoff only suspends it, so
+// returning from a task resumes the mounted desktop instantly; if that ever
+// fails to mount, the return would land on LiveContainer's native interface.
 - (void)restoreLCOShome {
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: restoring LCOS home", self.name]];
     [LCOSCore.sharedInstance showLauncherImmediately];
@@ -373,6 +428,7 @@
 - (void)resetTransition {
     self.transitionActive = NO;
     self.launchingBackground = NO;
+    self.openingSwitcher = NO;
     self.dwellReached = NO;
     self.travel = 0;
     [self cancelDwell];
@@ -407,12 +463,15 @@
     // Never replace their real host lifecycle with an empty or borrowed view.
     NSArray<UIView *> *availableTasks = [self.tasks runningTasksFromLCOS:self.fromLCOS];
     UIView *currentTask = self.activeTask ?: [self.tasks activeTaskFromLCOS:self.fromLCOS];
+    // Entering from the desktop: nothing is on stage, so the scene check below
+    // does not apply and the desktop itself is the backdrop.
+    BOOL desktopEntry = self.isDesktopFrontmost;
     if (!currentTask && availableTasks.count == 0) {
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: switcher unavailable without virtual tasks", self.name]];
         [self resetTransition];
         return;
     }
-    if (currentTask.window.windowScene && currentTask.window.windowScene != self.overlay.windowScene) {
+    if (!desktopEntry && currentTask.window.windowScene && currentTask.window.windowScene != self.overlay.windowScene) {
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: native Scene left to host", self.name]];
         [self resetTransition];
         return;
@@ -425,9 +484,8 @@
     self.switcher = [[LCOSBackgroundView alloc] initWithFrame:self.root.bounds];
     self.switcher.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     self.switcher.backgroundColor = self.fromLCOS ? UIColor.clearColor : [UIColor colorWithWhite:0.10 alpha:0.35];
-    if (self.fromLCOS && self.launcherView && self.launcherView != self.switcher) {
-        [self.root insertSubview:self.launcherView belowSubview:self.navigationBar];
-    }
+    // The desktop is never re-parented. It stays inside its container and the
+    // layer contract puts it below the switcher and the chrome.
     self.switcher.onHome = ^{ [self hideBackground]; };
     self.switcher.onActivateTask = ^BOOL(UIView *task) {
         return [[LCOSTaskRegistry shared] isTaskRunning:task];
@@ -488,7 +546,7 @@
     self.activeTask = nil;
     self.hasActiveTask = NO;
     [self resetTransition];
-    [self.root bringSubviewToFront:self.switcher];
+    [LCOSCore.sharedInstance layoutSystemLayers];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: background presented", self.name]];
 }
 
@@ -513,6 +571,9 @@
     _backgroundView = nil;
     ((LCOSPassThroughWindow *)self.overlay).backgroundView = nil;
     [self restoreNativeWindowInteraction];
+    // Same order as returnHome: the desktop is already mounted, resume it first
+    // so hiding the tasks never exposes the host's native interface.
+    if (self.fromLCOS) [self restoreLCOShome];
     for (UIView *task in [self.tasks runningTasksFromLCOS:self.fromLCOS]) {
         task.hidden = YES;
         task.alpha = 0;
@@ -522,7 +583,6 @@
     self.hasActiveTask = NO;
     [self resetTransition];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: background closed, interaction restored", self.name]];
-    if (self.fromLCOS) [self restoreLCOShome];
 }
 
 @end
