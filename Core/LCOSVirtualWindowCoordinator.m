@@ -166,16 +166,26 @@ static void LCOSHideDock(id self, SEL _cmd) {
 + (BOOL)applyFullscreenToTaskView:(UIView *)view controller:(UIViewController *)controller {
     if (!view.superview) return NO;
     UIView *hosting = view.superview;
-    if (!CGRectEqualToRect(view.frame, hosting.bounds)) view.frame = hosting.bounds;
-    view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    view.layer.cornerRadius = 0;
-    view.layer.borderWidth = 0;
-    @try { [controller setValue:@YES forKey:@"isMaximized"]; } @catch (NSException *exception) {}
-    UIView *bar = [self hostViewForKey:@"navigationBar" onController:controller];
-    UIView *handle = [self hostViewForKey:@"resizeHandle" onController:controller];
-    if (bar) { bar.hidden = YES; bar.alpha = 0; }
-    if (handle) { handle.hidden = YES; handle.alpha = 0; }
-    return bar != nil;
+    BOOL animationsEnabled = UIView.areAnimationsEnabled;
+    [UIView setAnimationsEnabled:NO];
+    @try {
+        if (!CGRectEqualToRect(view.frame, hosting.bounds)) view.frame = hosting.bounds;
+        view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        view.layer.cornerRadius = 0;
+        view.layer.borderWidth = 0;
+        @try { [controller setValue:@YES forKey:@"isMaximized"]; } @catch (NSException *exception) {}
+        UIView *bar = [self hostViewForKey:@"navigationBar" onController:controller];
+        UIView *handle = [self hostViewForKey:@"resizeHandle" onController:controller];
+        if (bar) { bar.hidden = YES; bar.alpha = 0; }
+        if (handle) { handle.hidden = YES; handle.alpha = 0; }
+        // Collapse the stack view here, inside the same pass, so the first frame
+        // that can be seen never carries the 44pt window-bar slot.
+        [view setNeedsLayout];
+        [view layoutIfNeeded];
+        return bar != nil;
+    } @finally {
+        [UIView setAnimationsEnabled:animationsEnabled];
+    }
 }
 
 - (BOOL)activateTask:(UIView *)view controller:(UIViewController *)controller fromLCOS:(BOOL)fromLCOS {
@@ -195,7 +205,7 @@ static void LCOSHideDock(id self, SEL _cmd) {
                 // so verify and repair once more before the desktop uncovers it.
                 BOOL barHidden = [LCOSVirtualWindowCoordinator applyFullscreenToTaskView:view controller:controller];
                 [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                    @"LCOS Window: fullscreen applied bar=%d frame=%@ bounds=%@ hidden=%d",
+                    @"LCOS Window: fullscreen applied bar=%d layout=1 frame=%@ bounds=%@ hidden=%d",
                     barHidden, NSStringFromCGRect(view.frame),
                     NSStringFromCGRect(view.superview ? view.superview.bounds : CGRectZero),
                     view.hidden]];
