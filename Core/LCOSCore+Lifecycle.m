@@ -30,6 +30,28 @@
 }
 
 - (void)showLauncher {
+    // The desktop was suspended by a launch handoff, not destroyed. Resuming it
+    // is not a shell switch, so it must never be gated, and it never rebuilds.
+    if (self.launcherSuspended && self.launcherContainer && self.launcherView) {
+        [[LCOSLogManager sharedManager] forceLog:@"LCOS Launcher: presentation resumed"];
+        self.overlayWindow.hidden = NO;
+        self.launcherContainer.view.hidden = NO;
+        self.launcherContainer.view.alpha = 1.0;
+        self.launcherContainer.view.transform = CGAffineTransformIdentity;
+        if (self.launcherView.isViewLoaded) {
+            self.launcherView.view.hidden = NO;
+            self.launcherView.view.alpha = 1.0;
+        }
+        [self setLauncherRoundedCorners:NO];
+        self.isLauncherVisible = YES;
+        self.launcherSuspended = NO;
+        self.launcherTransitionActive = NO;
+        self.rightEdgeZone.hidden = YES;
+        self.navigationBar.hidden = YES;
+        [self saveLauncherState];
+        [self updateInteractionState];
+        return;
+    }
     if (!self.isGuestNavigation && !self.isLauncherVisible && ![self canSwitchShellFromLCOS:NO]) return;
     if (self.isLauncherVisible || self.isBackgroundVisible ||
         (self.launcherTransitionActive && !self.dockTransitionActive)) return;
@@ -221,6 +243,27 @@
         [NSNotificationCenter.defaultCenter postNotificationName:@"LCOSLauncherGestureActive" object:@NO];
         [self setLauncherRoundedCorners:NO];
         self.launcherContainer.view.transform = CGAffineTransformIdentity;
+
+        // A launch handoff only suspends the desktop. Rebuilding it on return is
+        // what flashed LiveContainer's native interface for a few frames, so the
+        // container and its view stay mounted and hidden until the user leaves
+        // LCOS for good (three-finger exit), which is the only path that tears
+        // it down.
+        if (preserveState && self.launcherContainer && self.launcherView) {
+            self.launcherContainer.view.hidden = YES;
+            if (self.launcherView.isViewLoaded) self.launcherView.view.hidden = YES;
+            self.isLauncherVisible = NO;
+            self.launcherSuspended = YES;
+            self.overlayLongPressGesture.enabled = YES;
+            [[LCOSLogManager sharedManager] forceLog:@"LCOSCore: overlayLongPressGesture enabled (launcher suspended)"];
+            [[LCOSLogManager sharedManager] forceLog:@"LCOSCore: launcher suspended (mounted, hidden)"];
+            [[LCOSLogManager sharedManager] forceLog:@"LCOSCore: launcher state kept for next launch"];
+            self.launcherTransitionActive = NO;
+            [self layoutSystemLayers];
+            [self updateInteractionState];
+            return;
+        }
+
         [self.launcherView willMoveToParentViewController:nil];
         if (self.launcherView.isViewLoaded) [self.launcherView.view removeFromSuperview];
         [self.launcherView removeFromParentViewController];
@@ -235,6 +278,7 @@
         }
         
         self.isLauncherVisible = NO;
+        self.launcherSuspended = NO;
         
         // Re-enable overlay window gesture when launcher is hidden
         self.overlayLongPressGesture.enabled = YES;

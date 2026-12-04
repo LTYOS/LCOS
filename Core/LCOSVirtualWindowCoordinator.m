@@ -15,9 +15,11 @@
 @property (nonatomic, assign) BOOL savedHostCollapseValid;
 @property (nonatomic, assign) BOOL savedHostCollapse;
 @property (nonatomic, assign) BOOL chromeSuppressed;
+@property (nonatomic, assign) BOOL hostCollapsePrepared;
 @property (nonatomic, assign) BOOL LCOSForeground;
 @property (nonatomic, assign) NSUInteger transitionGeneration;
 - (void)setHostChromeSuppressed:(BOOL)suppressed controller:(UIViewController *)controller;
+- (void)waitForHostDockCollapseAttempt:(NSUInteger)attempt completion:(void (^)(BOOL collapsed))completion;
 @end
 
 static void (*orig_showDock)(id, SEL);
@@ -83,6 +85,61 @@ static void LCOSShowDock(id self, SEL _cmd);
     [[LCOSLogManager sharedManager] forceLog:@"LCOS Window: verified host Dock visibility hooks installed"];
 }
 
+- (BOOL)isHostDockCollapsed {
+    id manager = [self dockManager];
+    SEL getCollapsed = NSSelectorFromString(@"isCollapsed");
+    if (!manager || ![manager respondsToSelector:getCollapsed]) return NO;
+    return ((BOOL (*)(id, SEL))objc_msgSend)(manager, getCollapsed);
+}
+
+// The host's own rule is hideWindowBar = MultitaskDockManager.isCollapsed &&
+// isMaximized, evaluated in setupDecoratedView's first layout. Collapsing the
+// Dock in the same turn as the dispatch is too late (toggleDockCollapse is
+// async) and leaves one windowed frame on screen. Collapse first, wait for the
+// published state, then dispatch.
+- (void)prepareHostForFullscreenCreationWithCompletion:(void (^)(BOOL collapsed))completion {
+    if (!completion) return;
+    id manager = [self dockManager];
+    SEL getCollapsed = NSSelectorFromString(@"isCollapsed");
+    SEL toggleCollapsed = NSSelectorFromString(@"toggleDockCollapse");
+    if (!manager || ![manager respondsToSelector:getCollapsed]) {
+        completion(NO);
+        return;
+    }
+    if (!self.savedHostCollapseValid) {
+        self.savedHostCollapse = [self isHostDockCollapsed];
+        self.savedHostCollapseValid = YES;
+    }
+    if ([self isHostDockCollapsed]) {
+        completion(YES);
+        return;
+    }
+    if (![manager respondsToSelector:toggleCollapsed]) {
+        completion(NO);
+        return;
+    }
+    self.hostCollapsePrepared = YES;
+    ((void (*)(id, SEL))objc_msgSend)(manager, toggleCollapsed);
+    [self waitForHostDockCollapseAttempt:0 completion:completion];
+}
+
+- (void)waitForHostDockCollapseAttempt:(NSUInteger)attempt completion:(void (^)(BOOL collapsed))completion {
+    if ([self isHostDockCollapsed]) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Launch: host dock collapsed before creation waits=%lu", (unsigned long)attempt]];
+        completion(YES);
+        return;
+    }
+    if (attempt >= 10) {
+        [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: host dock did not report collapsed before creation"];
+        completion(NO);
+        return;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        [self waitForHostDockCollapseAttempt:attempt + 1 completion:completion];
+    });
+}
+
 - (void)setHostChromeSuppressed:(BOOL)suppressed controller:(UIViewController *)controller {
     id manager = [self dockManager];
     if (self.chromeSuppressed == suppressed) {
@@ -101,15 +158,18 @@ static void LCOSShowDock(id self, SEL _cmd);
             self.savedHostCollapse = ((BOOL (*)(id, SEL))objc_msgSend)(manager, getCollapsed);
             self.savedHostCollapseValid = YES;
         }
-        if (self.savedHostCollapseValid && !self.savedHostCollapse && [manager respondsToSelector:toggleCollapsed]) {
+        if (!self.hostCollapsePrepared && self.savedHostCollapseValid && !self.savedHostCollapse && [manager respondsToSelector:toggleCollapsed]) {
             // Public host action: collapse once, then notifyDockCollapseChanged
             // recalculates the maximized window's real constraints and insets.
             ((void (*)(id, SEL))objc_msgSend)(manager, toggleCollapsed);
         }
-        if ([controller respondsToSelector:@selector(updateVerticalConstraints)]) [controller updateVerticalConstraints];
+        // Never call updateVerticalConstraints here. toggleDockCollapse flips
+        // isCollapsed one runloop later, so a call in this turn evaluates
+        // hideWindowBar as NO and writes the window bar back to visible.
     } else if (self.savedHostCollapseValid && [manager respondsToSelector:toggleCollapsed]) {
         if (!self.savedHostCollapse) ((void (*)(id, SEL))objc_msgSend)(manager, toggleCollapsed);
         self.savedHostCollapseValid = NO;
+        self.hostCollapsePrepared = NO;
         SEL notify = NSSelectorFromString(@"notifyDockCollapseChanged");
         if ([manager respondsToSelector:notify]) ((void (*)(id, SEL))objc_msgSend)(manager, notify);
     }
@@ -174,10 +234,12 @@ static void LCOSHideDock(id self, SEL _cmd) {
         view.layer.cornerRadius = 0;
         view.layer.borderWidth = 0;
         @try { [controller setValue:@YES forKey:@"isMaximized"]; } @catch (NSException *exception) {}
+        // The host hides its own navigationBar and resizeHandle in the first
+        // layout when MultitaskDockManager.isCollapsed && isMaximized are both
+        // true. The Dock is collapsed before the dispatch, so that state is
+        // already correct here; writing the bar from this side only races the
+        // host's layout animation, which is what produced the visible bar.
         UIView *bar = [self hostViewForKey:@"navigationBar" onController:controller];
-        UIView *handle = [self hostViewForKey:@"resizeHandle" onController:controller];
-        if (bar) { bar.hidden = YES; bar.alpha = 0; }
-        if (handle) { handle.hidden = YES; handle.alpha = 0; }
         // Collapse the stack view here, inside the same pass, so the first frame
         // that can be seen never carries the 44pt window-bar slot.
         [view setNeedsLayout];
@@ -197,16 +259,33 @@ static void LCOSHideDock(id self, SEL _cmd) {
         self.LCOSForeground = YES;
         [self setHostChromeSuppressed:YES controller:controller];
         [LCOSVirtualWindowCoordinator applyFullscreenToTaskView:view controller:controller];
-        if (firstConfigure) {
+        // Runs on every activation, foregrounded tasks included: a task that
+        // comes back from the background may still carry the bar the host drew
+        // while its Dock was expanded again.
+        {
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (!view.superview || !view.window) return;
                 [self setHostChromeSuppressed:YES controller:controller];
-                // The host lays its decoration out before the view is attached,
-                // so verify and repair once more before the desktop uncovers it.
-                BOOL barHidden = [LCOSVirtualWindowCoordinator applyFullscreenToTaskView:view controller:controller];
+                // The host decides the bar on its own (collapsed && maximized).
+                // Only restate that decision when it left the bar visible, and
+                // never write the opposite state.
+                BOOL barFound = [LCOSVirtualWindowCoordinator applyFullscreenToTaskView:view controller:controller];
+                UIView *bar = [LCOSVirtualWindowCoordinator hostViewForKey:@"navigationBar" onController:controller];
+                UIView *handle = [LCOSVirtualWindowCoordinator hostViewForKey:@"resizeHandle" onController:controller];
+                BOOL collapsed = [self isHostDockCollapsed];
+                if (collapsed && bar && !bar.hidden) {
+                    BOOL animationsEnabled = UIView.areAnimationsEnabled;
+                    [UIView setAnimationsEnabled:NO];
+                    bar.hidden = YES;
+                    bar.alpha = 0;
+                    if (handle) { handle.hidden = YES; handle.alpha = 0; }
+                    [view layoutIfNeeded];
+                    [UIView setAnimationsEnabled:animationsEnabled];
+                    [[LCOSLogManager sharedManager] forceLog:@"LCOS Window: chrome re-asserted (host left bar visible while collapsed)"];
+                }
                 [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                    @"LCOS Window: fullscreen applied bar=%d layout=1 frame=%@ bounds=%@ hidden=%d",
-                    barHidden, NSStringFromCGRect(view.frame),
+                    @"LCOS Window: fullscreen applied bar=%d handleHidden=%d collapsed=%d layout=1 frame=%@ bounds=%@ hidden=%d",
+                    barFound, handle.hidden, collapsed, NSStringFromCGRect(view.frame),
                     NSStringFromCGRect(view.superview ? view.superview.bounds : CGRectZero),
                     view.hidden]];
             });
