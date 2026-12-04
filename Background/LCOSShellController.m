@@ -7,39 +7,9 @@
 #import "LCOSLaunchBridge.h"
 #import "LCOSCore.h"
 #import "LCOSVirtualWindowCoordinator.h"
+#import "LCOSEdgeZone.h"
+#import <QuartzCore/QuartzCore.h>
 
-@interface LCOSEdgeZone : UIView <UIGestureRecognizerDelegate>
-@property (nonatomic, copy) void (^onPan)(UIPanGestureRecognizer *gesture);
-@property (nonatomic, copy) void (^onTap)(void);
-@end
-@implementation LCOSEdgeZone
-- (instancetype)initWithFrame:(CGRect)frame {
-    self = [super initWithFrame:frame];
-    if (self) {
-        UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)];
-        pan.maximumNumberOfTouches = 1;
-        pan.cancelsTouchesInView = NO;
-        pan.delegate = self;
-        [self addGestureRecognizer:pan];
-        UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleTap:)];
-        tap.cancelsTouchesInView = NO;
-        tap.delegate = self;
-        [tap requireGestureRecognizerToFail:pan];
-        [self addGestureRecognizer:tap];
-    }
-    return self;
-}
-- (void)handlePan:(UIPanGestureRecognizer *)gesture { if (self.onPan) self.onPan(gesture); }
-- (void)handleTap:(UITapGestureRecognizer *)gesture { if (gesture.state == UIGestureRecognizerStateEnded && self.onTap) self.onTap(); }
-- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)recognizer {
-    // No velocity gate: a slow or slightly diagonal edge drag used to fail here
-    // and the gesture never began, which made the navigation bar look dead once
-    // it had faded. The pan always begins; handleEdge only advances on a real
-    // leftward drag, so the app's own gestures are not stolen.
-    return YES;
-}
-- (BOOL)gestureRecognizer:(UIGestureRecognizer *)recognizer shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other { return NO; }
-@end
 
 @interface LCOSShellController ()
 @property (nonatomic, assign) BOOL fromLCOS;
@@ -68,6 +38,8 @@
 @property (nonatomic, strong) NSMutableDictionary *taskState;
 /// "Home" 在 LCOS 里就是桌面：任务隐藏后必须重新挂回，否则落点是宿主原生界面。
 - (void)restoreLCOShome;
+/// 同上，但不立即重算穿透区域：调用方要在同一个 CATransaction 里完成翻面。
+- (void)restoreLCOShomeRefreshingInteraction:(BOOL)refresh;
 /// 桌面在 LCOS 前台且没有应用在舞台上：此时边缘手势进后台，不是"返回桌面"。
 - (BOOL)isDesktopFrontmost;
 @end
@@ -157,6 +129,9 @@
     self.edgeZone.hidden = !allowed;
     // Hidden zones must not compete for the other shell's edge gestures.
     self.edgeZone.userInteractionEnabled = allowed;
+    // The LCOS shell owns the right edge of its own desktop and of every task it
+    // launched, so the edge stays reachable at any height after the bar fades.
+    self.edgeZone.extendsToFullEdge = self.fromLCOS && allowed;
     if (!allowed) {
         [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(fadeNavigationBar) object:nil];
         [self.navigationBar.layer removeAllAnimations];
@@ -295,7 +270,7 @@
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: navigation began", self.name]];
     } else if (self.transitionActive && gesture.state == UIGestureRecognizerStateChanged) {
         CGPoint translation = [gesture translationInView:self.overlay];
-        if (translation.x >= -6 || fabs(translation.y) > fabs(translation.x)) {
+        if (translation.x >= -6 || fabs(translation.y) > fabs(translation.x) * 1.5) {
             self.travel = 0;
             [self cancelDwell];
             self.dwellReached = NO;
@@ -315,10 +290,15 @@
         [self cancelDwell];
         if (self.openingSwitcher) {
             self.openingSwitcher = NO;
-            if (gesture.state == UIGestureRecognizerStateEnded && self.travel >= 24) {
+            CGFloat edgeVelocity = [gesture velocityInView:self.overlay].x;
+            BOOL swipe = gesture.state == UIGestureRecognizerStateEnded &&
+                (self.travel >= 12 || (self.travel >= 4 && edgeVelocity < -120));
+            if (swipe) {
                 [self showBackground];
             } else {
-                [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: desktop edge cancelled", self.name]];
+                [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                    @"%@: desktop edge cancelled travel=%.1f velocity=%.0f state=%ld",
+                    self.name, self.travel, edgeVelocity, (long)gesture.state]];
                 [self resetTransition];
             }
             return;
@@ -391,16 +371,24 @@
     [self restoreTaskStage];
     // The desktop covers the host window, so it must come back before the task
     // is hidden; the other order exposes LiveContainer's native interface for
-    // exactly the frames the desktop used to be rebuilt in.
-    if (self.fromLCOS) [self restoreLCOShome];
-    for (UIView *task in [self.tasks runningTasksFromLCOS:self.fromLCOS]) {
-        task.hidden = YES;
-        task.alpha = 0;
-        task.userInteractionEnabled = NO;
-    }
+    // exactly the frames the desktop needs to become visible again. Both flips
+    // belong to one transaction, with no interaction refresh in between, so the
+    // compositor never shows a frame with neither the desktop nor the task.
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    [UIView performWithoutAnimation:^{
+        if (self.fromLCOS) [self restoreLCOShomeRefreshingInteraction:NO];
+        for (UIView *task in [self.tasks runningTasksFromLCOS:self.fromLCOS]) {
+            task.hidden = YES;
+            task.alpha = 0;
+            task.userInteractionEnabled = NO;
+        }
+        [self restoreNativeWindowInteraction];
+    }];
+    [CATransaction commit];
+    if (self.fromLCOS) [LCOSCore.sharedInstance refreshInteractionState];
     self.activeTask = returningTask;
     self.hasActiveTask = returningTask != nil;
-    [self restoreNativeWindowInteraction];
     if (self.fromLCOS) [[LCOSVirtualWindowCoordinator shared] leaveLCOSForeground];
     [self resetTransition];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: returned home, tasks hidden", self.name]];
@@ -410,9 +398,13 @@
 // returning from a task resumes the mounted desktop instantly; if that ever
 // fails to mount, the return would land on LiveContainer's native interface.
 - (void)restoreLCOShome {
+    [self restoreLCOShomeRefreshingInteraction:YES];
+}
+
+- (void)restoreLCOShomeRefreshingInteraction:(BOOL)refresh {
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: restoring LCOS home", self.name]];
     [LCOSCore.sharedInstance showLauncherImmediately];
-    [LCOSCore.sharedInstance refreshInteractionState];
+    if (refresh) [LCOSCore.sharedInstance refreshInteractionState];
     if (!LCOSCore.sharedInstance.isLauncherVisible) {
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: LCOS home mount failed; desktop retained", self.name]];
     }
@@ -572,13 +564,20 @@
     ((LCOSPassThroughWindow *)self.overlay).backgroundView = nil;
     [self restoreNativeWindowInteraction];
     // Same order as returnHome: the desktop is already mounted, resume it first
-    // so hiding the tasks never exposes the host's native interface.
-    if (self.fromLCOS) [self restoreLCOShome];
-    for (UIView *task in [self.tasks runningTasksFromLCOS:self.fromLCOS]) {
-        task.hidden = YES;
-        task.alpha = 0;
-        task.userInteractionEnabled = NO;
-    }
+    // so hiding the tasks never exposes the host's native interface. One
+    // transaction, no interaction refresh between the two flips.
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    [UIView performWithoutAnimation:^{
+        if (self.fromLCOS) [self restoreLCOShomeRefreshingInteraction:NO];
+        for (UIView *task in [self.tasks runningTasksFromLCOS:self.fromLCOS]) {
+            task.hidden = YES;
+            task.alpha = 0;
+            task.userInteractionEnabled = NO;
+        }
+    }];
+    [CATransaction commit];
+    if (self.fromLCOS) [LCOSCore.sharedInstance refreshInteractionState];
     self.activeTask = nil;
     self.hasActiveTask = NO;
     [self resetTransition];
