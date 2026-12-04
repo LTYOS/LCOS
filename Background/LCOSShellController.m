@@ -82,6 +82,7 @@
     __weak typeof(self) weakSelf = self;
     self.edgeZone.onPan = ^(UIPanGestureRecognizer *gesture) { [weakSelf handleEdge:gesture]; };
     self.edgeZone.onTap = ^{ [weakSelf showTapFeedback]; };
+    self.edgeZone.onTouchDown = ^{ [weakSelf showTapFeedback]; };
     [root addSubview:self.edgeZone];
     _navigationZone = self.edgeZone;
     [self updateNavigation];
@@ -105,9 +106,12 @@
     // Hidden zones must not compete for the other shell's edge gestures.
     self.edgeZone.userInteractionEnabled = allowed;
     // The LCOS shell owns the right edge of its own desktop and of every task it
-    // launched, so the edge stays reachable at any height after the bar fades.
-    BOOL ownsForeground = self.fromLCOS &&
-        (LCOSCore.sharedInstance.isLauncherVisible || lcosTaskFrontmost);
+    // launched; the native shell owns the edge of a native-launched task. Both
+    // extend to the full edge, otherwise a native app's bar only works in the
+    // 238pt middle band and looks dead everywhere else.
+    BOOL ownsForeground = (self.fromLCOS &&
+        (LCOSCore.sharedInstance.isLauncherVisible || lcosTaskFrontmost)) ||
+        (!self.fromLCOS && nativeTaskFrontmost);
     self.edgeZone.extendsToFullEdge = allowed && ownsForeground;
     if (!allowed) {
         [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(fadeNavigationBar) object:nil];
@@ -124,20 +128,47 @@
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: task not ready for activation", self.name]];
         return;
     }
+    // 冷启动的应用在首帧之前是一张空窗口，而桌面就在它下面。从"不在台上"变成
+    // 前台时用一次缩放淡入盖住那几帧：用户看到的是应用长出来，不是整屏黑一下。
+    // 这也是将来"从桌面图标放大"动画的落点。
+    BOOL wasOffStage = task.hidden || task.alpha < 0.1;
     self.activeTask = task;
     self.hasActiveTask = YES;
     [self.tasks activateTask:task fromLCOS:self.fromLCOS];
     [LCOSCore.sharedInstance reassertDesktopLayerOrder];
+    // activateTask 自己也可能触发结构式全屏并做首帧隐藏，所以在它之后再读。
+    LCOSVirtualWindowCoordinator *coordinator = [LCOSVirtualWindowCoordinator shared];
+    BOOL deferred = [coordinator isAppearanceDeferredForView:task];
+    // 原生列表启动的窗口由宿主自己的 animateViewAppearance 负责出场，不要抢。
+    BOOL appearing = deferred || (self.fromLCOS && wasOffStage);
     [task.layer removeAllAnimations];
     task.hidden = NO;
-    task.alpha = 1;
     task.userInteractionEnabled = YES;
+    if (appearing) {
+        if (deferred) [coordinator clearDeferredAppearanceForView:task];
+        task.alpha = 0;
+        task.transform = CGAffineTransformMakeScale(0.92, 0.92);
+        task.layer.cornerRadius = 26;
+        task.layer.masksToBounds = YES;
+        [UIView animateWithDuration:0.28 delay:0 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState animations:^{
+            task.alpha = 1;
+            task.transform = CGAffineTransformIdentity;
+            task.layer.cornerRadius = 0;
+        } completion:^(BOOL finished) {
+            if (!finished) return;
+            task.layer.masksToBounds = NO;
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: task appearance animated", self.name]];
+        }];
+    } else {
+        task.alpha = 1;
+    }
     [self updateNavigation];
     // The pass-through window caches the edge zone; refresh it now that this
     // shell owns the foreground task, and show the bar once so the way back is
-    // discoverable without hunting for the edge.
+    // discoverable without hunting for the edge. Native-launched tasks get the
+    // same bar: without it their right edge silently belongs to the app.
     [LCOSCore.sharedInstance refreshInteractionState];
-    if (self.fromLCOS) [self showTapFeedback];
+    [self showTapFeedback];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: task active", self.name]];
 }
 
@@ -321,8 +352,15 @@
         self.activeTask.alpha = originalAlpha;
         self.activeTask.layer.cornerRadius = originalRadius;
         self.navigationBar.transform = CGAffineTransformIdentity;
-        self.navigationBar.alpha = 0;
-    } completion:^(BOOL finished) { [self cancelTransition]; }];
+    } completion:^(BOOL finished) {
+        [self cancelTransition];
+        // cancelTransition 会把条清零。手势没走成也要留下"条在这里"的提示：
+        // 再给 2 秒可见窗口，而不是点了一下什么都没有。
+        self.navigationBar.transform = CGAffineTransformIdentity;
+        self.navigationBar.alpha = 1;
+        [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(fadeNavigationBar) object:nil];
+        [self performSelector:@selector(fadeNavigationBar) withObject:nil afterDelay:2.0];
+    }];
 }
 
 - (void)returnHome {

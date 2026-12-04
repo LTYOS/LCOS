@@ -4,7 +4,13 @@
 @implementation LCOSShellController (Navigation)
 
 - (void)showTapFeedback {
-    if (self.isBackgroundVisible || self.transitionActive) return;
+    if (self.isBackgroundVisible || self.transitionActive) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"%@: tap feedback ignored background=%d transition=%d",
+            self.name, self.isBackgroundVisible, self.transitionActive]];
+        return;
+    }
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: navigation tap feedback", self.name]];
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(fadeNavigationBar) object:nil];
     [self.navigationBar.layer removeAllAnimations];
     self.navigationBar.transform = CGAffineTransformIdentity;
