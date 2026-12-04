@@ -116,16 +116,19 @@ static NSInteger LCOSPreviousMaximizePreference = -1;
     if (LCOSPendingVirtualUUID.length && ![app.containerFolderName isEqualToString:LCOSPendingVirtualUUID]) return;
     [self clearPendingVirtualApp:app];
     [app finishLaunch];
-    // The window was decorated in this turn. Let the chrome suppression and the
-    // first fullscreen layout land before removing the desktop that covers them,
-    // so no frame of the host window bar can be seen.
-    dispatch_async(dispatch_get_main_queue(), ^{
-        BOOL dismissed = [LCOSCore.sharedInstance hideLauncherForLaunchHandoff];
-        [self restoreHostMaximizePreference];
-        [[LCOSLogManager sharedManager] forceLog:dismissed ?
-            @"LCOS Launch: desktop handoff complete" :
-            @"LCOS Launch: desktop handoff deferred"];
-    });
+    // The desktop covers the task until the host has actually laid the guest out
+    // in its final fullscreen geometry. Removing it any earlier exposes the
+    // host's empty window for a frame, which is the flash a desktop launch used
+    // to show.
+    [[LCOSVirtualWindowCoordinator shared] awaitFullscreenSettledForView:task timeout:0.5 completion:^(BOOL settled) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            BOOL dismissed = [LCOSCore.sharedInstance hideLauncherForLaunchHandoff];
+            [self restoreHostMaximizePreference];
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"LCOS Launch: desktop handoff complete settled=%d%@", settled,
+                dismissed ? @"" : @" deferred"]];
+        });
+    }];
 }
 
 + (void)launchApp:(LCOSAppModel *)app {
@@ -153,9 +156,14 @@ static NSInteger LCOSPreviousMaximizePreference = -1;
             }
             if ([[LCOSTaskRegistry shared] activateTaskWithUUID:uuid fromLCOS:fromLCOS]) {
                 [app finishLaunch];
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    [LCOSCore.sharedInstance hideLauncherForLaunchHandoff];
-                });
+                UIView *existing = [[LCOSTaskRegistry shared] activeTaskFromLCOS:fromLCOS];
+                [[LCOSVirtualWindowCoordinator shared] awaitFullscreenSettledForView:existing timeout:0.5 completion:^(BOOL settled) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        BOOL dismissed = [LCOSCore.sharedInstance hideLauncherForLaunchHandoff];
+                        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                            @"LCOS Launch: existing task handoff settled=%d dismissed=%d", settled, dismissed]];
+                    });
+                }];
                 return;
             }
             [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: existing task foreground unavailable, retaining real task and desktop"];

@@ -92,6 +92,19 @@
             return zone;
         }
     }
+    // A right-edge touch that reached this point was not inside the resolved
+    // navigation zone. Log the first few so a dead edge can be told apart from
+    // an app that simply ignored the drag.
+    if (event && event.type == UIEventTypeTouches && point.x >= self.bounds.size.width - 34.0) {
+        static NSUInteger LCOSEdgeMissLogs = 0;
+        if (LCOSEdgeMissLogs < 5) {
+            LCOSEdgeMissLogs += 1;
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"LCOS Touch: right edge miss x=%.0f y=%.0f zone=%@ hidden=%d",
+                point.x, point.y, zone ? NSStringFromClass(zone.class) : @"none",
+                zone ? (int)zone.hidden : -1]];
+        }
+    }
     // 1. While the desktop is visible, hit-test its own view hierarchy only.
     // Calling super here would also include sibling NativeShell edge zones,
     // allowing the inactive shell to steal navigation and background gestures.
@@ -180,6 +193,11 @@
     // for such a task, so routing the edge there makes the pass-through window
     // drop the touch entirely and back/switcher become unreachable.
     if ([[LCOSTaskRegistry shared] activeTaskFromLCOS:YES]) return self.lcosShell.navigationZone;
+    // The desktop is only destroyed when the user leaves LCOS, so a mounted
+    // launcher means LCOS still owns the shell even while the desktop is hidden
+    // behind a task. Returning the native shell's zone here hands back a hidden
+    // view and the pass-through window silently drops the edge swipe.
+    if (self.launcherContainer) return self.lcosShell.navigationZone;
     return self.nativeShell.navigationZone;
 }
 
