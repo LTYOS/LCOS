@@ -1,5 +1,6 @@
 #import "LCOSCore+Private.h"
 #import "LCOSLogManager.h"
+#import <objc/message.h>
 
 // Transparent regions pass touches to the native host. Only an active shell's
 // background or actual navigation zone may consume touches.
@@ -43,6 +44,22 @@
 @end
 
 @implementation LCOSPassThroughWindow
+
+// The cached navigationTouchZone property goes stale the moment the foreground
+// task, the desktop or the switcher changes hands, and a stale (hidden) zone
+// makes hitTest return nil, which passes every edge touch to the app. Resolve the
+// zone live from the core instead; this runs once per touch, not per frame.
+- (UIView *)resolvedNavigationZone {
+    Class coreClass = NSClassFromString(@"LCOSCore");
+    SEL sharedSelector = NSSelectorFromString(@"sharedInstance");
+    SEL zoneSelector = NSSelectorFromString(@"navigationTouchZone");
+    if (!coreClass || ![coreClass respondsToSelector:sharedSelector]) return self.navigationTouchZone;
+    id core = ((id (*)(id, SEL))objc_msgSend)(coreClass, sharedSelector);
+    if (![core respondsToSelector:zoneSelector]) return self.navigationTouchZone;
+    id zone = ((id (*)(id, SEL))objc_msgSend)(core, zoneSelector);
+    return [zone isKindOfClass:UIView.class] ? zone : self.navigationTouchZone;
+}
+
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     // Modal controllers presented in this window own their touches. Without
     // this early return the alert's confirmation button falls through to the
@@ -58,12 +75,21 @@
         return [super hitTest:point withEvent:event];
     }
     // Match the actual vertical navigation zone, not an invisible full-height strip.
-    if (self.navigationTouchZone && !self.navigationTouchZone.hidden) {
-        CGPoint localPoint = [self.navigationTouchZone convertPoint:point fromView:self];
-        if ([self.navigationTouchZone pointInside:localPoint withEvent:event]) {
+    UIView *zone = [self resolvedNavigationZone];
+    if (zone && !zone.hidden) {
+        CGPoint localPoint = [zone convertPoint:point fromView:self];
+        if ([zone pointInside:localPoint withEvent:event]) {
             // Shell edge zones are siblings of the launcher, not its children.
             // Route their narrow touch region explicitly before grid hit-testing.
-            return self.navigationTouchZone;
+            static __weak UIView *LCOSLastResolvedZone = nil;
+            if (zone != LCOSLastResolvedZone) {
+                LCOSLastResolvedZone = zone;
+                [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                    @"LCOS Touch: zone resolved %@ frame=%@ hidden=%d enabled=%d",
+                    NSStringFromClass(zone.class), NSStringFromCGRect(zone.frame),
+                    zone.hidden, zone.userInteractionEnabled]];
+            }
+            return zone;
         }
     }
     // 1. While the desktop is visible, hit-test its own view hierarchy only.
