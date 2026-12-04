@@ -313,7 +313,22 @@
         self.draggedTask = nil;
         BOOL remove = gesture.state == UIGestureRecognizerStateEnded &&
             (translation < -100 || [gesture velocityInView:self].y < -800);
-        if (remove && self.onCloseTask && self.onCloseTask(task)) return;
+        if (remove) {
+            // 只移除卡片：先把这张活视图和它的卡片阴影一起收掉，宿主 0.4 秒的
+            // 翻页动画才不会播出来，也不会留下一个空的深色圆角块。
+            NSValue *key = [self keyForTask:task];
+            LCOSTaskPlacement *placement = self.placements[key];
+            placement.shadow.hidden = YES;
+            self.cardProxies[key].hidden = YES;
+            task.hidden = YES;
+            task.alpha = 0;
+            if (self.onCloseTask && self.onCloseTask(task)) return;
+            // 宿主没有接受这次关闭：完整还原卡片。
+            placement.shadow.hidden = NO;
+            self.cardProxies[key].hidden = NO;
+            task.hidden = NO;
+            task.alpha = 1;
+        }
         [UIView animateWithDuration:0.25 animations:^{ [self placeTaskInCard:task]; }];
     }
 }

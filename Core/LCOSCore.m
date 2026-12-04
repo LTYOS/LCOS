@@ -83,6 +83,60 @@ static void lcos_makeKeyAndVisible(id self, SEL _cmd) {
     return LCOSCapturedHostMainWindow;
 }
 
+// 宿主窗口在 tweak 加载之前就已经 makeKeyAndVisible，swizzle 收不到它。桌面创建时
+// 拿不到窗口，就只能先显示在 overlay 里，等第一次启动派发时再搬进宿主窗口——那一次
+// 换父正是"第一次打开应用闪一下"的来源。这里在初始化阶段主动扫描，并短时重试。
+static NSInteger LCOSEarlyHostWindowAttempts = 0;
+static BOOL LCOSEarlyHostWindowRetryScheduled = NO;
+
++ (UIWindow *)scanHostMainWindow {
+    NSMutableArray<UIWindow *> *candidates = [NSMutableArray array];
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class]) continue;
+        UIWindowScene *windowScene = (UIWindowScene *)scene;
+        if (windowScene.activationState == UISceneActivationStateUnattached) continue;
+        for (UIWindow *window in windowScene.windows) {
+            if (![window isKindOfClass:UIWindow.class]) continue;
+            if (window.windowLevel != UIWindowLevelNormal) continue;
+            if ([window isKindOfClass:LCOSPassThroughWindow.class]) continue;
+            if (!window.rootViewController) continue;
+            // 宿主窗口就是当前的 key window；桌面接管之后 key 会变成 overlay，
+            // 那时 overlay 已被上面的类型过滤排除。
+            if (window.isKeyWindow) return window;
+            [candidates addObject:window];
+        }
+    }
+    // 退一步：LiveContainer 的主界面是 SwiftUI 的 UIHostingController。
+    for (UIWindow *window in candidates) {
+        if ([NSStringFromClass(window.rootViewController.class) containsString:@"HostingController"]) return window;
+    }
+    return candidates.firstObject;
+}
+
++ (UIWindow *)resolveHostMainWindowEarly {
+    if (LCOSCapturedHostMainWindow) return LCOSCapturedHostMainWindow;
+    UIWindow *found = [self scanHostMainWindow];
+    if (found) {
+        LCOSCapturedHostMainWindow = found;
+        LCOSEarlyHostWindowAttempts = 0;
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Window: host main window captured early %@ root=%@",
+            NSStringFromClass(found.class), NSStringFromClass(found.rootViewController.class)]];
+        return found;
+    }
+    if (LCOSEarlyHostWindowRetryScheduled || LCOSEarlyHostWindowAttempts >= 10) return nil;
+    LCOSEarlyHostWindowRetryScheduled = YES;
+    LCOSEarlyHostWindowAttempts += 1;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(50 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        LCOSEarlyHostWindowRetryScheduled = NO;
+        LCOSCore *core = [LCOSCore sharedInstance];
+        if ([LCOSCore resolveHostMainWindowEarly] && core.launcherContainer && core.isLauncherVisible) {
+            [core reassertDesktopLayerOrder];
+        }
+    });
+    return nil;
+}
+
 + (void)beginLaunchDispatch {
     LCOSLaunchDispatchStartedAt = [NSDate timeIntervalSinceReferenceDate];
 }
@@ -249,6 +303,10 @@ static BOOL LCOSAutoRestoreEnabled(void) {
         
     }
     
+    // 桌面必须能直接挂进宿主窗口。先主动捕获，拿不到就短时重试，避免它先以
+    // overlay 形态出现、等第一次启动时才被搬进宿主窗口。
+    [LCOSCore resolveHostMainWindowEarly];
+
     // Guest apps get only the navigation layer; never restore the host desktop here.
     [self registerGesturesOnOverlayWindow];
     if (!self.isGuestNavigation) [self installNativeDockGestureIfNeeded];

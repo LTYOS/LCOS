@@ -40,4 +40,6 @@
 /// 导航条可见性：点按亮起、1.5 秒后淡出。实现在 +Navigation 里，供 shell 主体跨文件调用。
 - (void)showTapFeedback;
 - (void)fadeNavigationBar;
+/// 日志前缀：LCOSShell / NativeShell。
+- (NSString *)name;
 @end

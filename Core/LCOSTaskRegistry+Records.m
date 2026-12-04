@@ -128,10 +128,27 @@
     id controller = record.controller ?: [self controllerForTask:view];
     SEL close = NSSelectorFromString(@"closeWindow");
     if (![controller respondsToSelector:close]) return NO;
+    // 宿主关闭窗口时会播 0.4 秒翻页（appSceneVCAppDidExit 的 CurlUp）。这一层
+    // 现在就在桌面之上，先把画面收掉，让动画播在不可见视图上：用户看到的是
+    // "卡片直接消失"，跟从桌面退出应用的表现一致。
+    UIView *taskView = record.view ?: view;
+    [taskView.layer removeAllAnimations];
+    taskView.hidden = YES;
+    taskView.alpha = 0;
     // A card swipe is an explicit quit. Keep the card and its placement until
     // the host's real exit callback removes the task record.
     ((void (*)(id, SEL))objc_msgSend)(controller, close);
-    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Task: host close requested UUID=%@", record.uuid ?: @"pending"]];
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Task: task hidden before host close UUID=%@", record.uuid ?: @"pending"]];
+    __weak UIView *weakTask = taskView;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIView *task = weakTask;
+        if (!task || ![self isTaskRunning:task]) return;
+        // 宿主没有确认退出：把画面还给用户，卡片保留，不能留一张永久隐形的应用。
+        task.hidden = NO;
+        task.alpha = 1;
+        [[LCOSLogManager sharedManager] forceLog:@"LCOS Task: close not confirmed, task restored"];
+    });
     return YES;
 }
 

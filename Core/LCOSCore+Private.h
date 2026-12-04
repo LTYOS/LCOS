@@ -40,6 +40,8 @@ extern NSString *const kLCOSLauncherVisibleKey;
 - (BOOL)mountDesktopInHostWindow;
 - (void)unmountDesktopFromHostWindow;
 - (void)reassertDesktopLayerOrder;
+/// 初始化阶段主动扫描宿主主窗口（swizzle 之前就已 makeKeyAndVisible，收不到）。
++ (nullable UIWindow *)resolveHostMainWindowEarly;
 - (void)finishHidingLauncher;
 - (void)finishHidingLauncherPreservingState:(BOOL)preserveState;
 /// 系统层级契约：桌面 → 后台 → 导航与手势区（overlay 内），用户每次挂载后校正。
