@@ -7,6 +7,16 @@
 #import "LCOSCore.h"
 #import <objc/message.h>
 
+@interface LCOSLaunchCoordinator ()
++ (UIWindowScene *)foregroundWindowScene;
++ (UIWindow *)keyWindowForLaunch;
++ (UIWindow *)hostMainWindowForScene:(UIWindowScene *)windowScene;
++ (UIView *)dockWindowHostingView;
++ (BOOL)isHostWindowKey:(UIWindow *)host;
++ (void)logLaunchWindowStateWithReason:(NSString *)reason;
++ (BOOL)restoreHostWindowKeyBeforeDispatch;
+@end
+
 @implementation LCOSLaunchCoordinator
 
 static LCOSAppModel *LCOSPendingVirtualApp = nil;
@@ -104,13 +114,27 @@ static NSUInteger LCOSPendingVirtualGeneration = 0;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"LCOS Launch: deep link dispatch %@ UUID=%@ desktop=%d", app.displayName, uuid ?: @"host-will-create", fromLCOS]];
     [self logLaunchWindowStateWithReason:@"before dispatch"];
-    if (virtualLaunch) [self restoreHostWindowKeyBeforeDispatch];
+    if (virtualLaunch) {
+        [LCOSCore beginLaunchDispatch];
+        if (![self restoreHostWindowKeyBeforeDispatch]) {
+            // LiveContainer decorates the key window's root controller; dispatching
+            // while the desktop still owns key status aborts the host process.
+            [LCOSCore endLaunchDispatch];
+            LCOSClearLaunchRequest();
+            [[LCOSTaskRegistry shared] cancelVirtualLaunchForUUID:uuid];
+            [self clearPendingVirtualApp:app];
+            [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: host key restore failed, dispatch aborted"];
+            [app finishLaunch];
+            return;
+        }
+    }
     [self logLaunchWindowStateWithReason:@"after dispatch preparation"];
 
     // The host owns signing, JIT, container creation and its final mode choice.
     // URL acceptance is not a launch result; the desktop remains visible until
     // the registry reports a real initialized, presented and running task.
     [UIApplication.sharedApplication openURL:url options:@{} completionHandler:^(BOOL success) {
+        [LCOSCore endLaunchDispatch];
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Launch: deep link accepted=%d", success]];
         if (success) {
             if (fromLCOS && !multitask) {
@@ -130,24 +154,27 @@ static NSUInteger LCOSPendingVirtualGeneration = 0;
     }];
 }
 
-+ (UIWindow *)keyWindowForLaunch {
-    SEL keySelector = NSSelectorFromString(@"keyWindow");
++ (UIWindowScene *)foregroundWindowScene {
     if (@available(iOS 13.0, *)) {
         UIWindowScene *fallback = nil;
         for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
             if (![scene isKindOfClass:UIWindowScene.class]) continue;
             UIWindowScene *windowScene = (UIWindowScene *)scene;
             if (!fallback) fallback = windowScene;
-            if (windowScene.activationState != UISceneActivationStateForegroundActive) continue;
-            if (![windowScene respondsToSelector:keySelector]) continue;
-            id window = ((id (*)(id, SEL))objc_msgSend)(windowScene, keySelector);
-            if ([window isKindOfClass:UIWindow.class]) return window;
+            if (windowScene.activationState == UISceneActivationStateForegroundActive) return windowScene;
         }
-        if (fallback && [fallback respondsToSelector:keySelector]) {
-            id window = ((id (*)(id, SEL))objc_msgSend)(fallback, keySelector);
-            if ([window isKindOfClass:UIWindow.class]) return window;
-        }
-        return nil;
+        return fallback;
+    }
+    return nil;
+}
+
++ (UIWindow *)keyWindowForLaunch {
+    if (@available(iOS 13.0, *)) {
+        UIWindowScene *windowScene = [self foregroundWindowScene];
+        SEL keySelector = NSSelectorFromString(@"keyWindow");
+        if (!windowScene || ![windowScene respondsToSelector:keySelector]) return nil;
+        id window = ((id (*)(id, SEL))objc_msgSend)(windowScene, keySelector);
+        return [window isKindOfClass:UIWindow.class] ? window : nil;
     }
     SEL appKeySelector = NSSelectorFromString(@"keyWindow");
     if (![UIApplication.sharedApplication respondsToSelector:appKeySelector]) return nil;
@@ -155,26 +182,79 @@ static NSUInteger LCOSPendingVirtualGeneration = 0;
     return [window isKindOfClass:UIWindow.class] ? window : nil;
 }
 
+// LiveContainer decorates the key window's root controller, and it reads that
+// window from the connected scene itself. The scan below is the authoritative
+// host window: the captured weak reference can stay empty when the host never
+// went through the swizzled makeKeyAndVisible after the tweak loaded, so a
+// launch must not depend on it alone.
++ (UIWindow *)hostMainWindowForScene:(UIWindowScene *)windowScene {
+    if (!windowScene) return nil;
+    SEL windowsSelector = NSSelectorFromString(@"windows");
+    if (![windowScene respondsToSelector:windowsSelector]) return nil;
+    id windows = ((id (*)(id, SEL))objc_msgSend)(windowScene, windowsSelector);
+    if (![windows isKindOfClass:NSArray.class]) return nil;
+    for (UIWindow *window in (NSArray *)windows) {
+        if (![window isKindOfClass:UIWindow.class]) continue;
+        if (window.windowLevel != UIWindowLevelNormal) continue;
+        if ([NSStringFromClass(window.class) isEqualToString:@"LCOSPassThroughWindow"]) continue;
+        if (!window.rootViewController) continue;
+        return window;
+    }
+    return nil;
+}
+
+// Only logging: tells whether MultitaskDockManager's hosting view sits in a
+// window, which is the view hierarchy the host decorates during a launch.
++ (UIView *)dockWindowHostingView {
+    Class dockClass = NSClassFromString(@"MultitaskDockManager");
+    if (!dockClass) return nil;
+    SEL sharedSelector = NSSelectorFromString(@"shared");
+    if (![dockClass respondsToSelector:sharedSelector]) return nil;
+    id dock = ((id (*)(id, SEL))objc_msgSend)(dockClass, sharedSelector);
+    SEL hostingSelector = NSSelectorFromString(@"windowHostingView");
+    if (!dock || ![dock respondsToSelector:hostingSelector]) return nil;
+    id view = ((id (*)(id, SEL))objc_msgSend)(dock, hostingSelector);
+    return [view isKindOfClass:UIView.class] ? view : nil;
+}
+
++ (BOOL)isHostWindowKey:(UIWindow *)host {
+    UIWindow *key = [self keyWindowForLaunch];
+    return host && key == host && host.rootViewController != nil;
+}
+
 + (void)logLaunchWindowStateWithReason:(NSString *)reason {
     UIWindow *key = [self keyWindowForLaunch];
     UIWindow *overlay = LCOSCore.sharedInstance.overlayWindow;
     UIWindow *host = [LCOSCore capturedHostMainWindow];
+    UIWindow *scan = [self hostMainWindowForScene:[self foregroundWindowScene]];
+    UIView *hosting = [self dockWindowHostingView];
+    NSString *hostingState = !hosting ? @"null" :
+        (hosting.window ? NSStringFromClass(hosting.window.class) : @"no-window");
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launch: window state %@ key=%@ root=%@ overlayKey=%d hostKey=%d host=%@",
+        @"LCOS Launch: window state %@ key=%@ root=%@ overlayKey=%d hostKey=%d host=%@ hostScan=%@ dockHosting=%@",
         reason, NSStringFromClass(key.class), NSStringFromClass(key.rootViewController.class),
-        overlay.isKeyWindow ? 1 : 0, host.isKeyWindow ? 1 : 0, NSStringFromClass(host.class)]];
+        overlay.isKeyWindow ? 1 : 0, host.isKeyWindow ? 1 : 0,
+        host ? NSStringFromClass(host.class) : @"null",
+        scan ? NSStringFromClass(scan.class) : @"null",
+        hostingState]];
 }
 
 // LiveContainer's multitask launcher decorates the key window's root controller
 // (MultitaskSupport/DecoratedAppSceneViewController). While the LCOS desktop sits
-// on a higher-level overlay window it may own key status, so hand key back to the
-// host window first and keep the dispatch identical to a native-interface launch.
-+ (void)restoreHostWindowKeyBeforeDispatch {
-    UIWindow *host = [LCOSCore capturedHostMainWindow];
-    UIWindow *key = [self keyWindowForLaunch];
-    if (!host || host.isHidden || key == host) return;
-    [host makeKeyAndVisible];
-    [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: host main window restored as key before dispatch"];
+// on a higher-level overlay window it owns key status, so the host would decorate
+// the desktop's own root and abort. Hand key back to the host window first and
+// verify the handover before dispatching; a failed handover aborts the launch
+// instead of terminating the host process.
++ (BOOL)restoreHostWindowKeyBeforeDispatch {
+    UIWindow *host = [self hostMainWindowForScene:[self foregroundWindowScene]];
+    if (!host) host = [LCOSCore capturedHostMainWindow];
+    if (!host || host.isHidden) return NO;
+    if ([self keyWindowForLaunch] != host) [host makeKeyAndVisible];
+    BOOL ready = [self isHostWindowKey:host];
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Launch: host key %@ host=%@ keyNow=%@", ready ? @"ready" : @"failed",
+        NSStringFromClass(host.class), NSStringFromClass([self keyWindowForLaunch].class)]];
+    return ready;
 }
 
 + (BOOL)shouldUseMultitask:(LCOSAppModel *)app {
