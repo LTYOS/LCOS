@@ -63,6 +63,8 @@
 @property (nonatomic, assign) BOOL standardGuest;
 @property (nonatomic, assign) CGPoint dwellPoint;
 @property (nonatomic, strong) NSMutableDictionary *taskState;
+/// "Home" 在 LCOS 里就是桌面：任务隐藏后必须重新挂回，否则落点是宿主原生界面。
+- (void)restoreLCOShome;
 @end
 
 @implementation LCOSShellController
@@ -95,6 +97,11 @@
         self.activeTask = nil;
         self.hasActiveTask = NO;
         [self resetTransition];
+    }
+    // Closing the last app from the switcher lands on the LCOS desktop, never on
+    // an empty switcher or the host's native interface.
+    if (self.isBackgroundVisible && [self.tasks runningTasksFromLCOS:self.fromLCOS].count == 0) {
+        [self hideBackground];
     }
 }
 
@@ -341,6 +348,19 @@
     if (self.fromLCOS) [[LCOSVirtualWindowCoordinator shared] leaveLCOSForeground];
     [self resetTransition];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: returned home, tasks hidden", self.name]];
+    if (self.fromLCOS) [self restoreLCOShome];
+}
+
+// "Home" in LCOS means the LCOS desktop. The desktop is removed during a launch
+// handoff, so returning from a task must mount it again; leaving nothing mounted
+// is what dropped every return onto LiveContainer's native interface.
+- (void)restoreLCOShome {
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: restoring LCOS home", self.name]];
+    [LCOSCore.sharedInstance showLauncherImmediately];
+    [LCOSCore.sharedInstance refreshInteractionState];
+    if (!LCOSCore.sharedInstance.isLauncherVisible) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: LCOS home mount failed; desktop retained", self.name]];
+    }
 }
 
 - (void)cancelTransition {
@@ -502,6 +522,7 @@
     self.hasActiveTask = NO;
     [self resetTransition];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: background closed, interaction restored", self.name]];
+    if (self.fromLCOS) [self restoreLCOShome];
 }
 
 @end
