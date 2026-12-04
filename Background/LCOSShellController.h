@@ -10,6 +10,8 @@
 - (instancetype)initWithOverlay:(UIWindow *)overlay fromLCOS:(BOOL)fromLCOS;
 - (void)presentTask:(UIView *)task;
 - (void)updateNavigation;
+/// 系统层级契约的一部分：把本 shell 的导航条与边缘手势区抬到 overlay 最上。
+- (void)bringSystemChromeToFront;
 - (void)setLauncherView:(UIView *)launcherView;
 - (void)showBackground;
 - (void)hideBackground;

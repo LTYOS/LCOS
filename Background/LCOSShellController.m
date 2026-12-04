@@ -100,6 +100,12 @@
 
 - (void)setLauncherView:(UIView *)launcherView { _launcherView = launcherView; }
 
+- (void)bringSystemChromeToFront {
+    UIView *root = self.root;
+    if (self.navigationBar.superview == root) [root bringSubviewToFront:self.navigationBar];
+    if (self.edgeZone.superview == root) [root bringSubviewToFront:self.edgeZone];
+}
+
 - (void)enableStandardGuestNavigation {
     self.standardGuest = YES;
     [self updateNavigation];
