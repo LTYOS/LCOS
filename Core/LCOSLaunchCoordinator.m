@@ -65,8 +65,10 @@ static NSUInteger LCOSPendingVirtualGeneration = 0;
     if (LCOSPendingVirtualUUID.length && ![app.containerFolderName isEqualToString:LCOSPendingVirtualUUID]) return;
     [self clearPendingVirtualApp:app];
     [app finishLaunch];
-    [LCOSCore.sharedInstance hideLauncher];
-    [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: desktop dismissed after verified host presentation"];
+    BOOL dismissed = [LCOSCore.sharedInstance hideLauncher];
+    [[LCOSLogManager sharedManager] forceLog:dismissed ?
+        @"LCOS Launch: desktop dismissed after verified host presentation" :
+        @"LCOS Launch: desktop handoff deferred"];
 }
 
 + (void)launchApp:(LCOSAppModel *)app {
