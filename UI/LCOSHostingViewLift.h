@@ -16,4 +16,7 @@
 + (UIView *)hostingViewInRoot:(UIView *)root;
 /// 按记住的位置还原宿主容器，并清理记忆。
 + (void)restoreForWindow:(UIViewController *)controller;
+/// 用事先取到的容器还原。退出回调里窗口可能已经被移出父视图，
+/// controller.view.superview 会变成 nil，此时必须靠这个入口。
++ (void)restoreHostingView:(UIView *)hosting;
 @end

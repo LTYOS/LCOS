@@ -68,8 +68,11 @@ static const void *LCOSHostingPlacementKey = &LCOSHostingPlacementKey;
 
 + (void)restoreForWindow:(UIViewController *)controller {
     if (![controller isKindOfClass:UIViewController.class] || !controller) return;
-    UIView *hosting = controller.view.superview;
-    if (!hosting) return;
+    [self restoreHostingView:controller.view.superview];
+}
+
++ (void)restoreHostingView:(UIView *)hosting {
+    if (![hosting isKindOfClass:UIView.class] || !hosting) return;
     LCOSHostingPlacement *placement = objc_getAssociatedObject(hosting, LCOSHostingPlacementKey);
     if (!placement) return;
     UIView *parent = placement.parent;
