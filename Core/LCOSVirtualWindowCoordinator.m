@@ -27,10 +27,6 @@
 - (BOOL)reallyApplyStructuralFullscreen:(UIViewController *)controller allowLayout:(BOOL)allowLayout;
 - (void)assertSystemChromeForWindowIfNeeded:(id)window;
 - (void)installFullscreenConstraintsForWindow:(UIViewController *)controller;
-- (void)awaitFullscreenSettledForView:(UIView *)view
-                             remaining:(NSTimeInterval)remaining
-                              attempts:(NSUInteger)attempts
-                            completion:(void (^)(BOOL settled))completion;
 @end
 
 static void (*orig_showDock)(id, SEL);
@@ -232,7 +228,11 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
     UIView *hosting = view.superview;
     if (hosting) {
         CGRect bounds = hosting.bounds;
-        if (bounds.size.width > 0 && bounds.size.height > 0 && !CGRectEqualToRect(view.frame, bounds)) {
+        // 宿主自己正在做"从图标放大到全屏"的弹簧动画时不要写 frame：把动画中途
+        // 掰到全屏，看起来就是整屏闪一下。尺寸交给宿主的最大化布局与约束。
+        BOOL animating = view.layer.animationKeys.count > 0;
+        if (!animating && bounds.size.width > 0 && bounds.size.height > 0 &&
+            !CGRectEqualToRect(view.frame, bounds)) {
             view.frame = bounds;
         }
     }
@@ -343,6 +343,8 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
 // MARK: - Reveal gate
 
 - (BOOL)isFullscreenSettledForView:(UIView *)view {
+    // 纯诊断信号：窗口已在屏上、guest 内容有尺寸。它不再参与任何交接判定——
+    // 宿主从不为这个控制器跑 viewDidLayoutSubviews，等它只会等到超时。
     if (![view isKindOfClass:UIView.class]) return NO;
     if (!view.window) return NO;
     UIViewController *controller = nil;
@@ -350,7 +352,6 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
         if (candidate.view == view) { controller = candidate; break; }
     }
     if (!controller) return NO;
-    if (![self.layoutSettledWindows containsObject:controller]) return NO;
     UIView *sceneView = nil;
     @try {
         id scene = [controller valueForKey:@"appSceneVC"];
@@ -358,24 +359,6 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
     } @catch (NSException *exception) {}
     if (!sceneView) return NO;
     return sceneView.bounds.size.width > 0 && sceneView.bounds.size.height > 0;
-}
-
-- (void)awaitFullscreenSettledForView:(UIView *)view
-                              timeout:(NSTimeInterval)timeout
-                           completion:(void (^)(BOOL settled))completion {
-    if (!completion) return;
-    [self awaitFullscreenSettledForView:view remaining:MAX(0, timeout) attempts:0 completion:completion];
-}
-
-- (void)awaitFullscreenSettledForView:(UIView *)view
-                            remaining:(NSTimeInterval)remaining
-                             attempts:(NSUInteger)attempts
-                           completion:(void (^)(BOOL settled))completion {
-    if ([self isFullscreenSettledForView:view]) { completion(YES); return; }
-    if (remaining <= 0) { completion(NO); return; }
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(16 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-        [self awaitFullscreenSettledForView:view remaining:remaining - 0.016 attempts:attempts + 1 completion:completion];
-    });
 }
 
 // MARK: - Dock / chrome
@@ -522,6 +505,13 @@ static void LCOSSetUpAppPresenter(id self, SEL _cmd) {
 static void LCOSAppSceneVCAppDidExit(id self, SEL _cmd, id scene) {
     if (orig_appSceneVCAppDidExit) orig_appSceneVCAppDidExit(self, _cmd, scene);
     if (![self isKindOfClass:UIViewController.class]) return;
+    // 还有别的多任务窗口时不能把任务容器放回 SwiftUI：桌面就挂在它下面，
+    // 放回去等于把仍在运行的应用压到桌面之后，应用会直接看不见。
+    LCOSVirtualWindowCoordinator *coordinator = [LCOSVirtualWindowCoordinator shared];
+    if (coordinator.configuredWindows.count > 1) {
+        [[LCOSLogManager sharedManager] forceLog:@"LCOS Window: hosting kept lifted, other tasks remain"];
+        return;
+    }
     [LCOSHostingViewLift restoreForWindow:self];
 }
 
@@ -532,7 +522,10 @@ static void LCOSAppSceneVCAppDidExit(id self, SEL _cmd, id scene) {
     @try {
         if (![self.configuredTasks containsObject:view]) [self.configuredTasks addObject:view];
         self.LCOSForeground = YES;
-        if (fromLCOS) [self setHostChromeSuppressed:YES controller:controller];
+        // 无论从桌面还是原生列表启动，多任务窗口都由 LCOS 全屏接管:宿主 Dock 必须收起，
+        // 否则它的悬浮条和上滑手势会盖在应用上、跟右边缘导航条抢触摸。
+        (void)fromLCOS;
+        [self setHostChromeSuppressed:YES controller:controller];
         // The window may have been created before this call (an existing task
         // coming back from the background), so apply now and once more after the
         // host finishes its own activation pass for this task.

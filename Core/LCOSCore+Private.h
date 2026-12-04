@@ -7,6 +7,7 @@
 #import "LCOSTaskRegistry.h"
 #import "LCOSShellController.h"
 #import "LCOSPassThroughWindow.h"
+#import "LCOSDesktopMount.h"
 
 @interface LCOSNavigationTouchZone : UIView
 @end
@@ -25,8 +26,10 @@ extern NSString *const kLCOSLauncherVisibleKey;
 @property (nonatomic, assign) BOOL dockShouldOpenAfterPreparing;
 @property (nonatomic, assign) BOOL launcherTransitionActive;
 @property (nonatomic, assign) BOOL launcherDismissActive;
-/// 桌面因启动交接而"挂起"：仍挂在 overlay 上但 hidden，回桌面时直接显示，绝不重建。
+/// 桌面因启动交接而"挂起"：仍挂载着，回桌面时直接显示，绝不重建。
 @property (nonatomic, assign) BOOL launcherSuspended;
+/// 桌面是否挂在宿主窗口、多任务容器之下（结构式层级）。YES 时桌面永远不去显隐整个窗口。
+@property (nonatomic, assign) BOOL desktopInHostWindow;
 @property (nonatomic, assign) CGPoint dockGestureStart;
 @property (nonatomic, strong) LCOSNavigationBar *navigationBar;
 @property (nonatomic, strong) LCOSBackgroundView *backgroundView;
@@ -34,6 +37,9 @@ extern NSString *const kLCOSLauncherVisibleKey;
 @property (nonatomic, assign) BOOL isBackgroundVisible;
 @property (nonatomic, assign) BOOL isGuestNavigation;
 
+- (BOOL)mountDesktopInHostWindow;
+- (void)unmountDesktopFromHostWindow;
+- (void)reassertDesktopLayerOrder;
 - (void)finishHidingLauncher;
 - (void)finishHidingLauncherPreservingState:(BOOL)preserveState;
 /// 系统层级契约：桌面 → 后台 → 导航与手势区（overlay 内），用户每次挂载后校正。
