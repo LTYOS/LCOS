@@ -29,7 +29,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)initialize;
 - (void)showLauncher;
 - (void)showLauncherImmediately;
-- (void)hideLauncher;
+/// 隐藏桌面。内部交接（任务登记后收尾）不走 shell 切换门禁；返回是否真的开始隐藏。
+- (BOOL)hideLauncher;
 /// 宿主登记完桌面派发的虚拟任务后，把 key 交还 overlay，保持桌面与任务视图的前台状态。
 - (void)restoreOverlayKeyIfDesktopActive;
 - (void)toggleLauncher;

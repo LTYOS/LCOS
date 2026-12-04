@@ -183,8 +183,11 @@
     [[LCOSLogManager sharedManager] forceLog:@"LCOS Launcher: presentation mounted"];
 }
 
-- (void)hideLauncher {
-    if (!self.isLauncherVisible || self.launcherTransitionActive || ![self canSwitchShellFromLCOS:YES]) return;
+// Internal handoff, not a user-initiated shell switch: a verified task has just
+// been registered and the desktop must leave. The shell-switch gate stays in the
+// gesture entry points (Dock upward pan and three-finger dismissal), never here.
+- (BOOL)hideLauncher {
+    if (!self.isLauncherVisible || self.launcherTransitionActive) return NO;
     self.launcherTransitionActive = YES;
     [self setLauncherRoundedCorners:YES];
     
@@ -195,6 +198,7 @@
     } completion:^(BOOL finished) {
         [self finishHidingLauncher];
     }];
+    return YES;
 }
 
 - (void)finishHidingLauncher {
