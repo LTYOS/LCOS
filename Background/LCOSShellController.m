@@ -95,24 +95,16 @@
         // Dock's independent upward gesture remains available.
         if (self.isBackgroundVisible) [self hideBackground];
     }
-    BOOL nativeTaskFrontmost = [self.tasks activeTaskFromLCOS:NO] != nil;
-    BOOL lcosTaskFrontmost = [self.tasks activeTaskFromLCOS:YES] != nil;
+    // 只要本 shell 拥有前台（桌面或它的应用），边缘热区就在；判据只有这两条，
+    // 和 1.0.117 一致。1.0.119 之后加的 "原生任务在前台就藏掉 LCOS 热区" 会让
+    // 两套 shell 同时 hidden，边缘彻底没有入口——那是"条淡出后点不动"的来源。
     BOOL allowed = self.standardGuest || (!self.isBackgroundVisible && (self.fromLCOS || nativeNavigationEnabled));
-    if (!self.standardGuest && !self.fromLCOS && (self.launcherView || lcosTaskFrontmost)) allowed = NO;
-    // 边缘只归真正拥有前台的那套 shell：原生任务在前台时 LCOS 桌面的 zone 即使
-    // 还挂着也不能占住右边缘，否则原生界面里的右滑会被它吃掉。
-    if (self.fromLCOS && nativeTaskFrontmost && !LCOSCore.sharedInstance.isLauncherVisible) allowed = NO;
+    if (!self.standardGuest && !self.fromLCOS &&
+        (self.launcherView || [self.tasks activeTaskFromLCOS:YES])) allowed = NO;
     self.edgeZone.hidden = !allowed;
     // Hidden zones must not compete for the other shell's edge gestures.
     self.edgeZone.userInteractionEnabled = allowed;
-    // The LCOS shell owns the right edge of its own desktop and of every task it
-    // launched; the native shell owns the edge of a native-launched task. Both
-    // extend to the full edge, otherwise a native app's bar only works in the
-    // 238pt middle band and looks dead everywhere else.
-    BOOL ownsForeground = (self.fromLCOS &&
-        (LCOSCore.sharedInstance.isLauncherVisible || lcosTaskFrontmost)) ||
-        (!self.fromLCOS && nativeTaskFrontmost);
-    self.edgeZone.extendsToFullEdge = allowed && ownsForeground;
+    // 条的淡出只改 navigationBar.alpha；热区绝不跟着淡、也不跟着挪，永远留在原位。
     if (!allowed) {
         [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(fadeNavigationBar) object:nil];
         [self.navigationBar.layer removeAllAnimations];
@@ -205,164 +197,6 @@
     self.taskStage = nil;
 }
 
-- (void)handleEdge:(UIPanGestureRecognizer *)gesture {
-    CGPoint point = [gesture locationInView:self.overlay];
-    if (gesture.state == UIGestureRecognizerStateBegan) {
-        if (self.isBackgroundVisible || self.overlay.rootViewController.presentedViewController) {
-            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: edge begin rejected (background or modal)", self.name]];
-            [self resetTransition];
-            gesture.enabled = NO;
-            gesture.enabled = YES;
-            return;
-        }
-        if (self.transitionActive) {
-            // A previous gesture left the transition set without ever ending;
-            // without this recovery every later touch is swallowed silently.
-            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: edge begin recovered stale transition", self.name]];
-            [self resetTransition];
-        }
-        self.launchingBackground = NO;
-        self.dwellReached = NO;
-        self.startX = point.x;
-        self.travel = 0;
-        self.lastTaskIsBackground = NO;
-        self.openingSwitcher = NO;
-
-        // The desktop is never the task to dismiss. With something in the
-        // background its edge opens the switcher; with nothing running it does
-        // not respond at all, the way iOS treats a home screen with no cards.
-        if (self.isDesktopFrontmost) {
-            if (![self.tasks hasRunningTasksFromLCOS:self.fromLCOS]) {
-                [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: edge ignored, no background task", self.name]];
-                return;
-            }
-            self.transitionActive = YES;
-            self.openingSwitcher = YES;
-            self.navigationBar.transform = CGAffineTransformIdentity;
-            self.navigationBar.alpha = 1;
-            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: edge begin (desktop to switcher)", self.name]];
-            return;
-        }
-
-        self.transitionActive = YES;
-        [self prepareTaskStage];
-        if (self.hasActiveTask && !self.taskState) {
-            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: edge begin rejected (no verified task stage)", self.name]];
-            [self resetTransition];
-            gesture.enabled = NO;
-            gesture.enabled = YES;
-            return;
-        }
-        self.navigationBar.transform = CGAffineTransformIdentity;
-        self.navigationBar.alpha = 1;
-        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: navigation began", self.name]];
-    } else if (self.transitionActive && gesture.state == UIGestureRecognizerStateChanged) {
-        CGPoint translation = [gesture translationInView:self.overlay];
-        if (translation.x >= -6 || fabs(translation.y) > fabs(translation.x) * 2.0) {
-            self.travel = 0;
-            [self cancelDwell];
-            self.dwellReached = NO;
-            return;
-        }
-        self.travel = MAX(0, -translation.x);
-        if (self.openingSwitcher || self.launchingBackground) return;
-        if (self.travel >= 8) {
-            if (self.dwellTimer && hypot(point.x - self.dwellPoint.x, point.y - self.dwellPoint.y) > 6) {
-                [self cancelDwell];
-                self.lastTaskIsBackground = NO;
-            }
-            [self scheduleDwellAtPoint:point];
-        } else { [self cancelDwell]; self.dwellReached = NO; }
-        [self updateInteractiveProgress];
-    } else if (self.transitionActive && (gesture.state == UIGestureRecognizerStateEnded || gesture.state == UIGestureRecognizerStateCancelled || gesture.state == UIGestureRecognizerStateFailed)) {
-        [self cancelDwell];
-        if (self.openingSwitcher) {
-            self.openingSwitcher = NO;
-            CGFloat edgeVelocity = [gesture velocityInView:self.overlay].x;
-            BOOL swipe = gesture.state == UIGestureRecognizerStateEnded &&
-                (self.travel >= 8 || (self.travel >= 4 && edgeVelocity < -120));
-            if (swipe) {
-                [self showBackground];
-            } else {
-                [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                    @"%@: desktop edge cancelled travel=%.1f velocity=%.0f state=%ld",
-                    self.name, self.travel, edgeVelocity, (long)gesture.state]];
-                [self resetTransition];
-            }
-            return;
-        }
-        BOOL dwell = self.dwellReached;
-        self.dwellReached = NO;
-        CGFloat velocity = [gesture velocityInView:self.overlay].x;
-        BOOL home = gesture.state == UIGestureRecognizerStateEnded && !self.launchingBackground && !dwell &&
-            ((self.travel > 24 && velocity < -120) || self.travel > 64);
-        if (self.isBackgroundVisible) { [self resetTransition]; return; }
-        if (self.standardGuest && home) {
-            [LCOSCore.sharedInstance returnToLiveContainer];
-            [self resetTransition];
-            return;
-        }
-        if (!self.taskState) home = NO;
-        [self finishTransitionHome:home cancelled:gesture.state != UIGestureRecognizerStateEnded];
-    }
-}
-
-- (BOOL)isDesktopFrontmost {
-    return self.fromLCOS && LCOSCore.sharedInstance.isLauncherVisible;
-}
-
-- (void)updateInteractiveProgress {
-    if (!self.taskState || !self.activeTask) return;
-    self.lastTaskIsBackground = self.dwellTimer != nil || self.dwellReached;
-    // A dwell is a card transition, not a home transition. Do not run the
-    // home scale/alpha path and then apply another card scale on top.
-    if (self.lastTaskIsBackground) {
-        self.navigationBar.transform = CGAffineTransformIdentity;
-        return;
-    }
-    CGFloat progress = MIN(1, MAX(0, self.travel / MAX(80, self.overlay.bounds.size.width * 0.42)));
-    self.activeTask.transform = CGAffineTransformMakeScale(1 - 0.22 * progress, 1 - 0.22 * progress);
-    self.activeTask.alpha = 1 - 0.65 * progress;
-    self.activeTask.layer.cornerRadius = 60 * progress;
-    self.activeTask.layer.masksToBounds = YES;
-    self.navigationBar.transform = CGAffineTransformMakeScale(1 - 0.22 * progress, 1 - 0.22 * progress);
-}
-
-- (void)finishTransitionHome:(BOOL)home cancelled:(BOOL)cancelled {
-    if (home) {
-        if (!LCOSCore.sharedInstance.desktopInHostWindow) {
-            // 退回模式：桌面藏在 overlay 里，任何淡出都会先露出 LiveContainer。
-            [self returnHome];
-            return;
-        }
-        // 结构式层级：桌面就在任务层下面，任务缩小、淡出时露出的是桌面。
-        // 这也是以后做"缩回桌面"动画的正确位置，不会露出宿主界面。
-        [UIView animateWithDuration:0.24 delay:0 options:UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionBeginFromCurrentState animations:^{
-            self.activeTask.transform = CGAffineTransformMakeScale(0.94, 0.94);
-            self.activeTask.alpha = 0;
-            self.navigationBar.alpha = 0;
-        } completion:^(BOOL finished) { [self returnHome]; }];
-        return;
-    }
-    CGAffineTransform original = self.taskState ? [self.taskState[@"transform"] CGAffineTransformValue] : CGAffineTransformIdentity;
-    CGFloat originalAlpha = self.taskState ? [self.taskState[@"alpha"] doubleValue] : 1;
-    CGFloat originalRadius = self.taskState ? [self.taskState[@"radius"] doubleValue] : 0;
-    [UIView animateWithDuration:0.20 animations:^{
-        self.activeTask.transform = original;
-        self.activeTask.alpha = originalAlpha;
-        self.activeTask.layer.cornerRadius = originalRadius;
-        self.navigationBar.transform = CGAffineTransformIdentity;
-    } completion:^(BOOL finished) {
-        [self cancelTransition];
-        // cancelTransition 会把条清零。手势没走成也要留下"条在这里"的提示：
-        // 再给 2 秒可见窗口，而不是点了一下什么都没有。
-        self.navigationBar.transform = CGAffineTransformIdentity;
-        self.navigationBar.alpha = 1;
-        [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(fadeNavigationBar) object:nil];
-        [self performSelector:@selector(fadeNavigationBar) withObject:nil afterDelay:2.0];
-    }];
-}
-
 - (void)returnHome {
     [self cancelDwell];
     if (self.hasActiveTask && !self.taskState) {
@@ -426,6 +260,9 @@
     self.launchingBackground = NO;
     self.openingSwitcher = NO;
     self.dwellReached = NO;
+    self.edgeGestureActive = NO;
+    self.edgeRejected = NO;
+    self.transitionArmedAt = 0;
     self.travel = 0;
     [self cancelDwell];
     self.navigationBar.transform = CGAffineTransformIdentity;
@@ -544,6 +381,14 @@
     [self resetTransition];
     [LCOSCore.sharedInstance layoutSystemLayers];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: background presented", self.name]];
+    // iOS 只在真正进入多任务（后台）时给一次轻震动；返回桌面、取消、点按都不给。
+    UIImpactFeedbackGenerator *haptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+    [haptic prepare];
+    if (@available(iOS 13.0, *)) {
+        [haptic impactOccurredWithIntensity:0.4];
+    } else {
+        [haptic impactOccurred];
+    }
 }
 
 - (void)restoreNativeWindowInteraction {
