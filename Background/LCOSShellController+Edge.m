@@ -121,10 +121,10 @@
         [self cancelDwell];
         if (!self.transitionActive) {
             // 只是一次点按：亮条并留出 1.5 秒可见窗口，不返回、不进后台。
+            // 亮与淡都交给 core 的单一调度：flashEdgeBar 会取消上一次的淡出，
+            // 不再出现"两个主人各排一个定时器、互相把对方按下去"。
             self.navigationBar.transform = CGAffineTransformIdentity;
-            self.navigationBar.alpha = 1;
-            [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(fadeNavigationBar) object:nil];
-            [self performSelector:@selector(fadeNavigationBar) withObject:nil afterDelay:1.5];
+            [self flashNavigationBar];
             return;
         }
         if (self.openingSwitcher) {
@@ -201,12 +201,10 @@
         self.navigationBar.transform = CGAffineTransformIdentity;
     } completion:^(BOOL finished) {
         [self cancelTransition];
-        // cancelTransition 会把条清零。手势没走成也要留下"条在这里"的提示：
-        // 再给 2 秒可见窗口，而不是点了一下什么都没有。
+        // 手势没走成也要留下"条在这里"的提示：交给 core 的单一调度，1.5 秒后淡出，
+        // 而不是自己再排一个没人取消的定时器。
         self.navigationBar.transform = CGAffineTransformIdentity;
-        self.navigationBar.alpha = 1;
-        [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(fadeNavigationBar) object:nil];
-        [self performSelector:@selector(fadeNavigationBar) withObject:nil afterDelay:2.0];
+        [self flashNavigationBar];
     }];
 }
 

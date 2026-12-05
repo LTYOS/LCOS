@@ -47,7 +47,6 @@
 - (BOOL)ownsForeground;
 /// 导航条可见性：摸到就亮、1.5 秒后淡出。纯视觉，不读转场状态。实现在 +Navigation 里。
 - (void)flashNavigationBar;
-- (void)fadeNavigationBar;
 /// 日志前缀：LCOSShell / NativeShell。
 - (NSString *)name;
 - (LCOSTaskRegistry *)tasks;
