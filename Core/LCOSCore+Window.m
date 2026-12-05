@@ -179,6 +179,14 @@
     [self updateInteractionState];
 }
 
+// 布局参数（图标尺寸、圆角）变化后重排系统层并刷新穿透区域。
+// 这个 selector 从 1.0.117 起就注册成 LCOSLayoutDidChangeNotification 的回调，
+// 却一直没有实现——通知一发就是 unrecognized selector 崩溃。补实现，不删观察者。
+- (void)layoutRadiusChanged {
+    [self layoutSystemLayers];
+    [self updateInteractionState];
+}
+
 - (void)showBackground {
     if (self.isLauncherVisible) [self.lcosShell showBackground];
     else [self.nativeShell showBackground];
@@ -198,28 +206,25 @@
 - (UIView *)navigationTouchZone {
     if (self.isBackgroundVisible) return nil;
     if (self.isGuestNavigation) return self.lcosShell.navigationZone;
-    // 谁拥有前台，边缘就归谁；但最终只交出"可见"的那个 zone。1.0.119 起这里
-    // 按 activeNativeTask 优先返回，粘性的原生任务会让两套 shell 的 zone 同时
-    // hidden，边缘就彻底没有入口——这是"条淡出后再也点不动"的真正来源。
+    // 谁拥有前台，边缘就归谁，而且只交出"现在就能接"的那一个。
+    // 这里不再 fallback 到另一套 shell：交出去的 zone 必须由同一套 shell 的动作
+    // 实现，否则手势能起手、条会亮，但 activeTask 属于别人，什么都不会发生。
     LCOSTaskRegistry *registry = [LCOSTaskRegistry shared];
-    UIView *preferred = nil;
-    UIView *fallback = nil;
-    if ([registry activeTaskFromLCOS:YES]) {
-        preferred = self.lcosShell.navigationZone;
-        fallback = self.nativeShell.navigationZone;
-    } else if ([registry activeTaskFromLCOS:NO]) {
-        preferred = self.nativeShell.navigationZone;
-        fallback = self.lcosShell.navigationZone;
-    } else if (self.isLauncherVisible || self.launcherContainer) {
-        preferred = self.lcosShell.navigationZone;
-        fallback = self.nativeShell.navigationZone;
+    LCOSShellController *owner = nil;
+    if ([registry activeTaskFromLCOS:YES] != nil || self.isLauncherVisible) {
+        owner = self.lcosShell;
     } else {
-        preferred = self.nativeShell.navigationZone;
-        fallback = self.lcosShell.navigationZone;
+        owner = self.nativeShell;
     }
-    if (preferred && !preferred.hidden) return preferred;
-    if (fallback && !fallback.hidden) return fallback;
-    return preferred;
+    if (![owner acceptsEdgeTouch]) return nil;
+    UIView *zone = owner.navigationZone;
+    // 拉取式同步：如果某次事件漏了，热区还是 hidden，就在触摸这一刻补算一次，
+    // 绝不把"该接却不显示"的区交出去，也绝不让一次误判永久生效。
+    if (zone.hidden) {
+        [owner updateNavigation];
+        if (zone.hidden) return nil;
+    }
+    return zone;
 }
 
 @end
