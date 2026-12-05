@@ -7,6 +7,7 @@
 #import "LCOSTaskRegistry.h"
 #import "LCOSShellController.h"
 #import "LCOSPassThroughWindow.h"
+#import "LCOSEdgeZone.h"
 #import "LCOSDesktopMount.h"
 
 @interface LCOSNavigationTouchZone : UIView
@@ -26,7 +27,11 @@ typedef NS_ENUM(NSInteger, LCOSNavigationMode) {
 @interface LCOSCore ()
 /// 单一导航条：桌面、LiveContainer 界面、应用内共用同一个实例。
 - (LCOSNavigationBar *)edgeBar;
-/// 单一触摸面：内容所在窗口最上层的一块视图（LCOSEdgeZone）。
+/// 单一触摸面：overlay 根视图最上层的一块视图（LCOSEdgeZone）。
+- (LCOSEdgeZone *)edgeSurface;
+/// 条与触摸面的统一容器：未来跟随应用卡片缩放时，对这一层做 transform。
+- (UIView *)edgeContainerView;
+- (void)setEdgeChromeTransform:(CGAffineTransform)transform;
 - (BOOL)edgeSurfaceEnabled;
 - (CGRect)edgeStripRectInWindow:(UIWindow *)window;
 - (void)refreshEdgeSurface;

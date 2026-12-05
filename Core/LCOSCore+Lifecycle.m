@@ -45,6 +45,9 @@
     self.desktopInHostWindow = mounted;
     if (!mounted) {
         [[LCOSLogManager sharedManager] forceLog:@"LCOS Desktop: mount failed, staying in overlay"];
+    } else {
+        // 桌面换窗口后条和触摸面必须立刻跟上，否则回桌面那一下没有条、也摸不到。
+        [self refreshEdgeSurface];
     }
     return mounted;
 }
@@ -67,6 +70,8 @@
         if (self.isLauncherVisible) self.launcherContainer.view.hidden = NO;
     }
     [[LCOSDesktopMount shared] reassert];
+    // 宿主每次重排桌面都会把层级改一遍，尾巴上再校准一次边缘层。
+    [self refreshEdgeSurface];
 }
 
 - (void)showLauncher {
