@@ -40,7 +40,6 @@
     if (!task) return;
     if (self.isBackgroundVisible) [self.switcher removeTaskFromCards:task];
     if (self.activeTask == task) {
-        [self detachEdgeMirror];
         [self restoreTaskStage];
         self.activeTask = nil;
         self.hasActiveTask = NO;
@@ -56,9 +55,8 @@
 - (void)setLauncherView:(UIView *)launcherView { _launcherView = launcherView; }
 
 - (void)bringSystemChromeToFront {
-    UIView *root = self.root;
-    if (self.navigationBar.superview == root) [root bringSubviewToFront:self.navigationBar];
-    if (self.edgeZone.superview == root) [root bringSubviewToFront:self.edgeZone];
+    // 条与触摸面由 LCOSCore 挂在内容窗口上，shell 不再持有任何 chrome 视图。
+    [LCOSCore.sharedInstance refreshEdgeSurface];
 }
 
 - (void)enableStandardGuestNavigation {
@@ -67,81 +65,9 @@
 }
 
 - (void)setupNavigation {
-    UIView *root = self.root;
-    CGFloat width = root.bounds.size.width;
-    CGFloat barWidth = 23.0;
-    CGFloat barHeight = 150.0;
-    self.navigationBar = [[LCOSNavigationBar alloc] initWithFrame:CGRectMake(width - 2 - barWidth, (root.bounds.size.height - barHeight) / 2, barWidth, barHeight)];
-    self.navigationBar.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin;
-    self.navigationBar.userInteractionEnabled = NO;
-    self.navigationBar.alpha = 0;
-    [root addSubview:self.navigationBar];
-    self.edgeZone = [[LCOSEdgeZone alloc] initWithFrame:[self edgeZoneFrameInBounds:root.bounds]];
-    self.edgeZone.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin;
-    self.edgeZone.backgroundColor = UIColor.clearColor;
-    __weak typeof(self) weakSelf = self;
-    self.edgeZone.onPan = ^(UIPanGestureRecognizer *gesture) { [weakSelf handleEdge:gesture]; };
-    self.edgeZone.onTap = ^{ [weakSelf flashNavigationBar]; };
-    self.edgeZone.onTouchDown = ^(CGPoint point) { [weakSelf edgeTouchDown:point]; };
-    self.edgeZone.onTouchUp = ^{ [weakSelf edgeTouchUp]; };
-    [root addSubview:self.edgeZone];
-    _navigationZone = self.edgeZone;
+    // 条由 LCOSCore 唯一持有：桌面、LiveContainer 界面、应用内共用同一个实例。
+    self.navigationBar = [LCOSCore.sharedInstance edgeBar];
     [self updateNavigation];
-}
-
-// 热区几何只在这里定义一次：32pt 宽、条高 + 上下各 44pt，右边缘对齐。
-// 视觉条的位置和宽度都不在这里动。
-- (CGRect)edgeZoneFrameInBounds:(CGRect)bounds {
-    CGFloat zoneWidth = MAX(32.0, bounds.size.width * 0.07);
-    CGFloat barHeight = 150.0;
-    return CGRectMake(bounds.size.width - zoneWidth, (bounds.size.height - barHeight) / 2 - 44, zoneWidth, barHeight + 88);
-}
-
-// 应用在前台时，把同一个热区再挂到应用所在的窗口上。overlay 在这条路径上有可能
-// 根本收不到触摸（日志：应用稳定后 20 多秒零事件），镜像热区让"谁在前台谁接"
-// 不依赖 overlay 是否被系统路由。镜像比主热区宽 24pt，用来兜住"贴着边缘起手
-// 但落点偏内"的滑动；视觉条和主热区几何都不变。
-- (void)attachEdgeMirrorToForegroundWindow {
-    if (!self.fromLCOS) return;
-    UIView *task = self.activeTask;
-    UIWindow *window = task.window;
-    // 应用和热区本来就在同一个窗口时不需要镜像，避免同一窗口出现两份热区。
-    if (!window || window == self.overlay) { [self detachEdgeMirror]; return; }
-    BOOL changed = NO;
-    if (!self.mirrorZone) {
-        LCOSEdgeZone *zone = [[LCOSEdgeZone alloc] initWithFrame:CGRectZero];
-        zone.backgroundColor = UIColor.clearColor;
-        __weak typeof(self) weakSelf = self;
-        zone.onPan = ^(UIPanGestureRecognizer *gesture) { [weakSelf handleEdge:gesture]; };
-        zone.onTap = ^{ [weakSelf flashNavigationBar]; };
-        zone.onTouchDown = ^(CGPoint point) { [weakSelf edgeTouchDown:point via:@"host"]; };
-        zone.onTouchUp = ^{ [weakSelf edgeTouchUp]; };
-        self.mirrorZone = zone;
-        changed = YES;
-    }
-    if (self.mirrorZone.superview != window) {
-        [self.mirrorZone removeFromSuperview];
-        [window addSubview:self.mirrorZone];
-        changed = YES;
-    }
-    CGRect frame = [self edgeZoneFrameInBounds:window.bounds];
-    frame.origin.x -= 24.0;
-    frame.size.width += 24.0;
-    self.mirrorZone.frame = frame;
-    self.mirrorZone.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin;
-    self.mirrorZone.hidden = NO;
-    self.mirrorZone.userInteractionEnabled = YES;
-    [window bringSubviewToFront:self.mirrorZone];
-    if (changed) {
-        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"%@: edge mirror attached window=%@ frame=%@", self.name, NSStringFromClass(window.class), NSStringFromCGRect(frame)]];
-    }
-}
-
-- (void)detachEdgeMirror {
-    if (!self.mirrorZone) return;
-    [self.mirrorZone removeFromSuperview];
-    self.mirrorZone = nil;
 }
 
 - (BOOL)isDesktopFrontmost {
@@ -169,32 +95,13 @@
 }
 
 - (void)updateNavigation {
-    BOOL nativeNavigationEnabled = LCOSNativeInteractionEnabled();
-    if (!self.fromLCOS && !nativeNavigationEnabled) {
+    if (!self.fromLCOS && !LCOSNativeInteractionEnabled()) {
         // This switch owns only the native navigation strip and switcher.
         // Dock's independent upward gesture remains available.
         if (self.isBackgroundVisible) [self hideBackground];
     }
-    BOOL allowed = [self acceptsEdgeTouch];
-    self.edgeZone.hidden = !allowed;
-    // Hidden zones must not compete for the other shell's edge gestures.
-    self.edgeZone.userInteractionEnabled = allowed;
-    if (self.mirrorZone) {
-        self.mirrorZone.hidden = !allowed;
-        self.mirrorZone.userInteractionEnabled = allowed;
-    }
-    // 条的淡出只改 navigationBar.alpha；热区绝不跟着淡、也不跟着挪，永远留在原位。
-    // 这里只在"本壳不接边缘"时清条，且触摸时 flashNavigationBar 会无条件点亮。
-    if (!allowed) {
-        [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(fadeNavigationBar) object:nil];
-        [self.navigationBar.layer removeAllAnimations];
-        self.navigationBar.alpha = 0;
-        self.navigationBar.transform = CGAffineTransformIdentity;
-    }
-    [self.root bringSubviewToFront:self.edgeZone];
-    [self.root bringSubviewToFront:self.navigationBar];
-    // presentTask 时窗口可能还不可用；每次导航状态更新都补挂一次（幂等）。
-    if (allowed) [self attachEdgeMirrorToForegroundWindow];
+    // 可见性、触控面、模式判定都归 LCOSCore；这里只负责"该不该收起后台"。
+    [LCOSCore.sharedInstance refreshEdgeSurface];
 }
 
 - (void)presentTask:(UIView *)task {
@@ -243,8 +150,6 @@
     // same bar: without it their right edge silently belongs to the app.
     [LCOSCore.sharedInstance refreshInteractionState];
     [self flashNavigationBar];
-    // 同一个热区也挂到应用所在窗口：边缘入口不依赖 overlay 是否被系统路由。
-    [self attachEdgeMirrorToForegroundWindow];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: task active", self.name]];
 }
 
@@ -283,7 +188,6 @@
 
 - (void)returnHome {
     [self cancelDwell];
-    [self detachEdgeMirror];
     if (self.hasActiveTask && !self.taskState) {
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: home skipped, no verified task stage", self.name]];
         [self resetTransition];
@@ -351,8 +255,8 @@
     self.travel = 0;
     [self cancelDwell];
     self.navigationBar.transform = CGAffineTransformIdentity;
-    // 回到"闲"的状态：应用前台留暗条，桌面/后台回到 0。
-    self.navigationBar.alpha = [self navigationBarIdleAlpha];
+    // 条平时隐藏：可见性由 LCOSCore 的单一表面负责。
+    self.navigationBar.alpha = 0;
     [self updateNavigation];
 }
 
@@ -488,7 +392,6 @@
 
 - (void)hideBackground {
     if (!self.isBackgroundVisible) return;
-    [self detachEdgeMirror];
     LCOSBackgroundView *switcher = self.switcher;
     self.isBackgroundVisible = NO;
     [switcher restoreTaskGeometry];
