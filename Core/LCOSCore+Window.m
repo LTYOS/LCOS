@@ -87,6 +87,15 @@
         }
     }
     // 边缘不再由 overlay 抢触摸：它在内容窗口上用窗口级手势，这里只负责穿透。
+    // 条矩形内由窗口自己接住：返回 self，窗口级手势才能收到触摸，同时不会穿透给应用。
+    // 1.0.124 把视图热区删了却没给替代命中点，窗口收不到触摸——手势因此全灭。
+    if (event && event.type == UIEventTypeTouches) {
+        LCOSCore *core = [LCOSCore sharedInstance];
+        if ([core edgeSurfaceEnabled] &&
+            CGRectContainsPoint([core edgeStripRectInWindow:self], point)) {
+            return self;
+        }
+    }
     // 1. While the desktop is visible, hit-test its own view hierarchy only.
     // Calling super here would also include sibling NativeShell edge zones,
     // allowing the inactive shell to steal navigation and background gestures.
