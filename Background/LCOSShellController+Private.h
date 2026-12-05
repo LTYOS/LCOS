@@ -44,9 +44,16 @@
 - (void)restoreLCOShomeRefreshingInteraction:(BOOL)refresh;
 /// 桌面在 LCOS 前台且没有应用在舞台上：此时边缘手势进后台，不是"返回桌面"。
 - (BOOL)isDesktopFrontmost;
-/// 导航条可见性：点按亮起、1.5 秒后淡出。实现在 +Navigation 里，供 shell 主体跨文件调用。
-- (void)showTapFeedback;
+/// 本 shell 此刻是否拥有前台（桌面、它的应用，或原生界面）。实时求值，不缓存。
+- (BOOL)ownsForeground;
+/// 边缘热区此刻能不能接触摸。触摸时实时求值，取代"事件推动 + 永久生效"的旧判定。
+- (BOOL)acceptsEdgeTouch;
+/// 导航条可见性：摸到就亮、1.5 秒后淡出。纯视觉，不读转场状态。实现在 +Navigation 里。
+- (void)flashNavigationBar;
 - (void)fadeNavigationBar;
+/// 边缘热区的触摸生命周期（实现在 +Edge）。只负责 trace 与状态自愈。
+- (void)edgeTouchDown:(CGPoint)point;
+- (void)edgeTouchUp;
 /// 日志前缀：LCOSShell / NativeShell。
 - (NSString *)name;
 - (LCOSTaskRegistry *)tasks;

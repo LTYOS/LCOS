@@ -81,11 +81,36 @@
     self.edgeZone.backgroundColor = UIColor.clearColor;
     __weak typeof(self) weakSelf = self;
     self.edgeZone.onPan = ^(UIPanGestureRecognizer *gesture) { [weakSelf handleEdge:gesture]; };
-    self.edgeZone.onTap = ^{ [weakSelf showTapFeedback]; };
-    self.edgeZone.onTouchDown = ^{ [weakSelf showTapFeedback]; };
+    self.edgeZone.onTap = ^{ [weakSelf flashNavigationBar]; };
+    self.edgeZone.onTouchDown = ^(CGPoint point) { [weakSelf edgeTouchDown:point]; };
+    self.edgeZone.onTouchUp = ^{ [weakSelf edgeTouchUp]; };
     [root addSubview:self.edgeZone];
     _navigationZone = self.edgeZone;
     [self updateNavigation];
+}
+
+- (BOOL)isDesktopFrontmost {
+    return self.fromLCOS && LCOSCore.sharedInstance.isLauncherVisible;
+}
+
+// 归属只看"此刻谁在前台"，不看历史任务。两套 shell 各算各的，谁都不借谁。
+- (BOOL)ownsForeground {
+    if (self.standardGuest) return YES;
+    LCOSTaskRegistry *registry = self.tasks;
+    if (self.fromLCOS) {
+        return [registry activeTaskFromLCOS:YES] != nil || LCOSCore.sharedInstance.isLauncherVisible;
+    }
+    if ([registry activeTaskFromLCOS:NO] != nil) return YES;
+    // LiveContainer 自己的列表：没有 LCOS 前台时，边缘归原生界面。
+    return !LCOSCore.sharedInstance.isLauncherVisible && [registry activeTaskFromLCOS:YES] == nil;
+}
+
+// 触摸时实时求值。这个判断以前是"updateNavigation 算一次、之后永久生效"，
+// 一次落在错误时机的 NO 就能让条和热区一起死到下一次事件为止。
+- (BOOL)acceptsEdgeTouch {
+    if (self.isBackgroundVisible) return NO;
+    if (!self.fromLCOS && !LCOSNativeInteractionEnabled()) return NO;
+    return [self ownsForeground];
 }
 
 - (void)updateNavigation {
@@ -95,16 +120,12 @@
         // Dock's independent upward gesture remains available.
         if (self.isBackgroundVisible) [self hideBackground];
     }
-    // 只要本 shell 拥有前台（桌面或它的应用），边缘热区就在；判据只有这两条，
-    // 和 1.0.117 一致。1.0.119 之后加的 "原生任务在前台就藏掉 LCOS 热区" 会让
-    // 两套 shell 同时 hidden，边缘彻底没有入口——那是"条淡出后点不动"的来源。
-    BOOL allowed = self.standardGuest || (!self.isBackgroundVisible && (self.fromLCOS || nativeNavigationEnabled));
-    if (!self.standardGuest && !self.fromLCOS &&
-        (self.launcherView || [self.tasks activeTaskFromLCOS:YES])) allowed = NO;
+    BOOL allowed = [self acceptsEdgeTouch];
     self.edgeZone.hidden = !allowed;
     // Hidden zones must not compete for the other shell's edge gestures.
     self.edgeZone.userInteractionEnabled = allowed;
     // 条的淡出只改 navigationBar.alpha；热区绝不跟着淡、也不跟着挪，永远留在原位。
+    // 这里只在"本壳不接边缘"时清条，且触摸时 flashNavigationBar 会无条件点亮。
     if (!allowed) {
         [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(fadeNavigationBar) object:nil];
         [self.navigationBar.layer removeAllAnimations];
@@ -160,7 +181,7 @@
     // discoverable without hunting for the edge. Native-launched tasks get the
     // same bar: without it their right edge silently belongs to the app.
     [LCOSCore.sharedInstance refreshInteractionState];
-    [self showTapFeedback];
+    [self flashNavigationBar];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: task active", self.name]];
 }
 
