@@ -1,20 +1,22 @@
-# LCOS 1.0.130
+# LCOS 1.0.131
 
-## 导航条：边缘层独立成窗口
+## 验证：导航条淡出后保留一点透明度
 
-- **根因**：1.0.128 把触摸面留在 overlay 窗口。应用稳定后系统不再把边缘触摸交给 overlay——真机日志里失败的触摸连 `HIT` 都没有，说明窗口根本没被询问，挂在里面的视图再好也收不到。
-- **独立边缘窗口**：新增 `LCOSEdgeWindow`（透明，`windowLevel = UIWindowLevelAlert - 1`），只负责右边缘；绑定当前前台内容所在的 `UIWindowScene`，场景切换会重绑并刷新。系统弹窗（level 2000）仍在它之上。
-- **视觉与触摸分离**：窗口里只装两样东西——`LCOSEdgeContainerView`（只装导航条，纯视觉）和 `LCOSEdgeZone`（32×238 触摸面，固定不动）。`hitTest` 只把条矩形内的触摸交给这块面，其余位置继续穿透。
-- **为跟随动画留口**：`-setEdgeChromeTransform:` 只作用于"只装条"的容器。将来应用缩成后台卡片时，对容器做 transform，条跟随卡片；触摸面永远在原位。本版不实现跟随，transform 恒为 identity。
-- **模态优先**：设置或弹窗出现时边缘窗口整体隐藏，触摸交给模态页面。
-- **诊断**：`LCOS Edge: window created level=…`、`window moved to active scene`、`chrome ready mode=… strip=… level=…`，配合 `EDGE surface touch window=…` 可直接判断触摸有没有进来。
+- 导航条不再淡到完全透明：点亮后 1.5 秒淡出，停在 **alpha 0.15**（原来到 0）。主人反馈 1.0.118 保留一点透明度时，应用内的边缘触摸一直是好的；这一版把"条完全隐藏"这个变量单独拿掉，用来确认它是不是应用内触发不了的真正原因。
+- 判据就是现成的日志：条失焦后再摸右边缘，`EDGE touch down … bar=0.15` 出现并且条亮起 → 问题出在"完全透明"；仍然一条日志都没有 → 说明断在窗口层，下一版再回到窗口生命周期的方案。这一版不预设结论。
+- 条本来就不该出现的模式（后台页、标准模式应用）仍然完全隐去（`alpha = 0`），边缘窗口也照旧隐藏，不做改动。
+
+## 删除「LiveContainer 交互」开关
+
+- 设置里「LiveContainer 交互」整段删除，设置从 3 段变 2 段：桌面 / 功能与维护。
+- 删除 `LCOSNativeInteractionEnabled`、`LCOSSetNativeInteractionEnabled`、`LCOSNativeInteractionPreferenceKey`，以及只服务于它们的 `LCOSPreferences()`、`LCOSGroupFile()`。
+- 删除已无调用者的 `-acceptsEdgeTouch` 及两处头文件声明：1.0.130 起边缘判据归 LCOSCore，它已经是死代码。
+- `-showBackground` 只保留 `self.standardGuest` 判断。原来关掉开关后，手势照常起手、卡片照常跟手，到 `showBackground` 才被丢弃并回弹，表现成"手势动了但什么也没发生"；这条路径一并消失。
+- 设备上旧的 `LCOSPreferences.plist` 键不再被读取，留在原处不影响任何功能。
 
 ## 不变
 
-- 一条导航条、一个模式枚举、一块触摸面；标准模式应用无条无返回无后台；后台页无条；桌面与 LiveContainer 界面只有后台没有返回；触摸面不穿透。
-- 点按动画：0.85 → 左移 3pt → 弹簧回位 → 1.5 秒淡出。
-- 后台页面自身的问题按用户要求本版不处理。
-
-## 已知未做
-
-- 应用进后台时导航条跟随卡片实时缩放（接口已留）；滑动距离控制卡片缩放；视觉条并入卡片；桌面图标放大动画；应用列表增量刷新；后台卡片展开动效；桌面双指编辑手势。
+- 一条导航条、一个模式枚举、一块触摸面，热区几何不变（32 × (150+88)），条淡出不移动热区。
+- 桌面、LiveContainer 界面、多任务应用都有条、有后台入口；标准模式应用无条无返回无后台；后台页无条；触摸面不穿透。
+- 点按动画不变：0.85 → 左移 3pt → 弹簧回位 → 1.5 秒淡出。
+- 后台页面自身的问题按主人要求继续不处理。
