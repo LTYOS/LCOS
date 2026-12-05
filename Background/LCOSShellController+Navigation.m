@@ -3,46 +3,35 @@
 
 @implementation LCOSShellController (Navigation)
 
-- (void)showTapFeedback {
-    if (self.isBackgroundVisible) {
-        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"%@: tap feedback ignored background=1 transition=%d",
-            self.name, self.transitionActive]];
-        return;
-    }
-    if (self.transitionActive) {
-        // 手势还在手指下：这是同一次手势的正常过程，别打断它。
-        NSTimeInterval age = CFAbsoluteTimeGetCurrent() - self.transitionArmedAt;
-        if (self.edgeGestureActive || age < 1.0) {
-            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                @"%@: tap feedback ignored background=0 transition=1",
-                self.name]];
-            return;
-        }
-        // 手势被系统打断、转场状态卡住了：触摸自己把它收掉，反馈一定要给出去。
-        // 以前这里直接 return，条一淡出就再也点不动，日志里也什么都没有。
-        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"%@: tap feedback recovered stale transition", self.name]];
-        [self resetTransition];
-    }
-    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: navigation tap feedback", self.name]];
+// 视觉反馈不读任何转场状态：手指落在热区，条就必须亮。
+// 以前这里被 transitionActive / edgeGestureActive 拦住，一次被打断的手势
+// 就能让条永久不亮，而且日志里什么都不写——"消失后再也点不动"就是它。
+- (void)flashNavigationBar {
+    if (self.isBackgroundVisible) return;
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"%@: navigation flash bar(alpha=%.2f) transition=%d gesture=%d",
+        self.name, self.navigationBar.alpha, self.transitionActive, self.edgeGestureActive]];
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(fadeNavigationBar) object:nil];
     [self.navigationBar.layer removeAllAnimations];
-    self.navigationBar.transform = CGAffineTransformIdentity;
-    self.navigationBar.alpha = 0.85;
-    [UIView animateWithDuration:0.12 delay:0 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction animations:^{
-        self.navigationBar.transform = CGAffineTransformMakeTranslation(-3, 0);
-    } completion:^(BOOL finished) {
-        [UIView animateWithDuration:0.42 delay:0 usingSpringWithDamping:0.78 initialSpringVelocity:0.15 options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction animations:^{
-            self.navigationBar.transform = CGAffineTransformIdentity;
-        } completion:nil];
-    }];
+    self.navigationBar.alpha = 1.0;
+    // 只有没有手势在飞时才做回弹，避免和跟手缩放抢同一个 transform。
+    if (!self.transitionActive) {
+        self.navigationBar.transform = CGAffineTransformIdentity;
+        [UIView animateWithDuration:0.12 delay:0 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction animations:^{
+            self.navigationBar.transform = CGAffineTransformMakeTranslation(-3, 0);
+        } completion:^(BOOL finished) {
+            [UIView animateWithDuration:0.42 delay:0 usingSpringWithDamping:0.78 initialSpringVelocity:0.15 options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction animations:^{
+                self.navigationBar.transform = CGAffineTransformIdentity;
+            } completion:nil];
+        }];
+    }
     [self performSelector:@selector(fadeNavigationBar) withObject:nil afterDelay:1.5];
 }
 
 - (void)fadeNavigationBar {
     // 只淡视觉；热区不淡、不挪，下一次触摸照样命中。
     if (self.transitionActive) return;
+    if (self.isBackgroundVisible) return;
     [UIView animateWithDuration:0.3 animations:^{ self.navigationBar.alpha = 0; }];
 }
 

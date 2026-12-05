@@ -8,5 +8,7 @@
 @property (nonatomic, copy) void (^onPan)(UIPanGestureRecognizer *gesture);
 @property (nonatomic, copy) void (^onTap)(void);
 /// 手指一落到窄带上就回调：条淡出后没有任何视觉提示，必须"摸到就亮"。
-@property (nonatomic, copy) void (^onTouchDown)(void);
+@property (nonatomic, copy) void (^onTouchDown)(CGPoint point);
+/// 手指离开（抬起或被打断）：用来解开"手势在飞"的标记，避免它永久挂住。
+@property (nonatomic, copy) void (^onTouchUp)(void);
 @end

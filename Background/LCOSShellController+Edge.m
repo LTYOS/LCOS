@@ -17,8 +17,31 @@
 
 @implementation LCOSShellController (Edge)
 
+// 一次边缘触摸的完整现场：以后"点了没反应"只有三种可能，这一行就能分辨——
+// 没收到（没有这行）／收到了但走到别处（看 bg/task/state）／收到了但条没画（看 bar）。
+- (void)edgeTouchDown:(CGPoint)point {
+    UIView *zone = self.edgeZone;
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"EDGE touch down shell=%@ p=(%.0f,%.0f) bar=%.2f zone(h=%d e=%d f=%@) tr=%d ges=%d bg=%d task=%d state=%d",
+        self.name, point.x, point.y, self.navigationBar.alpha,
+        zone.hidden, zone.userInteractionEnabled, NSStringFromCGRect(zone.frame),
+        self.transitionActive, self.edgeGestureActive, self.isBackgroundVisible,
+        self.hasActiveTask, self.taskState != nil]];
+    // 上一次手势被系统打断时可能留下 edgeGestureActive；手指重新落下，先把它解开。
+    if (!self.transitionActive) self.edgeGestureActive = NO;
+    [self flashNavigationBar];
+}
+
+- (void)edgeTouchUp {
+    // 手指抬起一定发生，比 pan 的状态机可靠，闩锁在这里必须自己解开。
+    if (!self.transitionActive) self.edgeGestureActive = NO;
+}
+
 // 真正开始一次转场：点按路径不会走到这里。
 - (void)armEdgeTransition {
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"%@: edge arm enter travel=%.0f tr=%d task=%d state=%d",
+        self.name, self.travel, self.transitionActive, self.hasActiveTask, self.taskState != nil]];
     if (self.transitionActive) return;
     self.transitionArmedAt = CFAbsoluteTimeGetCurrent();
     if (self.isDesktopFrontmost) {
@@ -51,8 +74,9 @@
         if (self.isBackgroundVisible || self.overlay.rootViewController.presentedViewController) {
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: edge begin rejected (background or modal)", self.name]];
             [self resetTransition];
-            gesture.enabled = NO;
-            gesture.enabled = YES;
+            // 不再用 gesture.enabled = NO/YES 重置识别器：那会吞掉 Ended，
+            // edgeGestureActive 就永远停在 YES，后面的触摸全被当成"手势还在飞"。
+            self.edgeGestureActive = NO;
             return;
         }
         if (self.transitionActive) {
