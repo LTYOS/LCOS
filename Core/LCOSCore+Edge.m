@@ -25,7 +25,6 @@
     __weak UIWindow *_window;
     UIPanGestureRecognizer *_pan;
     UITapGestureRecognizer *_tap;
-    UILongPressGestureRecognizer *_press;
 }
 
 - (UIWindow *)attachedWindow {
@@ -54,24 +53,17 @@
     [_tap requireGestureRecognizerToFail:_pan];
     [window addGestureRecognizer:_tap];
 
-    // 只用来"摸到就亮"，不取消、不延迟任何触摸。
-    _press = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handlePress:)];
-    _press.minimumPressDuration = 0.0;
-    _press.allowableMovement = CGFLOAT_MAX;
-    _press.numberOfTouchesRequired = 1;
-    _press.delegate = self;
-    _press.cancelsTouchesInView = NO;
-    _press.delaysTouchesBegan = NO;
-    [window addGestureRecognizer:_press];
+    // 1.0.126：0 秒长按识别器已删除。它在手指落下的瞬间进入 Began，而同一窗口
+    // 上的 pan / tap 不允许同时识别，于是横滑和点击每次都被取消——1.0.124 与
+    // 1.0.125 手势全灭、点击无动画都是它造成的。"摸到就亮"改到
+    // -gestureRecognizer:shouldReceiveTouch: 里做，那里每次触摸只进来一次。
 }
 
 - (void)detach {
     if (_pan.view) [_pan.view removeGestureRecognizer:_pan];
     if (_tap.view) [_tap.view removeGestureRecognizer:_tap];
-    if (_press.view) [_press.view removeGestureRecognizer:_press];
     _pan = nil;
     _tap = nil;
-    _press = nil;
     _window = nil;
 }
 
@@ -86,6 +78,9 @@
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
             @"EDGE surface touch x=%.0f y=%.0f window=%@", point.x, point.y, NSStringFromClass(window.class)]];
     }
+    // 手指刚落下、还没开始移动：只做视觉点亮，不参与识别。
+    // 只认 _pan 的这一次询问，避免 pan / tap 各问一次导致重复点亮。
+    if (recognizer == _pan && self.onTouchDown) self.onTouchDown(point);
     return YES;
 }
 
@@ -99,20 +94,25 @@
     return YES;
 }
 
-- (void)handlePress:(UILongPressGestureRecognizer *)gesture {
-    if (gesture.state != UIGestureRecognizerStateBegan) return;
-    CGPoint point = [gesture locationInView:_window];
-    if (self.onTouchDown) self.onTouchDown(point);
-}
-
 - (void)handleTap:(UITapGestureRecognizer *)gesture {
-    if (gesture.state == UIGestureRecognizerStateEnded && self.onTap) self.onTap();
+    if (gesture.state != UIGestureRecognizerStateEnded) return;
+    [[LCOSLogManager sharedManager] forceLog:@"EDGE tap"];
+    if (self.onTap) self.onTap();
 }
 
 - (void)handlePan:(UIPanGestureRecognizer *)gesture {
     if (gesture.state == UIGestureRecognizerStateBegan) {
-        CGPoint point = [gesture locationInView:_window];
-        if (self.onTouchDown) self.onTouchDown(point);
+        CGPoint translation = [gesture translationInView:_window];
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"EDGE pan began t=(%.0f,%.0f)", translation.x, translation.y]];
+    } else if (gesture.state == UIGestureRecognizerStateEnded ||
+               gesture.state == UIGestureRecognizerStateCancelled ||
+               gesture.state == UIGestureRecognizerStateFailed) {
+        CGPoint translation = [gesture translationInView:_window];
+        CGPoint velocity = [gesture velocityInView:_window];
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"EDGE pan ended state=%ld t=(%.0f,%.0f) v=(%.0f,%.0f)",
+            (long)gesture.state, translation.x, translation.y, velocity.x, velocity.y]];
     }
     if (self.onPan) self.onPan(gesture);
 }
@@ -258,14 +258,38 @@
 - (void)edgeSurfacePanned:(UIPanGestureRecognizer *)gesture {
     LCOSShellController *shell = [self edgeTargetShell];
     if (!shell) return;
+    if (gesture.state == UIGestureRecognizerStateBegan) {
+        // 真正开始拖动：停掉点亮时的回弹，条从此交给跟手进度控制。
+        LCOSNavigationBar *bar = self.edgeBar;
+        [bar.layer removeAllAnimations];
+        bar.transform = CGAffineTransformIdentity;
+        bar.alpha = 1.0;
+    }
     [shell handleEdge:gesture];
 }
 
+// 点一下的反馈沿用 1.0.118 的动画：先亮到 0.85，往左顶 3pt，再弹簧回位，
+// 1.5 秒后淡出。不是硬切 alpha。
 - (void)flashEdgeBar {
     if (![self edgeBarAvailable]) return;
+    LCOSNavigationBar *bar = self.edgeBar;
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(fadeEdgeBar) object:nil];
-    [self.edgeBar.layer removeAllAnimations];
-    self.edgeBar.alpha = 1.0;
+    [bar.layer removeAllAnimations];
+    bar.transform = CGAffineTransformIdentity;
+    bar.alpha = 0.85;
+    [UIView animateWithDuration:0.12 delay:0
+        options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
+        animations:^{
+            bar.transform = CGAffineTransformMakeTranslation(-3, 0);
+        } completion:^(BOOL finished) {
+            // 动画被打断（例如手指已经开始拖动）就不再回弹，条交给跟手进度。
+            if (!finished) return;
+            [UIView animateWithDuration:0.42 delay:0 usingSpringWithDamping:0.78 initialSpringVelocity:0.15
+                options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
+                animations:^{
+                    bar.transform = CGAffineTransformIdentity;
+                } completion:nil];
+        }];
     [self performSelector:@selector(fadeEdgeBar) withObject:nil afterDelay:1.5];
 }
 
