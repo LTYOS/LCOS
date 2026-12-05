@@ -13,6 +13,7 @@
 // 桌面双指编辑手势都不会被它吃掉。
 @interface LCOSEdgeSurface : NSObject <UIGestureRecognizerDelegate>
 @property (nonatomic, assign) CGRect stripRect;
+@property (nonatomic, readonly) UIWindow *attachedWindow;
 @property (nonatomic, copy) void (^onTouchDown)(CGPoint pointInWindow);
 @property (nonatomic, copy) void (^onPan)(UIPanGestureRecognizer *gesture);
 @property (nonatomic, copy) void (^onTap)(void);
@@ -27,9 +28,15 @@
     UILongPressGestureRecognizer *_press;
 }
 
+- (UIWindow *)attachedWindow {
+    return _window;
+}
+
 - (void)attachToWindow:(UIWindow *)window {
     if (!window) return;
     if (_window == window && _pan && _pan.view == window) return;
+    // 手势在飞时绝不重建：1.0.124 就是因为反复 detach/attach 导致永远识别不了。
+    if (_pan && (_pan.state == UIGestureRecognizerStateBegan || _pan.state == UIGestureRecognizerStateChanged)) return;
     [self detach];
     _window = window;
 
@@ -71,7 +78,14 @@
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)recognizer shouldReceiveTouch:(UITouch *)touch {
     UIWindow *window = _window;
     if (!window) return NO;
-    if (!CGRectContainsPoint(self.stripRect, [touch locationInView:window])) return NO;
+    CGPoint point = [touch locationInView:window];
+    if (!CGRectContainsPoint(self.stripRect, point)) return NO;
+    static NSUInteger LCOSSurfaceTouchLogs = 0;
+    if (LCOSSurfaceTouchLogs < 40) {
+        LCOSSurfaceTouchLogs += 1;
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"EDGE surface touch x=%.0f y=%.0f window=%@", point.x, point.y, NSStringFromClass(window.class)]];
+    }
     return YES;
 }
 
@@ -79,11 +93,10 @@
     return NO;
 }
 
-// 条的手势只在"单指 + 起手在条内 + 方向偏左"时才有资格开始，其它情况立即失败。
+// 识别器层不做速度门槛：起手瞬间的速度经常还没起来，那会把慢速手势全部挡死。
+// "8pt + 方向偏左"的判定放在 -handleEdge: 的 Changed 里。
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)recognizer {
-    if (recognizer != _pan) return YES;
-    CGPoint velocity = [_pan velocityInView:_window];
-    return velocity.x < -20.0 && fabs(velocity.x) > fabs(velocity.y) * 1.2;
+    return YES;
 }
 
 - (void)handlePress:(UILongPressGestureRecognizer *)gesture {
@@ -141,13 +154,19 @@
 // 条和触摸面永远挂在"内容所在的那个窗口"：桌面、LCOS 界面、多任务应用的视图
 // 都在宿主窗口里；标准模式应用有自己的窗口盖在我们上面，所以那里天然没有条。
 - (UIWindow *)edgeHostWindow {
+    // overlay 在宿主窗口之上，1.0.123 的日志证明应用内、桌面、LCOS 界面的边缘触摸
+    // 都是它收到的；内容窗口（task.window）一次都没收到过，不能再把它当主窗口。
+    UIWindow *overlay = self.overlayWindow;
+    if (overlay && !overlay.hidden) return overlay;
     LCOSTaskRegistry *registry = [LCOSTaskRegistry shared];
     UIView *task = [registry activeTaskFromLCOS:YES] ?: [registry activeTaskFromLCOS:NO];
-    UIWindow *window = task.window;
-    if (window) return window;
-    UIView *launcher = self.launcherContainer.view;
-    if (launcher.window) return launcher.window;
-    return self.overlayWindow;
+    if (task.window) return task.window;
+    if (self.launcherContainer.view.window) return self.launcherContainer.view.window;
+    return overlay;
+}
+
+- (BOOL)edgeSurfaceEnabled {
+    return [self edgeBarAvailable];
 }
 
 - (CGRect)edgeStripRectInWindow:(UIWindow *)window {
@@ -210,6 +229,7 @@
         bar.alpha = 0;
         return;
     }
+    BOOL windowChanged = (surface.attachedWindow != window);
     surface.stripRect = [self edgeStripRectInWindow:window];
     [surface attachToWindow:window];
     if (bar.superview != window) {
@@ -218,10 +238,12 @@
     }
     bar.frame = [self edgeBarRectInWindow:window];
     [window bringSubviewToFront:bar];
-    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Edge: surface ready mode=%ld window=%@ strip=%@",
-        (long)[self navigationMode], NSStringFromClass(window.class),
-        NSStringFromCGRect(surface.stripRect)]];
+    if (windowChanged) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Edge: surface ready mode=%ld window=%@ strip=%@",
+            (long)[self navigationMode], NSStringFromClass(window.class),
+            NSStringFromCGRect(surface.stripRect)]];
+    }
 }
 
 - (void)edgeSurfaceTouchedAtPoint:(CGPoint)point {
