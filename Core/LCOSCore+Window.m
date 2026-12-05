@@ -86,38 +86,7 @@
                 point.x, point.y, self.bounds.size.width, self.bounds.size.height]];
         }
     }
-    // Match the actual vertical navigation zone, not an invisible full-height strip.
-    UIView *zone = [self resolvedNavigationZone];
-    if (zone && !zone.hidden) {
-        CGPoint localPoint = [zone convertPoint:point fromView:self];
-        if ([zone pointInside:localPoint withEvent:event]) {
-            // Shell edge zones are siblings of the launcher, not its children.
-            // Route their narrow touch region explicitly before grid hit-testing.
-            static __weak UIView *LCOSLastResolvedZone = nil;
-            if (zone != LCOSLastResolvedZone) {
-                LCOSLastResolvedZone = zone;
-                [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                    @"LCOS Touch: zone resolved %@ frame=%@ hidden=%d enabled=%d",
-                    NSStringFromClass(zone.class), NSStringFromCGRect(zone.frame),
-                    zone.hidden, zone.userInteractionEnabled]];
-            }
-            return zone;
-        }
-    }
-    // A right-edge touch that reached this point was not inside the resolved
-    // navigation zone. Log the first few and name the reason, so a dead edge
-    // can be told apart from an app that simply ignored the drag.
-    if (event && event.type == UIEventTypeTouches && point.x >= self.bounds.size.width - 34.0) {
-        static NSUInteger LCOSEdgeMissLogs = 0;
-        if (LCOSEdgeMissLogs < 20) {
-            LCOSEdgeMissLogs += 1;
-            NSString *reason = !zone ? @"none" : (zone.hidden ? @"zone-hidden" : @"not-in-strip");
-            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                @"LCOS Touch: zone rejected reason=%@ x=%.0f y=%.0f zone=%@ hidden=%d",
-                reason, point.x, point.y, zone ? NSStringFromClass(zone.class) : @"none",
-                zone ? (int)zone.hidden : -1]];
-        }
-    }
+    // 边缘不再由 overlay 抢触摸：它在内容窗口上用窗口级手势，这里只负责穿透。
     // 1. While the desktop is visible, hit-test its own view hierarchy only.
     // Calling super here would also include sibling NativeShell edge zones,
     // allowing the inactive shell to steal navigation and background gestures.
@@ -183,8 +152,7 @@
     }
     [self.lcosShell bringSystemChromeToFront];
     [self.nativeShell bringSystemChromeToFront];
-    if (self.rightEdgeZone.superview == root) [root bringSubviewToFront:self.rightEdgeZone];
-    if (self.navigationBar.superview == root) [root bringSubviewToFront:self.navigationBar];
+    [self refreshEdgeSurface];
 }
 
 - (void)refreshInteractionState {
@@ -216,27 +184,8 @@
 }
 
 - (UIView *)navigationTouchZone {
-    if (self.isBackgroundVisible) return nil;
-    if (self.isGuestNavigation) return self.lcosShell.navigationZone;
-    // 谁拥有前台，边缘就归谁，而且只交出"现在就能接"的那一个。
-    // 这里不再 fallback 到另一套 shell：交出去的 zone 必须由同一套 shell 的动作
-    // 实现，否则手势能起手、条会亮，但 activeTask 属于别人，什么都不会发生。
-    LCOSTaskRegistry *registry = [LCOSTaskRegistry shared];
-    LCOSShellController *owner = nil;
-    if ([registry activeTaskFromLCOS:YES] != nil || self.isLauncherVisible) {
-        owner = self.lcosShell;
-    } else {
-        owner = self.nativeShell;
-    }
-    if (![owner acceptsEdgeTouch]) return nil;
-    UIView *zone = owner.navigationZone;
-    // 拉取式同步：如果某次事件漏了，热区还是 hidden，就在触摸这一刻补算一次，
-    // 绝不把"该接却不显示"的区交出去，也绝不让一次误判永久生效。
-    if (zone.hidden) {
-        [owner updateNavigation];
-        if (zone.hidden) return nil;
-    }
-    return zone;
+    // 单一触摸面改为挂在内容窗口上的窗口级手势，overlay 不再交出任何触摸区。
+    return nil;
 }
 
 @end

@@ -14,7 +14,22 @@
 
 extern NSString *const kLCOSLauncherVisibleKey;
 
+/// 唯一判据：条在不在、返回去哪、后台开不开，全由它决定。
+typedef NS_ENUM(NSInteger, LCOSNavigationMode) {
+    LCOSNavigationModeStandardApp = 0, // 标准模式应用：无条、无返回、无后台
+    LCOSNavigationModeMultitaskApp,    // 多任务应用：有条、有返回、有后台
+    LCOSNavigationModeDesktop,         // 桌面：有条、无返回、有后台
+    LCOSNavigationModeLiveContainer,   // LiveContainer 界面：有条、无返回、有后台
+    LCOSNavigationModeBackground,      // 后台页面：无条、触摸面禁用
+};
+
 @interface LCOSCore ()
+/// 单一导航条：桌面、LiveContainer 界面、应用内共用同一个实例。
+- (LCOSNavigationBar *)edgeBar;
+/// 单一触摸面：窗口级手势，挂在内容所在窗口上。
+- (void)refreshEdgeSurface;
+- (void)flashEdgeBar;
+- (void)fadeEdgeBar;
 @property (nonatomic, strong) UILongPressGestureRecognizer *overlayLongPressGesture;
 @property (nonatomic, strong) UILongPressGestureRecognizer *launcherLongPressGesture;
 @property (nonatomic, strong) UIPanGestureRecognizer *nativeDockGesture;
