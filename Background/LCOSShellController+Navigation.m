@@ -28,11 +28,24 @@
     [self performSelector:@selector(fadeNavigationBar) withObject:nil afterDelay:1.5];
 }
 
+// 条"闲下来"时的透明度下限。iOS 的主屏指示条也是变暗但不消失——应用在前台时
+// 条永远留一个可见锚点，用户不会面对一条空白的右边缘不知道往哪摸。
+- (CGFloat)navigationBarIdleAlpha {
+    if (!self.fromLCOS) return 0.0;
+    if (self.isDesktopFrontmost) return 0.0;
+    if (self.isBackgroundVisible) return 0.0;
+    if (!self.hasActiveTask) return 0.0;
+    return 0.22;
+}
+
 - (void)fadeNavigationBar {
     // 只淡视觉；热区不淡、不挪，下一次触摸照样命中。
     if (self.transitionActive) return;
     if (self.isBackgroundVisible) return;
-    [UIView animateWithDuration:0.3 animations:^{ self.navigationBar.alpha = 0; }];
+    CGFloat idle = [self navigationBarIdleAlpha];
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"%@: navigation fade to %.2f", self.name, idle]];
+    [UIView animateWithDuration:0.3 animations:^{ self.navigationBar.alpha = idle; }];
 }
 
 @end

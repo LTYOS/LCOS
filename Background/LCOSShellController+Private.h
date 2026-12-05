@@ -17,6 +17,8 @@
 @property (nonatomic, weak) UIView *backgroundView;
 @property (nonatomic, strong) LCOSNavigationBar *navigationBar;
 @property (nonatomic, strong) LCOSEdgeZone *edgeZone;
+/// 挂在应用所在窗口上的镜像热区：overlay 收不到边缘触摸时由它接住，回调完全相同。
+@property (nonatomic, strong) LCOSEdgeZone *mirrorZone;
 @property (nonatomic, strong) UIView *taskStage;
 @property (nonatomic, weak) UIView *activeTask;
 @property (nonatomic, strong) LCOSBackgroundView *switcher;
@@ -51,8 +53,16 @@
 /// 导航条可见性：摸到就亮、1.5 秒后淡出。纯视觉，不读转场状态。实现在 +Navigation 里。
 - (void)flashNavigationBar;
 - (void)fadeNavigationBar;
+/// 条在"应用前台且没有操作"时的透明度下限：不降到 0，始终留一个可见锚点。
+- (CGFloat)navigationBarIdleAlpha;
+/// 热区在给定 bounds 里的矩形：overlay 与宿主窗口镜像热区共用同一份几何定义。
+- (CGRect)edgeZoneFrameInBounds:(CGRect)bounds;
+/// 应用在前台时把热区再挂到应用所在窗口，兼容"宿主窗口先接走触摸"的情况。
+- (void)attachEdgeMirrorToForegroundWindow;
+- (void)detachEdgeMirror;
 /// 边缘热区的触摸生命周期（实现在 +Edge）。只负责 trace 与状态自愈。
 - (void)edgeTouchDown:(CGPoint)point;
+- (void)edgeTouchDown:(CGPoint)point via:(NSString *)via;
 - (void)edgeTouchUp;
 /// 日志前缀：LCOSShell / NativeShell。
 - (NSString *)name;
