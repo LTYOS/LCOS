@@ -7,13 +7,34 @@
 #import <objc/runtime.h>
 #import <QuartzCore/QuartzCore.h>
 
+#pragma mark - 条与触摸面的统一容器
+
+// 导航条和触摸面放在同一层容器里：将来"应用进后台按卡片实时缩放"时，只需要
+// 对这一层做 transform，条和触摸面就会一起跟随应用窗口，不必分别处理。
+// 容器本身永远不接收触摸，命中结果只来自它的子视图。
+@interface LCOSEdgeContainerView : UIView
+@end
+
+@implementation LCOSEdgeContainerView
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    if (self.hidden || self.alpha < 0.01 || !self.isUserInteractionEnabled) return nil;
+    for (UIView *subview in self.subviews.reverseObjectEnumerator) {
+        if (subview.hidden || subview.alpha < 0.01 || !subview.isUserInteractionEnabled) continue;
+        CGPoint localPoint = [subview convertPoint:point fromView:self];
+        UIView *hit = [subview hitTest:localPoint withEvent:event];
+        if (hit) return hit;
+    }
+    return nil;
+}
+@end
+
 #pragma mark - Core 侧：一个模式、一条条、一块面
 
-// 触摸面是一块真实视图（1.0.118 用过的 LCOSEdgeZone），挂在"内容所在的那个
-// 窗口"根视图的最上层。1.0.124 改成窗口级手势之后，应用在前台时 overlay 不再
-// 是触摸目标，挂在它身上的识别器收不到任何手指——条再也不会亮。视图跟着内容
-// 走就没有这个前提：应用能点，说明应用所在窗口在触摸链里，视图就在同一窗口的
-// 最上面。仍然只有一块面，标准模式与后台页没有它。
+// 触摸面是一块真实视图（1.0.118 用过的 LCOSEdgeZone）。1.0.124–1.0.127 先后
+// 试过窗口级手势、宿主窗口挂载，都因为"overlay 不是触摸目标"或"宿主把应用容器
+// 提到最前"而失效。这版固定在 overlay：它是唯一始终在所有内容之上的窗口，每次
+// 边缘触摸都会进它的 hitTest，由 hitTest 直接把触摸交给视图。仍然只有一块面，
+// 标准模式与后台页没有它。
 
 // 文件内先用后定义的方法，提前声明，避免编译告警。
 @interface LCOSCore (EdgeInternal)
@@ -45,17 +66,13 @@
            mode == LCOSNavigationModeMultitaskApp;
 }
 
-// 触摸面跟着内容走：任务视图所在的窗口 → 桌面所在的窗口 → 捕获到的宿主窗口。
-// 结构式布局下这三者都是宿主窗口；只有桌面还留在 overlay 时才会是 overlay。
+// 触摸面固定挂 overlay：它是唯一始终在所有内容之上的窗口（导航条本来就画在
+// 这里），而且每次边缘触摸都会进它的 hitTest。挂在宿主窗口里会被宿主的
+// 应用容器一遍遍提到前面盖住——1.0.127 的两处失败都是这个。
 - (UIWindow *)edgeHostWindow {
-    LCOSTaskRegistry *registry = [LCOSTaskRegistry shared];
-    UIView *task = [registry activeTaskFromLCOS:YES] ?: [registry activeTaskFromLCOS:NO];
-    if (task.window) return task.window;
-    UIView *launcher = self.launcherContainer.view;
-    if (launcher.window) return launcher.window;
-    UIWindow *host = [LCOSCore capturedHostMainWindow];
-    if (host) return host;
-    return self.overlayWindow;
+    UIWindow *overlay = self.overlayWindow;
+    if (overlay) return overlay;
+    return [LCOSCore capturedHostMainWindow];
 }
 
 - (BOOL)edgeSurfaceEnabled {
@@ -99,6 +116,23 @@
     return bar;
 }
 
+// 条与触摸面的统一容器。未来做"跟随应用窗口缩放"时，对这一层设置 transform。
+- (UIView *)edgeContainerView {
+    UIView *container = objc_getAssociatedObject(self, @selector(edgeContainerView));
+    if (container) return container;
+    container = [[LCOSEdgeContainerView alloc] initWithFrame:CGRectZero];
+    container.backgroundColor = UIColor.clearColor;
+    container.userInteractionEnabled = YES;
+    objc_setAssociatedObject(self, @selector(edgeContainerView), container, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return container;
+}
+
+// 预留接口：应用卡片实时缩放时把同一个 transform 交给容器，条与触摸面一起跟随。
+// 这一版不调用，恒为 identity。
+- (void)setEdgeChromeTransform:(CGAffineTransform)transform {
+    [self edgeContainerView].transform = transform;
+}
+
 - (LCOSEdgeZone *)edgeSurface {
     LCOSEdgeZone *zone = objc_getAssociatedObject(self, @selector(edgeSurface));
     if (zone) return zone;
@@ -118,33 +152,38 @@
 - (void)refreshEdgeSurface {
     LCOSEdgeZone *zone = [self edgeSurface];
     LCOSNavigationBar *bar = [self edgeBar];
+    UIView *container = [self edgeContainerView];
     UIWindow *window = [self edgeHostWindow];
     BOOL available = [self edgeBarAvailable];
     if (!window || !available) {
-        [zone removeFromSuperview];
-        [bar removeFromSuperview];
+        [container removeFromSuperview];
         bar.alpha = 0;
         return;
     }
     UIView *root = window.rootViewController.view ?: window;
-    BOOL moved = (zone.superview != root);
+    BOOL moved = (container.superview != root);
     CGRect strip = [self edgeStripRectInWindow:window];
     if (moved) {
+        [container removeFromSuperview];
+        [root addSubview:container];
+    }
+    container.frame = window.bounds;
+    if (zone.superview != container) {
         [zone removeFromSuperview];
-        [root addSubview:zone];
+        [container addSubview:zone];
     }
     zone.frame = strip;
-    // 宿主的布局会把任务容器重新提到最前，所以每次刷新都再把我面放到最上层。
-    [root bringSubviewToFront:zone];
-    if (bar.superview != window) {
+    if (bar.superview != container) {
         [bar removeFromSuperview];
-        [window addSubview:bar];
+        [container addSubview:bar];
     }
     bar.frame = [self edgeBarRectInWindow:window];
-    [window bringSubviewToFront:bar];
+    [container bringSubviewToFront:bar];
+    // 宿主的布局会把任务容器重新提到最前，所以每次刷新都再把这层容器放到最上层。
+    [root bringSubviewToFront:container];
     if (moved) {
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"LCOS Edge: surface ready mode=%ld window=%@ host=%@ strip=%@",
+            @"LCOS Edge: chrome ready mode=%ld window=%@ host=%@ strip=%@",
             (long)[self navigationMode], NSStringFromClass(window.class),
             NSStringFromClass(root.class), NSStringFromCGRect(strip)]];
     }
