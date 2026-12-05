@@ -26,7 +26,7 @@ typedef NS_ENUM(NSInteger, LCOSNavigationMode) {
 @interface LCOSCore ()
 /// 单一导航条：桌面、LiveContainer 界面、应用内共用同一个实例。
 - (LCOSNavigationBar *)edgeBar;
-/// 单一触摸面：窗口级手势，挂在内容所在窗口上。
+/// 单一触摸面：内容所在窗口最上层的一块视图（LCOSEdgeZone）。
 - (BOOL)edgeSurfaceEnabled;
 - (CGRect)edgeStripRectInWindow:(UIWindow *)window;
 - (void)refreshEdgeSurface;

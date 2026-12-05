@@ -86,16 +86,10 @@
                 point.x, point.y, self.bounds.size.width, self.bounds.size.height]];
         }
     }
-    // 边缘不再由 overlay 抢触摸：它在内容窗口上用窗口级手势，这里只负责穿透。
-    // 条矩形内由窗口自己接住：返回 self，窗口级手势才能收到触摸，同时不会穿透给应用。
-    // 1.0.124 把视图热区删了却没给替代命中点，窗口收不到触摸——手势因此全灭。
-    if (event && event.type == UIEventTypeTouches) {
-        LCOSCore *core = [LCOSCore sharedInstance];
-        if ([core edgeSurfaceEnabled] &&
-            CGRectContainsPoint([core edgeStripRectInWindow:self], point)) {
-            return self;
-        }
-    }
+    // 边缘不再由 overlay 抢触摸：触摸面是一块真实视图，挂在内容所在窗口
+    // （宿主窗口）根视图的最上层，overlay 在边缘处继续穿透，手势才能稳定收到。
+    // 1.0.127 之前这里返回 self 让窗口级手势接住触摸——应用在前台后 overlay
+    // 不再是触摸目标，那套手势一次都收不到，条永远不会亮。
     // 1. While the desktop is visible, hit-test its own view hierarchy only.
     // Calling super here would also include sibling NativeShell edge zones,
     // allowing the inactive shell to steal navigation and background gestures.
@@ -104,7 +98,13 @@
         if (launcherView && !launcherView.hidden && launcherView.alpha > 0.01) {
             CGPoint localPoint = [launcherView convertPoint:point fromView:self];
             if (CGRectContainsPoint(launcherView.bounds, localPoint)) {
-                UIView *target = [launcherView hitTest:localPoint withEvent:event];
+                // 桌面还在 overlay 时，边缘触摸面和桌面是同一棵子树的兄弟；
+                // 从根视图命中，最上层的触摸面才能先拿到右边缘的触摸。
+                UIView *rootView = self.rootViewController.view;
+                CGPoint rootPoint = rootView ? [self convertPoint:point toView:rootView] : point;
+                UIView *target = rootView ? [rootView hitTest:rootPoint withEvent:event] : nil;
+                if (target) return target;
+                target = [launcherView hitTest:localPoint withEvent:event];
                 return target ?: launcherView;
             }
         }
