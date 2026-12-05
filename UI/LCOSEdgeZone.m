@@ -21,7 +21,16 @@
 - (void)handleTap:(UITapGestureRecognizer *)gesture { if (gesture.state == UIGestureRecognizerStateEnded && self.onTap) self.onTap(); }
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     [super touchesBegan:touches withEvent:event];
-    if (self.onTouchDown) self.onTouchDown();
+    UITouch *touch = touches.anyObject;
+    if (self.onTouchDown) self.onTouchDown(touch ? [touch locationInView:self] : CGPointZero);
+}
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    [super touchesEnded:touches withEvent:event];
+    if (self.onTouchUp) self.onTouchUp();
+}
+- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    [super touchesCancelled:touches withEvent:event];
+    if (self.onTouchUp) self.onTouchUp();
 }
 // 热区保持视图自己的 32 x (150+88)，不扩到整条右边：iOS 的右沿属于应用，
 // 系统级全边手势会把应用自己的横滑、抽屉整条吃掉，和"跟 iOS 一样"是反的。
