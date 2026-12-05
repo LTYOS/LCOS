@@ -326,8 +326,10 @@
 }
 
 - (void)fadeEdgeBar {
+    // 淡到 0 会让边缘层变成"没有任何可见内容"的窗口，触摸跟着一起断掉；
+    // 1.0.118 一直保留一点透明度，那时候是好的。这一版固定留 0.15 验证这个判断。
     if (![self edgeBarAvailable]) { self.edgeBar.alpha = 0; return; }
-    [UIView animateWithDuration:0.3 animations:^{ self.edgeBar.alpha = 0; }];
+    [UIView animateWithDuration:0.3 animations:^{ self.edgeBar.alpha = 0.15; }];
 }
 
 @end
