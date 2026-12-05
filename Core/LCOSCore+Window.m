@@ -86,22 +86,8 @@
                 point.x, point.y, self.bounds.size.width, self.bounds.size.height]];
         }
     }
-    // 条矩形内把触摸直接交给触摸面视图。面挂在 overlay 根视图最上层，
-    // 单指才抢：多指（三指退出桌面、以后的桌面双指编辑）一律穿透。
-    // 1.0.126 这里返回窗口、靠窗口级手势接收；1.0.127 把面挪到宿主窗口被应用
-    // 容器盖住。两者都不如"窗口直接把触摸交给视图"确定。
-    if (event && event.type == UIEventTypeTouches && event.allTouches.count <= 1) {
-        LCOSCore *core = [LCOSCore sharedInstance];
-        UIView *chrome = [core edgeContainerView];
-        if (chrome && chrome.window == self &&
-            CGRectContainsPoint([core edgeStripRectInWindow:self], point)) {
-            // 从容器命中而不是直接返回触摸面：将来条和触摸面一起做 transform 时，
-            // 这里仍然按同一层容器的坐标算命中。
-            CGPoint localPoint = [self convertPoint:point toView:chrome];
-            UIView *hit = [chrome hitTest:localPoint withEvent:event];
-            if (hit) return hit;
-        }
-    }
+    // 边缘触摸由独立的 LCOSEdgeWindow 接住（层级在系统弹窗之下），overlay 这里
+    // 只负责穿透；不再抢条矩形内的触摸，也不依赖 overlay 是否被系统命中。
     // 1. While the desktop is visible, hit-test its own view hierarchy only.
     // Calling super here would also include sibling NativeShell edge zones,
     // allowing the inactive shell to steal navigation and background gestures.

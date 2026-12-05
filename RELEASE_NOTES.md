@@ -1,14 +1,13 @@
-# LCOS 1.0.128
+# LCOS 1.0.130
 
-## 导航条：触摸面固定 overlay，hitTest 直接交出视图
+## 导航条：边缘层独立成窗口
 
-- **根因一**：1.0.127 把触摸面挂到"内容所在窗口"。桌面从 overlay 迁进宿主窗口时没有刷新边缘层，面留在旧窗口——摸右边缘被桌面网格吃掉；条也要等打开应用才跟着换过去。
-- **根因二**：面挂在宿主窗口根视图时，宿主的应用容器（`VirtualWindowsHostView`）会被 `LCOSHostingViewLift` / `LCOSDesktopMount.reassert` 反复提到最前，面被盖住，应用把手势全接走。
-- **修法**：触摸面固定挂 overlay 窗口根视图——它是唯一始终在所有内容之上的窗口，每次边缘触摸都会进它的 `hitTest`。`LCOSPassThroughWindow.hitTest:` 在条矩形内直接返回这块视图，不再返回窗口、也不再依赖宿主窗口层级。
-- **单指才抢**：多指一律穿透，三指退出桌面与以后的桌面双指编辑不受影响。
-- **进桌面立即就绪**：桌面挂载成功与每次层级重排后都刷新一次边缘层，回桌面当场有条、能摸，不用等打开应用。
-- **统一容器**：导航条与触摸面现在放在同一层容器 `LCOSEdgeContainerView` 里（`-edgeContainerView`），容器本身不接收触摸，只把命中交给子视图。预留 `-setEdgeChromeTransform:`：将来应用进后台按卡片实时缩放时，对这一个容器做 transform，条与触摸面就会一起跟随应用窗口。本版不做跟随动画，transform 恒为 identity。
-- **诊断**：`HIT win=overlay` → `EDGE surface touch window=…` → `EDGE pan began` → `edge armed` 四段可以判断触摸走到哪一步；`LCOS Edge: chrome ready` 记录容器挂到哪个窗口。
+- **根因**：1.0.128 把触摸面留在 overlay 窗口。应用稳定后系统不再把边缘触摸交给 overlay——真机日志里失败的触摸连 `HIT` 都没有，说明窗口根本没被询问，挂在里面的视图再好也收不到。
+- **独立边缘窗口**：新增 `LCOSEdgeWindow`（透明，`windowLevel = UIWindowLevelAlert - 1`），只负责右边缘；绑定当前前台内容所在的 `UIWindowScene`，场景切换会重绑并刷新。系统弹窗（level 2000）仍在它之上。
+- **视觉与触摸分离**：窗口里只装两样东西——`LCOSEdgeContainerView`（只装导航条，纯视觉）和 `LCOSEdgeZone`（32×238 触摸面，固定不动）。`hitTest` 只把条矩形内的触摸交给这块面，其余位置继续穿透。
+- **为跟随动画留口**：`-setEdgeChromeTransform:` 只作用于"只装条"的容器。将来应用缩成后台卡片时，对容器做 transform，条跟随卡片；触摸面永远在原位。本版不实现跟随，transform 恒为 identity。
+- **模态优先**：设置或弹窗出现时边缘窗口整体隐藏，触摸交给模态页面。
+- **诊断**：`LCOS Edge: window created level=…`、`window moved to active scene`、`chrome ready mode=… strip=… level=…`，配合 `EDGE surface touch window=…` 可直接判断触摸有没有进来。
 
 ## 不变
 
@@ -18,4 +17,4 @@
 
 ## 已知未做
 
-- 视觉导航条并入应用卡片、跟随卡片缩放消失；从桌面图标放大的完整缩放动画；应用列表增量刷新；后台卡片展开动效；桌面双指编辑手势。
+- 应用进后台时导航条跟随卡片实时缩放（接口已留）；滑动距离控制卡片缩放；视觉条并入卡片；桌面图标放大动画；应用列表增量刷新；后台卡片展开动效；桌面双指编辑手势。
