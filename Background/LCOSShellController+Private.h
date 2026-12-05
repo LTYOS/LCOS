@@ -45,8 +45,6 @@
 - (BOOL)isDesktopFrontmost;
 /// 本 shell 此刻是否拥有前台（桌面、它的应用，或原生界面）。实时求值，不缓存。
 - (BOOL)ownsForeground;
-/// 边缘热区此刻能不能接触摸。触摸时实时求值，取代"事件推动 + 永久生效"的旧判定。
-- (BOOL)acceptsEdgeTouch;
 /// 导航条可见性：摸到就亮、1.5 秒后淡出。纯视觉，不读转场状态。实现在 +Navigation 里。
 - (void)flashNavigationBar;
 - (void)fadeNavigationBar;

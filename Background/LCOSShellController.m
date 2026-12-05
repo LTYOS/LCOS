@@ -86,20 +86,7 @@
     return !LCOSCore.sharedInstance.isLauncherVisible && [registry activeTaskFromLCOS:YES] == nil;
 }
 
-// 触摸时实时求值。这个判断以前是"updateNavigation 算一次、之后永久生效"，
-// 一次落在错误时机的 NO 就能让条和热区一起死到下一次事件为止。
-- (BOOL)acceptsEdgeTouch {
-    if (self.isBackgroundVisible) return NO;
-    if (!self.fromLCOS && !LCOSNativeInteractionEnabled()) return NO;
-    return [self ownsForeground];
-}
-
 - (void)updateNavigation {
-    if (!self.fromLCOS && !LCOSNativeInteractionEnabled()) {
-        // This switch owns only the native navigation strip and switcher.
-        // Dock's independent upward gesture remains available.
-        if (self.isBackgroundVisible) [self hideBackground];
-    }
     // 可见性、触控面、模式判定都归 LCOSCore；这里只负责"该不该收起后台"。
     [LCOSCore.sharedInstance refreshEdgeSurface];
 }
@@ -276,7 +263,7 @@
 }
 
 - (void)showBackground {
-    if (self.standardGuest || (!self.fromLCOS && !LCOSNativeInteractionEnabled())) {
+    if (self.standardGuest) {
         [self resetTransition];
         return;
     }

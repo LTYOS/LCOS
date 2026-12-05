@@ -4,15 +4,8 @@
 #import "LCOSDeveloperSettingsView.h"
 #import "LCOSPersonalizationView.h"
 #import "LCOSSigningView.h"
-#import "LCOSLaunchBridge.h"
-#import "LCOSCore.h"
-
-@interface LCOSCore (LCOSSettingsInteraction)
-- (void)updateInteractionState;
-@end
 
 @interface LCOSSettingsView ()
-@property (nonatomic, strong) UISwitch *nativeInteractionSwitch;
 @property (nonatomic, strong) UILabel *updateStatusLabel;
 @property (nonatomic, assign) BOOL updateInProgress;
 @end
@@ -73,14 +66,13 @@
     footer.frame = CGRectMake(0, 0, CGRectGetWidth(self.tableView.bounds), 1);
     return footer;
 }
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 3; }
-- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return section == 2 ? 3 : 1; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 2; }
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return section == 1 ? 3 : 1; }
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    return @[@"宿主交互", @"桌面", @"功能与维护"][section];
+    return @[@"桌面", @"功能与维护"][section];
 }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    if (section == 0) return @"关闭后停用 LiveContainer 原生导航、右缘手势和后台入口。\n\nDock 栏上滑进入 LCOS 不受影响。";
-    if (section == 2) return self.updateStatusLabel.text;
+    if (section == 1) return self.updateStatusLabel.text;
     return nil;
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -88,15 +80,6 @@
     cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     cell.textLabel.numberOfLines = 0;
     if (indexPath.section == 0) {
-        cell.textLabel.text = @"LiveContainer 交互";
-        cell.imageView.image = [UIImage systemImageNamed:@"sidebar.right"];
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        cell.accessoryType = UITableViewCellAccessoryNone;
-        self.nativeInteractionSwitch = [[UISwitch alloc] init];
-        self.nativeInteractionSwitch.on = LCOSNativeInteractionEnabled();
-        [self.nativeInteractionSwitch addTarget:self action:@selector(nativeInteractionChanged:) forControlEvents:UIControlEventValueChanged];
-        cell.accessoryView = self.nativeInteractionSwitch;
-    } else if (indexPath.section == 1) {
         cell.textLabel.text = @"个性化桌面";
         cell.imageView.image = [UIImage systemImageNamed:@"paintpalette"];
     } else if (indexPath.row == 0) {
@@ -114,13 +97,13 @@
 }
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (indexPath.section == 1) {
+    if (indexPath.section == 0) {
         [self.navigationController pushViewController:[[LCOSPersonalizationView alloc] init] animated:YES];
-    } else if (indexPath.section == 2 && indexPath.row == 0) {
+    } else if (indexPath.section == 1 && indexPath.row == 0) {
         [self.navigationController pushViewController:[[LCOSDeveloperSettingsView alloc] init] animated:YES];
-    } else if (indexPath.section == 2 && indexPath.row == 1) {
+    } else if (indexPath.section == 1 && indexPath.row == 1) {
         [self checkForUpdates];
-    } else if (indexPath.section == 2) {
+    } else if (indexPath.section == 1) {
         [self exportLogs];
     }
 }
@@ -133,16 +116,11 @@
     }
     UIActivityViewController *activity = [[UIActivityViewController alloc] initWithActivityItems:@[directory] applicationActivities:nil];
     activity.popoverPresentationController.sourceView = self.tableView;
-    activity.popoverPresentationController.sourceRect = [self.tableView rectForRowAtIndexPath:[NSIndexPath indexPathForRow:2 inSection:2]];
+    activity.popoverPresentationController.sourceRect = [self.tableView rectForRowAtIndexPath:[NSIndexPath indexPathForRow:2 inSection:1]];
     [self presentViewController:activity animated:YES completion:nil];
 }
 - (void)closeSettings {
     [self.navigationController dismissViewControllerAnimated:YES completion:nil];
-}
-- (void)nativeInteractionChanged:(UISwitch *)sender {
-    LCOSSetNativeInteractionEnabled(sender.isOn);
-    [LCOSCore.sharedInstance updateInteractionState];
-    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Settings: native interaction = %@", sender.isOn ? @"ON" : @"OFF"]];
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
@@ -160,7 +138,7 @@
 }
 - (void)updateStatus:(NSString *)text {
     self.updateStatusLabel.text = text;
-    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:2] withRowAnimation:UITableViewRowAnimationNone];
+    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:1] withRowAnimation:UITableViewRowAnimationNone];
 }
 - (void)checkForUpdates {
     if (self.updateInProgress) return;
