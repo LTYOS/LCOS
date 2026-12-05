@@ -74,6 +74,18 @@
     if (self.backgroundView && !self.backgroundView.hidden && self.backgroundView.alpha > 0.01) {
         return [super hitTest:point withEvent:event];
     }
+    // 右边缘触摸的完整记录：这一下到底有没有进到 overlay、落在什么位置、当时窗口多宽。
+    // 上一版只有 x≥宽-34 的"未命中"记录，于是"手没到窗口"和"手到了但落在热区左边"
+    // 两种情况在日志里长得一模一样。这行把它们分开。
+    if (event && event.type == UIEventTypeTouches && point.x >= self.bounds.size.width - 160.0) {
+        static NSUInteger LCOSRightEdgeTouchLogs = 0;
+        if (LCOSRightEdgeTouchLogs < 60) {
+            LCOSRightEdgeTouchLogs += 1;
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"HIT win=overlay x=%.0f y=%.0f w=%.0f h=%.0f",
+                point.x, point.y, self.bounds.size.width, self.bounds.size.height]];
+        }
+    }
     // Match the actual vertical navigation zone, not an invisible full-height strip.
     UIView *zone = [self resolvedNavigationZone];
     if (zone && !zone.hidden) {
