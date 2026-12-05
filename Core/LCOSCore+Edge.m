@@ -10,18 +10,35 @@
 #pragma mark - 边缘层专用窗口
 
 // 独立一层窗口：overlay 是否被系统命中、宿主窗口怎么重排，都和它无关。
-// 只有右边缘 32×238 这一块会接住触摸，其余位置一律返回 nil，触摸照常穿透给应用。
+// 热区几何由 core 算好后写进 stripRect，窗口只做几何判断：落在右边缘 32×238 就
+// 强制把触摸交给 LCOSEdgeZone，其余位置一律返回 nil，触摸照常穿透给应用。
+//
+// 铁律：一扇窗口里如果没有任何可见内容，系统就不再把触摸派发给它（1.0.130 实测：
+// 条 alpha=0 之后应用内整段没有 EDGE，hitTest 连一次都没被调用）。所以根视图常驻
+// 一层 1% 黑底，条可以真正淡到 0，窗口始终"活着"。
 @interface LCOSEdgeWindow : UIWindow
 @property (nonatomic, weak) UIView *touchZone;
+@property (nonatomic, assign) CGRect stripRect;
 @end
 
 @implementation LCOSEdgeWindow
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     UIView *zone = self.touchZone;
-    if (!zone || zone.hidden || zone.alpha < 0.01) return nil;
-    CGPoint localPoint = [zone convertPoint:point fromView:self];
-    if ([zone pointInside:localPoint withEvent:event]) return zone;
-    return nil;
+    if (!zone || zone.window != self) return nil;
+    CGRect strip = self.stripRect;
+    if (CGRectIsEmpty(strip) || !CGRectContainsPoint(strip, point)) return nil;
+    // 只按几何判断：触摸面自己被谁设成 hidden/透明，都不影响它接住这一下；
+    // 返回前再保证一次 UIKit 的派发条件（hidden/alpha/交互三者缺一不可）。
+    zone.hidden = NO;
+    zone.alpha = 1;
+    zone.userInteractionEnabled = YES;
+    static NSUInteger LCOSEdgeHitLogs = 0;
+    if (LCOSEdgeHitLogs < 80) {
+        LCOSEdgeHitLogs += 1;
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"EDGE win hit x=%.0f y=%.0f strip=%@", point.x, point.y, NSStringFromCGRect(strip)]];
+    }
+    return zone;
 }
 @end
 
@@ -117,7 +134,9 @@
     window.backgroundColor = UIColor.clearColor;
     window.hidden = YES;
     UIViewController *root = [[UIViewController alloc] init];
-    root.view.backgroundColor = UIColor.clearColor;
+    // 1% 黑底：肉眼不可察，但这扇窗口因此永远有可见内容，系统始终把边缘触摸
+    // 派发过来。没有它，条一淡到 0 整扇窗口就"空"了，触摸再也进不来。
+    root.view.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.01];
     window.rootViewController = root;
     objc_setAssociatedObject(self, @selector(edgeWindow), window, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
@@ -249,6 +268,8 @@
         [root addSubview:zone];
     }
     zone.frame = strip;
+    // 窗口 hitTest 只看这一份几何，别再自己算一遍。
+    window.stripRect = strip;
     [root bringSubviewToFront:container];
     [root bringSubviewToFront:zone];
     if (moved) {
@@ -326,10 +347,10 @@
 }
 
 - (void)fadeEdgeBar {
-    // 淡到 0 会让边缘层变成"没有任何可见内容"的窗口，触摸跟着一起断掉；
-    // 1.0.118 一直保留一点透明度，那时候是好的。这一版固定留 0.15 验证这个判断。
+    // 条可以真正淡到 0：窗口靠根视图的 1% 黑底保持"有内容"，不再需要条兼职。
+    // 不要在这里改回"必须留一点 alpha"——那是没有底色时的补丁。
     if (![self edgeBarAvailable]) { self.edgeBar.alpha = 0; return; }
-    [UIView animateWithDuration:0.3 animations:^{ self.edgeBar.alpha = 0.15; }];
+    [UIView animateWithDuration:0.3 animations:^{ self.edgeBar.alpha = 0; }];
 }
 
 @end

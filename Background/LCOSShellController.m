@@ -242,8 +242,8 @@
     self.travel = 0;
     [self cancelDwell];
     self.navigationBar.transform = CGAffineTransformIdentity;
-    // 条平时隐藏：可见性由 LCOSCore 的单一表面负责。
-    self.navigationBar.alpha = 0;
+    // 这里不再碰 alpha：条的亮与淡只由 LCOSCore 的 flashEdgeBar / fadeEdgeBar 管。
+    // 以前清零，后台点卡片回应用时条刚被 presentTask 点亮就被抹掉，要等下一次事件才出现。
     [self updateNavigation];
 }
 
