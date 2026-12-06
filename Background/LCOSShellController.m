@@ -109,7 +109,8 @@
     LCOSVirtualWindowCoordinator *coordinator = [LCOSVirtualWindowCoordinator shared];
     BOOL deferred = [coordinator isAppearanceDeferredForView:task];
     // 原生列表启动的窗口由宿主自己的 animateViewAppearance 负责出场，不要抢。
-    BOOL appearing = deferred || (self.fromLCOS && wasOffStage);
+    // 从后台卡片回来的任务几何已经在 showBackground 前恢复，不再播"冷启动放大"。
+    BOOL appearing = !self.returningFromSwitcher && (deferred || (self.fromLCOS && wasOffStage));
     [task.layer removeAllAnimations];
     task.hidden = NO;
     task.userInteractionEnabled = YES;
@@ -211,6 +212,8 @@
     }
     UIView *returningTask = self.activeTask;
     [self restoreTaskStage];
+    // 回桌面前留一张离场画面；后续进后台就有真实截图可展示。
+    if (returningTask) [LCOSBackgroundView captureSnapshotForTask:returningTask];
     // The desktop covers the host window, so it must come back before the task
     // is hidden; the other order exposes LiveContainer's native interface for
     // exactly the frames the desktop needs to become visible again. Both flips
@@ -316,7 +319,9 @@
         return;
     }
     self.isBackgroundVisible = YES;
-    UIView *presentedTask = self.activeTask;
+    // 桌面进入后台时 activeTask 还留着"上次返回桌面"的那一个，它并不在舞台上；
+    // 只有应用真的在前台才算"应用进入"，否则 3 张卡会被当成 4 张、焦点也错位。
+    UIView *presentedTask = desktopEntry ? nil : self.activeTask;
     // 进场起点：应用此刻在屏幕上的矩形（含手势缩放）和视觉圆角。
     // 截图卡片从这个矩形动画到卡片位，用户看到的就是"应用缩进后台"。
     CGRect entryRect = CGRectZero;
@@ -328,6 +333,9 @@
     // Save the current transition baseline before removing taskState. Returning
     // from a card later restores this geometry, not a previous hidden frame.
     [self restoreTaskStage];
+    // 离场画面：任务此刻还可见，先留一张图；后台卡片只认这张缓存，
+    // 绝不去截后面被隐藏的视图（那只会得到一张黑卡）。
+    if (presentedTask) [LCOSBackgroundView captureSnapshotForTask:presentedTask];
     self.switcher = [[LCOSBackgroundView alloc] initWithFrame:self.root.bounds];
     self.switcher.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     // 后台页刚出现的一小段时间里，落在它上面的输入只可能是"打开它的那根手指"的
@@ -341,6 +349,14 @@
         if (app.displayName.length) info[@"name"] = app.displayName;
         if (app.icon) info[@"icon"] = app.icon;
         return info.count > 0 ? [info copy] : nil;
+    };
+    // 点卡片回应用：卡片要展开到任务真实矩形，而不是一律整屏。
+    // LiveContainer 启动的窗口可能带宿主的缩放/内缩，整屏展开后再交接就是"应用被放大"。
+    __weak typeof(self) weakRectSelf = self;
+    self.switcher.returnRectProvider = ^CGRect(UIView *task) {
+        LCOSShellController *shell = weakRectSelf;
+        if (!shell || !task || !task.superview) return CGRectZero;
+        return [task convertRect:task.bounds toView:shell.root];
     };
     self.switcher.backgroundColor = self.fromLCOS ? UIColor.clearColor : [UIColor colorWithWhite:0.10 alpha:0.35];
     // The desktop is never re-parented. It stays inside its container and the
@@ -371,13 +387,15 @@
         // isLauncherVisible 一直停在 YES：应用收不到手指，右滑还会被判成"桌面进后台"。
         [[LCOSCore sharedInstance] hideLauncherForLaunchHandoff];
         weakSelf.hasActiveTask = YES;
+        weakSelf.returningFromSwitcher = YES;
         [weakSelf presentTask:task];
+        weakSelf.returningFromSwitcher = NO;
         [weakSelf resetTransition];
     };
     NSMutableArray<UIView *> *tasks = [[self.tasks tasksByRecencyFromLCOS:self.fromLCOS] mutableCopy];
     if (presentedTask && [self.tasks isTaskRunning:presentedTask] && ![tasks containsObject:presentedTask]) [tasks addObject:presentedTask];
     // 桌面进入：3 张、从左侧滑入；应用进入：4 张、焦点是上一个应用。
-    self.switcher.desktopEntry = (presentedTask == nil);
+    self.switcher.desktopEntry = desktopEntry;
     [self.switcher setLiveTaskViews:tasks];
     // Keep the desktop below the switcher. Never use a guest window as its
     // backdrop, and do not add a blur merely to imitate an active task.

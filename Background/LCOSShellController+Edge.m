@@ -226,6 +226,8 @@
 
 - (void)finishTransitionHome:(BOOL)home cancelled:(BOOL)cancelled {
     if (home) {
+        // 先留一张离场画面：后面的淡出会把 alpha 打到 0，那时再截就是黑的。
+        if (self.activeTask) [LCOSBackgroundView captureSnapshotForTask:self.activeTask];
         if (!LCOSCore.sharedInstance.desktopInHostWindow) {
             // 退回模式：桌面藏在 overlay 里，任何淡出都会先露出 LiveContainer。
             [self returnHome];
