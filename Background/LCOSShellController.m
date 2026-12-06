@@ -317,12 +317,14 @@
     }
     self.isBackgroundVisible = YES;
     UIView *presentedTask = self.activeTask;
-    // 进场起点：手势中的实时状态。restoreTaskStage 会把任务还原到全屏，
-    // 不先记下来，卡片就只能从全屏重新缩一次。
-    CGAffineTransform entryTransform = presentedTask.transform;
-    CGPoint entryCenter = presentedTask.center;
-    CGFloat entryRadius = presentedTask.layer.cornerRadius;
-    CGFloat entryAlpha = presentedTask.alpha;
+    // 进场起点：应用此刻在屏幕上的矩形（含手势缩放）和视觉圆角。
+    // 截图卡片从这个矩形动画到卡片位，用户看到的就是"应用缩进后台"。
+    CGRect entryRect = CGRectZero;
+    CGFloat entryRadius = 0;
+    if (presentedTask) {
+        entryRect = [presentedTask convertRect:presentedTask.bounds toView:self.root];
+        entryRadius = presentedTask.layer.cornerRadius * presentedTask.transform.a;
+    }
     // Save the current transition baseline before removing taskState. Returning
     // from a card later restores this geometry, not a previous hidden frame.
     [self restoreTaskStage];
@@ -374,6 +376,8 @@
     };
     NSMutableArray<UIView *> *tasks = [[self.tasks tasksByRecencyFromLCOS:self.fromLCOS] mutableCopy];
     if (presentedTask && [self.tasks isTaskRunning:presentedTask] && ![tasks containsObject:presentedTask]) [tasks addObject:presentedTask];
+    // 桌面进入：3 张、从左侧滑入；应用进入：4 张、焦点是上一个应用。
+    self.switcher.desktopEntry = (presentedTask == nil);
     [self.switcher setLiveTaskViews:tasks];
     // Keep the desktop below the switcher. Never use a guest window as its
     // backdrop, and do not add a blur merely to imitate an active task.
@@ -399,15 +403,12 @@
     [self.switcher setNeedsLayout];
     [self.switcher layoutIfNeeded];
     [self.switcher setTransitionProgress:1];
-    // 从手势中的尺寸直接滑进卡片位置（0.22 秒），不再先弹回全屏。
-    if (presentedTask && [tasks containsObject:presentedTask]) {
-        [UIView performWithoutAnimation:^{
-            presentedTask.transform = entryTransform;
-            presentedTask.center = entryCenter;
-            presentedTask.layer.cornerRadius = entryRadius;
-            presentedTask.alpha = entryAlpha;
-        }];
-        [self.switcher settleTaskInCard:presentedTask];
+    if (presentedTask) {
+        // 应用进入：当前应用的截图从屏幕上的位置缩到卡片位（0.26 秒）。
+        [self.switcher animateEntryForTask:presentedTask fromRect:entryRect cornerRadius:entryRadius];
+    } else {
+        // 桌面进入：整排卡片从左侧滑入。
+        [self.switcher animateDeckEntryFromLeft];
     }
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: switcher placements=%lu cards=%lu focus=%lu", self.name, (unsigned long)self.switcher.placementCount, (unsigned long)self.switcher.cardCount, (unsigned long)self.switcher.focusIndex]];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: switcher tasks=%lu content=%@ frame=%@ host=%@", self.name, (unsigned long)self.switcher.taskViews.count, NSStringFromCGSize(self.switcher.scrollView.contentSize), NSStringFromCGRect(self.switcher.scrollView.frame), host ?: self.root]];

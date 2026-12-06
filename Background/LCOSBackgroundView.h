@@ -1,7 +1,7 @@
 #pragma once
 #import <UIKit/UIKit.h>
 
-/// 后台卡片的统一缩放比例。所有卡片同一个尺寸，当前应用居中。
+/// 后台卡片的统一缩放比例。所有卡片同一个尺寸。
 extern CGFloat const LCOSSwitcherCardScale;
 
 typedef NSDictionary<NSString *, id> *LCOSCardInfo;
@@ -20,8 +20,10 @@ typedef NSDictionary<NSString *, id> *LCOSCardInfo;
 @property (nonatomic, copy, readonly) NSArray<UIView *> *taskViews;
 @property (nonatomic, assign, readonly) NSUInteger placementCount;
 @property (nonatomic, assign, readonly) NSUInteger cardCount;
-/// 居中那张卡在 taskViews 里的下标。默认最后一张：当前应用居中，左边是上一个应用。
+/// 居中那张卡在 taskViews 里的下标。
 @property (nonatomic, assign, readonly) NSUInteger focusIndex;
+/// 从桌面进入：铺 3 张、整排从左侧滑入；从应用进入：铺 4 张、焦点是上一个应用。
+@property (nonatomic, assign) BOOL desktopEntry;
 /// 后台页被展示的时刻（CACurrentMediaTime）。刚展示的一小段里拒绝输入：
 /// 那时落在页面上的只可能是"打开后台的那根手指"的尾巴。
 @property (nonatomic, assign) NSTimeInterval presentedAt;
@@ -31,9 +33,10 @@ typedef NSDictionary<NSString *, id> *LCOSCardInfo;
 - (void)prepareForTaskActivation;
 - (void)removeTaskFromCards:(UIView *)task;
 - (void)setBackdropActive:(BOOL)active;
-/// 从应用滑进后台的第一次落位：从手势中的当前 transform 动画到卡片位置，
-/// 而不是先弹回全屏再瞬间变成卡片。
-- (void)settleTaskInCard:(UIView *)task;
 /// 应用索引建好后补上卡片上方的图标与名称。
 - (void)refreshCardBadges;
+/// 当前应用的截图从它在屏幕上的当前位置缩到卡片位（应用进入后台的过渡）。
+- (void)animateEntryForTask:(UIView *)task fromRect:(CGRect)rect cornerRadius:(CGFloat)radius;
+/// 桌面进入后台：整排卡片从屏幕左侧滑入。
+- (void)animateDeckEntryFromLeft;
 @end
