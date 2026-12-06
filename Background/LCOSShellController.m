@@ -212,8 +212,6 @@
     }
     UIView *returningTask = self.activeTask;
     [self restoreTaskStage];
-    // 回桌面前留一张离场画面；后续进后台就有真实截图可展示。
-    if (returningTask) [LCOSBackgroundView captureSnapshotForTask:returningTask];
     // The desktop covers the host window, so it must come back before the task
     // is hidden; the other order exposes LiveContainer's native interface for
     // exactly the frames the desktop needs to become visible again. Both flips
@@ -330,14 +328,14 @@
         entryRect = [presentedTask convertRect:presentedTask.bounds toView:self.root];
         entryRadius = presentedTask.layer.cornerRadius * presentedTask.transform.a;
     }
-    // Save the current transition baseline before removing taskState. Returning
-    // from a card later restores this geometry, not a previous hidden frame.
-    [self restoreTaskStage];
-    // 离场画面：任务此刻还可见，先留一张图；后台卡片只认这张缓存，
-    // 绝不去截后面被隐藏的视图（那只会得到一张黑卡）。
-    if (presentedTask) [LCOSBackgroundView captureSnapshotForTask:presentedTask];
+    // 活视图卡片：任务保留手势里的尺寸，由后台页统一接管和收尾。
+    // 这里只丢掉 baseline，不能再 restoreTaskStage，否则应用会先弹回全屏。
+    self.taskState = nil;
+    self.taskStage = nil;
     self.switcher = [[LCOSBackgroundView alloc] initWithFrame:self.root.bounds];
     self.switcher.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    // 先挂进 overlay：卡片放在任务宿主里，坐标换算需要两个视图都在窗口上。
+    [self.root addSubview:self.switcher];
     // 后台页刚出现的一小段时间里，落在它上面的输入只可能是"打开它的那根手指"的
     // 尾巴。记下时间，让后台页自己拒绝这段输入，而不是靠上层记得吞掉。
     self.switcher.presentedAt = CACurrentMediaTime();
@@ -350,15 +348,8 @@
         if (app.icon) info[@"icon"] = app.icon;
         return info.count > 0 ? [info copy] : nil;
     };
-    // 点卡片回应用：卡片要展开到任务真实矩形，而不是一律整屏。
-    // LiveContainer 启动的窗口可能带宿主的缩放/内缩，整屏展开后再交接就是"应用被放大"。
-    __weak typeof(self) weakRectSelf = self;
-    self.switcher.returnRectProvider = ^CGRect(UIView *task) {
-        LCOSShellController *shell = weakRectSelf;
-        if (!shell || !task || !task.superview) return CGRectZero;
-        return [task convertRect:task.bounds toView:shell.root];
-    };
-    self.switcher.backgroundColor = self.fromLCOS ? UIColor.clearColor : [UIColor colorWithWhite:0.10 alpha:0.35];
+    // 后台页整页透明：背景由任务宿主里的 SystemMaterialDark 负责，卡片是活视图。
+    self.switcher.backgroundColor = UIColor.clearColor;
     // The desktop is never re-parented. It stays inside its container and the
     // layer contract puts it below the switcher and the chrome.
     self.switcher.onHome = ^{ [self hideBackground]; };
@@ -396,28 +387,10 @@
     if (presentedTask && [self.tasks isTaskRunning:presentedTask] && ![tasks containsObject:presentedTask]) [tasks addObject:presentedTask];
     // 桌面进入：3 张、从左侧滑入；应用进入：4 张、焦点是上一个应用。
     self.switcher.desktopEntry = desktopEntry;
+    // 当前应用保持手势里的尺寸，交给 animateEntry 弹簧回卡片位。
+    self.switcher.entryTask = presentedTask;
     [self.switcher setLiveTaskViews:tasks];
-    // Keep the desktop below the switcher. Never use a guest window as its
-    // backdrop, and do not add a blur merely to imitate an active task.
     UIView *host = self.fromLCOS ? self.launcherView : presentedTask.superview;
-    [self.switcher setBackdropActive:!self.fromLCOS && !host];
-    self.hostBlurViews = [NSMutableArray array];
-    NSMutableArray<UIView *> *hosts = [NSMutableArray array];
-    for (UIView *task in self.switcher.taskViews) {
-        UIView *taskHost = task.superview;
-        if (!taskHost || [hosts containsObject:taskHost]) continue;
-        [hosts addObject:taskHost];
-        UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialDark]];
-        blur.frame = taskHost.bounds;
-        blur.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        blur.userInteractionEnabled = NO;
-        [taskHost insertSubview:blur belowSubview:task];
-        [self.hostBlurViews addObject:blur];
-    }
-    // Bring every card above the single backdrop in each host, not just the
-    // last presented application.
-    for (UIView *task in self.switcher.taskViews) [task.superview bringSubviewToFront:task];
-    [self.root addSubview:self.switcher];
     [self.switcher setNeedsLayout];
     [self.switcher layoutIfNeeded];
     [self.switcher setTransitionProgress:1];
@@ -429,7 +402,7 @@
         [self.switcher animateDeckEntryFromLeft];
     }
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: switcher placements=%lu cards=%lu focus=%lu", self.name, (unsigned long)self.switcher.placementCount, (unsigned long)self.switcher.cardCount, (unsigned long)self.switcher.focusIndex]];
-    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: switcher tasks=%lu content=%@ frame=%@ host=%@", self.name, (unsigned long)self.switcher.taskViews.count, NSStringFromCGSize(self.switcher.scrollView.contentSize), NSStringFromCGRect(self.switcher.scrollView.frame), host ?: self.root]];
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: switcher tasks=%lu bounds=%@ host=%@", self.name, (unsigned long)self.switcher.taskViews.count, NSStringFromCGRect(self.switcher.bounds), host ?: self.root]];
     _backgroundView = self.switcher;
     ((LCOSPassThroughWindow *)self.overlay).backgroundView = self.switcher;
     self.activeTask = nil;
