@@ -29,6 +29,11 @@
 /// 转场起手时间。超过 1 秒仍没有手势在飞，说明状态卡住了。
 @property (nonatomic, assign) NSTimeInterval transitionArmedAt;
 @property (nonatomic, assign) BOOL launchingBackground;
+/// 这次手势是在后台页起手的。后台右滑回桌面只认这种手势：从应用里起手、
+/// 中途被 dwell 带进后台的那一次，抬手不能当成"后台右滑"再关掉后台。
+@property (nonatomic, assign) BOOL edgeStartedInBackground;
+/// 这次手势已经出了结果（例如中途进入后台）。抬手时只做收尾，不再判第二次。
+@property (nonatomic, assign) BOOL edgeGestureConsumed;
 @property (nonatomic, assign) BOOL openingSwitcher;
 @property (nonatomic, assign) BOOL dwellReached;
 @property (nonatomic, assign) BOOL lastTaskIsBackground;
