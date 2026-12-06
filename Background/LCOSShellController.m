@@ -138,6 +138,34 @@
     [LCOSCore.sharedInstance refreshInteractionState];
     [self flashNavigationBar];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: task active", self.name]];
+    // 交付确认：LCOS 只写过 task 自己，父链（宿主的多任务容器）从没人验证过。
+    // 延后一帧读一次真实视图状态，不对就修，并留下判据日志。
+    __weak UIView *weakTask = task;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIView *live = weakTask;
+        if (!live) return;
+        if (![[LCOSTaskRegistry shared] isTaskRunning:live]) return;
+        UIView *host = live.superview;
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"APP live task=%@ super=%@ interaction=%d hidden=%d alpha=%.2f window=%@ superInteraction=%d",
+            NSStringFromClass(live.class), host ? NSStringFromClass(host.class) : @"nil",
+            live.userInteractionEnabled ? 1 : 0, live.hidden ? 1 : 0, live.alpha,
+            live.window ? NSStringFromClass(live.window.class) : @"nil",
+            host ? (host.userInteractionEnabled ? 1 : 0) : -1]];
+        BOOL repaired = NO;
+        if (live.hidden) { live.hidden = NO; repaired = YES; }
+        if (live.alpha < 0.001) { live.alpha = 1; repaired = YES; }
+        if (!live.userInteractionEnabled) { live.userInteractionEnabled = YES; repaired = YES; }
+        // 父链只修宿主的多任务容器，绝不碰应用自己的视图。
+        if (host && [NSStringFromClass(host.class).lowercaseString containsString:@"virtualwindowshostview"]) {
+            if (host.hidden) { host.hidden = NO; repaired = YES; }
+            if (host.alpha < 0.001) { host.alpha = 1; repaired = YES; }
+            if (!host.userInteractionEnabled) { host.userInteractionEnabled = YES; repaired = YES; }
+        }
+        if (repaired) {
+            [[LCOSLogManager sharedManager] forceLog:@"APP repaired (task chain restored to interactive)"];
+        }
+    });
 }
 
 - (void)prepareTaskStage {
