@@ -1,6 +1,7 @@
 #import "LCOSDesktopMount.h"
 #import "LCOSHostingViewLift.h"
 #import "LCOSLogManager.h"
+#import "LCOSCore.h"
 
 @implementation LCOSDesktopMount {
     __weak UIView *_mountView;
@@ -80,6 +81,10 @@
         [root addSubview:view];
         moved = YES;
     }
+    // 任务在台上时桌面只是"垫在下面的一张画"：它可以留在窗口里，但绝不能
+    // 因为这里的一次重排跑到最前面。以前找不到任务容器就 bringSubviewToFront，
+    // 桌面一旦在前，应用的所有指点都被它吃掉（应用内点了没反应）。
+    BOOL launcherVisible = [LCOSCore sharedInstance].isLauncherVisible;
     if (hosting && hosting.superview == root) {
         NSUInteger hostingIndex = [root.subviews indexOfObjectIdenticalTo:hosting];
         NSUInteger viewIndex = [root.subviews indexOfObjectIdenticalTo:view];
@@ -92,7 +97,7 @@
             [root bringSubviewToFront:hosting];
             moved = YES;
         }
-    } else {
+    } else if (launcherVisible) {
         [root bringSubviewToFront:view];
     }
 
