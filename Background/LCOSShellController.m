@@ -318,6 +318,9 @@
         ((LCOSPassThroughWindow *)weakSelf.overlay).backgroundView = nil;
         for (UIVisualEffectView *blur in weakSelf.hostBlurViews) [blur removeFromSuperview];
         [weakSelf.hostBlurViews removeAllObjects];
+        // 任务从后台回到前台，桌面必须像"从桌面启动应用"一样退场。否则
+        // isLauncherVisible 一直停在 YES：应用收不到手指，右滑还会被判成"桌面进后台"。
+        [[LCOSCore sharedInstance] hideLauncherForLaunchHandoff];
         weakSelf.hasActiveTask = YES;
         [weakSelf presentTask:task];
         [weakSelf resetTransition];

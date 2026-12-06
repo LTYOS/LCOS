@@ -83,7 +83,10 @@
 // 模式是唯一判据：条在不在、返回去哪、后台开不开，全都由它决定。
 - (LCOSNavigationMode)navigationMode {
     if (self.isBackgroundVisible) return LCOSNavigationModeBackground;
-    if (self.isLauncherVisible) return LCOSNavigationModeDesktop;
+    // 桌面只有在"舞台上没有任务"时才算桌面。从后台点卡片恢复应用的一瞬间，
+    // isLauncherVisible 可能还没退下来，这里用任务标记兜住，避免把应用判成桌面。
+    BOOL taskOnStage = self.lcosShell.hasActiveTask || self.nativeShell.hasActiveTask;
+    if (self.isLauncherVisible && !taskOnStage) return LCOSNavigationModeDesktop;
     LCOSTaskRegistry *registry = [LCOSTaskRegistry shared];
     if ([registry activeTaskFromLCOS:YES] != nil) {
         return self.lcosShell.standardGuest ? LCOSNavigationModeStandardApp : LCOSNavigationModeMultitaskApp;
@@ -91,10 +94,21 @@
     if ([registry activeTaskFromLCOS:NO] != nil) {
         return self.nativeShell.standardGuest ? LCOSNavigationModeStandardApp : LCOSNavigationModeMultitaskApp;
     }
+    if (self.isLauncherVisible) return LCOSNavigationModeDesktop;
     return LCOSNavigationModeLiveContainer;
 }
 
-- (BOOL)edgeBarAvailable {
+// 触摸面此刻要不要工作：后台页也要，但那里不显示导航条。
+- (BOOL)edgeSurfaceEnabled {
+    LCOSNavigationMode mode = [self navigationMode];
+    return mode == LCOSNavigationModeDesktop ||
+           mode == LCOSNavigationModeLiveContainer ||
+           mode == LCOSNavigationModeMultitaskApp ||
+           mode == LCOSNavigationModeBackground;
+}
+
+// 导航条此刻要不要显示：后台页不显示，摸到也不亮。
+- (BOOL)edgeBarVisible {
     LCOSNavigationMode mode = [self navigationMode];
     return mode == LCOSNavigationModeDesktop ||
            mode == LCOSNavigationModeLiveContainer ||
@@ -154,10 +168,6 @@
     });
 }
 
-- (BOOL)edgeSurfaceEnabled {
-    return [self edgeBarAvailable];
-}
-
 - (CGRect)edgeStripRectInWindow:(UIWindow *)window {
     CGFloat width = window.bounds.size.width;
     CGFloat height = window.bounds.size.height;
@@ -181,6 +191,9 @@
             return [registry activeTaskFromLCOS:YES] != nil ? self.lcosShell : self.nativeShell;
         }
         case LCOSNavigationModeLiveContainer: return self.nativeShell;
+        case LCOSNavigationModeBackground:
+            // 后台页也归"谁在显示后台"的 shell 管：右滑回桌面由它执行。
+            return self.lcosShell.isBackgroundVisible ? self.lcosShell : self.nativeShell;
         default: return nil;
     }
 }
@@ -233,7 +246,8 @@
     LCOSNavigationBar *bar = [self edgeBar];
     UIView *container = [self edgeContainerView];
     LCOSEdgeWindow *window = [self edgeWindow];
-    BOOL available = [self edgeBarAvailable];
+    // 面是否工作与条是否显示是两件事：后台页面要工作（右滑回桌面），但条不显示。
+    BOOL available = [self edgeSurfaceEnabled];
     // 模态页面（设置、弹窗）优先接收触摸，边缘层这时整体退出。
     BOOL modal = (self.overlayWindow.rootViewController.presentedViewController != nil);
     if (!window || !available || modal) {
@@ -241,6 +255,7 @@
         bar.alpha = 0;
         return;
     }
+    if (![self edgeBarVisible]) bar.alpha = 0;
     UIWindowScene *scene = [self edgeActiveScene];
     if (scene && window.windowScene != scene) {
         window.windowScene = scene;
@@ -280,7 +295,7 @@
 }
 
 - (void)edgeSurfaceTouchedAtPoint:(CGPoint)point {
-    if (![self edgeBarAvailable]) return;
+    if (![self edgeSurfaceEnabled]) return;
     LCOSEdgeZone *zone = [self edgeSurface];
     UIWindow *window = zone.window;
     CGPoint inWindow = window ? [zone convertPoint:point toView:window] : point;
@@ -291,7 +306,8 @@
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"EDGE touch down mode=%ld p=(%.0f,%.0f) bar=%.2f tr=%d",
         (long)[self navigationMode], inWindow.x, inWindow.y, self.edgeBar.alpha, shell.transitionActive]];
-    [self flashEdgeBar];
+    // 后台页没有条：摸到只记日志，不点亮。
+    if ([self edgeBarVisible]) [self flashEdgeBar];
 }
 
 - (void)edgeSurfacePanned:(UIPanGestureRecognizer *)gesture {
@@ -324,7 +340,7 @@
 // 点一下的反馈沿用 1.0.118 的动画：先亮到 0.85，往左顶 3pt，再弹簧回位，
 // 1.5 秒后淡出。不是硬切 alpha。
 - (void)flashEdgeBar {
-    if (![self edgeBarAvailable]) return;
+    if (![self edgeBarVisible]) return;
     LCOSNavigationBar *bar = self.edgeBar;
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(fadeEdgeBar) object:nil];
     [bar.layer removeAllAnimations];
@@ -349,7 +365,7 @@
 - (void)fadeEdgeBar {
     // 条可以真正淡到 0：窗口靠根视图的 1% 黑底保持"有内容"，不再需要条兼职。
     // 不要在这里改回"必须留一点 alpha"——那是没有底色时的补丁。
-    if (![self edgeBarAvailable]) { self.edgeBar.alpha = 0; return; }
+    if (![self edgeBarVisible]) { self.edgeBar.alpha = 0; return; }
     [UIView animateWithDuration:0.3 animations:^{ self.edgeBar.alpha = 0; }];
 }
 
