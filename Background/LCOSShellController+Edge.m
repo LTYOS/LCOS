@@ -41,6 +41,13 @@
         [self resetTransition];
         return;
     }
+    // 手势一起手就把后台背景装上：应用开始变小时，外面已经是后台那一层，
+    // 进后台不换层，模糊不会"啪"地出现。
+    UIView *host = self.activeTask.superview;
+    if (host) {
+        [LCOSBackgroundView installBackdropInHost:host];
+        self.edgeBackdropHost = host;
+    }
     self.navigationBar.transform = CGAffineTransformIdentity;
     self.navigationBar.alpha = 1;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: navigation began", self.name]];
@@ -223,10 +230,18 @@
     self.activeTask.layer.cornerRadius = [LCOSLayout value:@"sheetRadius"];
     self.activeTask.layer.cornerCurve = kCACornerCurveContinuous;
     self.activeTask.layer.masksToBounds = YES;
-    self.navigationBar.transform = CGAffineTransformMakeScale(scale, scale);
+    // 条跟着画面一起缩，而且跟着应用的右边缘往中间走：以屏幕中心为锚点做同一个
+    // 等比变换，不是原地缩小、也不贴着屏幕右缘不动。
+    CGAffineTransform barTransform = CGAffineTransformMakeScale(scale, scale);
+    barTransform.tx = self.overlay.bounds.size.width * 0.5 * (1 - scale);
+    barTransform.ty = self.overlay.bounds.size.height * 0.5 * (1 - scale);
+    self.navigationBar.transform = barTransform;
 }
 
 - (void)finishTransitionHome:(BOOL)home cancelled:(BOOL)cancelled {
+    // 这次手势没有进后台：背景层先撤掉，应用回位/回桌面时外面就是原来的桌面，
+    // 不会先暗一块再消失。
+    [self clearEdgeBackdrop];
     if (home) {
         if (!LCOSCore.sharedInstance.desktopInHostWindow) {
             // 退回模式：桌面藏在 overlay 里，任何淡出都会先露出 LiveContainer。
