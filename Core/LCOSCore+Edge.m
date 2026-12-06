@@ -427,4 +427,45 @@ static __weak LCOSShellController *LCOSEdgeGestureShell = nil;
     [UIView animateWithDuration:0.3 animations:^{ self.edgeBar.alpha = kLCOSEdgeBarIdleAlpha; }];
 }
 
+// 卡片回应用（后台 → 应用）：条从卡片那一步的尺寸放大回原位。和跟手缩放用同一个
+// 锚点（屏幕中心），看起来就是"跟着卡片一起长回来"。
+- (void)followEdgeBarFromScale:(CGFloat)scale duration:(NSTimeInterval)duration {
+    LCOSNavigationBar *bar = self.edgeBar;
+    CGFloat s = MAX(0.05, MIN(1.0, scale));
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(fadeEdgeBar) object:nil];
+    [bar.layer removeAllAnimations];
+    UIView *superview = bar.superview;
+    CGSize size = superview ? superview.bounds.size : UIScreen.mainScreen.bounds.size;
+    CGAffineTransform start = CGAffineTransformMakeScale(s, s);
+    start.tx = size.width * 0.5 * (1 - s);
+    start.ty = size.height * 0.5 * (1 - s);
+    bar.transform = start;
+    bar.alpha = 0.85;
+    [UIView animateWithDuration:MAX(0.15, duration) delay:0
+        options:UIViewAnimationOptionCurveEaseInOut | UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
+        animations:^{ bar.transform = CGAffineTransformIdentity; } completion:nil];
+}
+
+// 进场后保持可见，seconds 秒后再淡出：点卡片回应用时给 1.5 秒。
+- (void)holdEdgeBarFor:(NSTimeInterval)seconds {
+    if (![self edgeBarVisible]) return;
+    LCOSNavigationBar *bar = self.edgeBar;
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(fadeEdgeBar) object:nil];
+    [bar.layer removeAllAnimations];
+    bar.transform = CGAffineTransformIdentity;
+    bar.alpha = 0.85;
+    [self performSelector:@selector(fadeEdgeBar) withObject:nil afterDelay:MAX(0.3, seconds)];
+}
+
+// 进后台：条立刻收掉。后台页没有导航条，也不等下一次边缘刷新。
+- (void)hideEdgeBarForBackground {
+    LCOSNavigationBar *bar = self.edgeBar;
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(fadeEdgeBar) object:nil];
+    [bar.layer removeAllAnimations];
+    bar.transform = CGAffineTransformIdentity;
+    [UIView animateWithDuration:0.18 delay:0 options:UIViewAnimationOptionBeginFromCurrentState
+                     animations:^{ bar.alpha = kLCOSEdgeBarIdleAlpha; }
+                     completion:^(BOOL finished) { bar.alpha = kLCOSEdgeBarIdleAlpha; }];
+}
+
 @end

@@ -38,6 +38,12 @@ typedef NS_ENUM(NSInteger, LCOSNavigationMode) {
 - (void)refreshEdgeSurface;
 - (void)flashEdgeBar;
 - (void)fadeEdgeBar;
+/// 卡片回应用：条跟卡片一起从卡片尺寸放大回原位。
+- (void)followEdgeBarFromScale:(CGFloat)scale duration:(NSTimeInterval)duration;
+/// 进场后保持可见约 seconds 秒，再交给 fadeEdgeBar 淡出。
+- (void)holdEdgeBarFor:(NSTimeInterval)seconds;
+/// 进后台：条立即收掉；后台页不显示导航条。
+- (void)hideEdgeBarForBackground;
 @property (nonatomic, strong) UILongPressGestureRecognizer *overlayLongPressGesture;
 @property (nonatomic, strong) UILongPressGestureRecognizer *launcherLongPressGesture;
 @property (nonatomic, strong) UIPanGestureRecognizer *nativeDockGesture;
