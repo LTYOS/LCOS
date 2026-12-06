@@ -24,7 +24,8 @@
         self.name, self.travel, self.transitionActive, self.hasActiveTask, self.taskState != nil]];
     if (self.transitionActive) return;
     self.transitionArmedAt = CFAbsoluteTimeGetCurrent();
-    if (self.isDesktopFrontmost) {
+    // 有任务在舞台上就不是"桌面进后台"，哪怕 launcher 的可见状态一时没退下来。
+    if (self.isDesktopFrontmost && !self.hasActiveTask) {
         self.transitionActive = YES;
         self.openingSwitcher = YES;
         self.navigationBar.transform = CGAffineTransformIdentity;
@@ -51,12 +52,21 @@
         self.edgeRejected = NO;
         self.travel = 0;
         self.lastTaskIsBackground = NO;
-        if (self.isBackgroundVisible || self.overlay.rootViewController.presentedViewController) {
-            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: edge begin rejected (background or modal)", self.name]];
+        if (self.overlay.rootViewController.presentedViewController) {
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: edge begin rejected (modal)", self.name]];
             [self resetTransition];
             // 不再用 gesture.enabled = NO/YES 重置识别器：那会吞掉 Ended，
             // edgeGestureActive 就永远停在 YES，后面的触摸全被当成"手势还在飞"。
             self.edgeGestureActive = NO;
+            return;
+        }
+        if (self.isBackgroundVisible) {
+            // 后台页面没有导航条，但右缘向左滑一次就回到桌面。
+            // 这里不跟手缩放：后台本身已经是卡片态，只做一次干净切换。
+            self.edgeRejected = NO;
+            self.travel = 0;
+            self.startX = point.x;
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: background edge armed", self.name]];
             return;
         }
         if (self.transitionActive) {
@@ -87,6 +97,11 @@
     if (gesture.state == UIGestureRecognizerStateChanged) {
         if (self.edgeRejected) return;
         CGPoint translation = [gesture translationInView:self.overlay];
+        if (self.isBackgroundVisible) {
+            // 只记位移，不碰卡片：后台页的手势只有一个结果——回桌面。
+            self.travel = MAX(0, -translation.x);
+            return;
+        }
         if (!self.transitionActive) {
             // 8pt、且方向偏左才算一次手势。轻点、抖动、竖向滚动都留在应用手里。
             BOOL leftward = translation.x <= -8.0 &&
@@ -119,6 +134,19 @@
         gesture.state == UIGestureRecognizerStateFailed) {
         self.edgeGestureActive = NO;
         [self cancelDwell];
+        if (self.isBackgroundVisible) {
+            CGFloat backgroundTravel = MAX(0, -[gesture translationInView:self.overlay].x);
+            BOOL backHome = gesture.state == UIGestureRecognizerStateEnded && backgroundTravel >= 40;
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"%@: background edge travel=%.0f -> home=%d", self.name, backgroundTravel, backHome]];
+            if (backHome) {
+                [self hideBackground];
+                // 回到桌面后条该出现一下，和从应用返回桌面一致。
+                [self flashNavigationBar];
+            }
+            [self resetTransition];
+            return;
+        }
         if (!self.transitionActive) {
             // 只是一次点按：亮条并留出 1.5 秒可见窗口，不返回、不进后台。
             // 亮与淡都交给 core 的单一调度：flashEdgeBar 会取消上一次的淡出，
