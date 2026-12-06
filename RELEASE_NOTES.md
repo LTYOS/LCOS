@@ -1,21 +1,29 @@
-# LCOS 1.0.133
+# LCOS 1.0.134
 
-## 后台恢复应用：桌面必须真正退场
+## 交互契约
 
-- **根因**：`switcher.onTaskPresented` 从后台点卡片恢复应用时，没有让桌面退场，`isLauncherVisible` 一直停在 YES。后果一：右滑被 `-armEdgeTransition` 判成"桌面进后台"，回不到桌面；后果二：全屏桌面仍然可交互并压住应用，应用点了没反应。
-- **修复**：恢复路径补 `[LCOSCore hideLauncherForLaunchHandoff]`，和"从桌面启动应用"完全同一套语义——不动画、不闪、保留 shell 归属、桌面沉到任务下面。
-- **防御一**：`-armEdgeTransition` 的桌面分支加 `!hasActiveTask`，舞台上有任务就不按"桌面进后台"处理。
-- **防御二**：`-navigationMode` 用"舞台上有任务"兜住桌面判定：桌面只有在其上没有任务时才算桌面，避免可见状态滞后一次事件时把应用判成桌面。
+应用内除右缘导航条触摸面外，其余区域 100% 归应用自身操作；桌面与 LiveContainer 界面各管自己的画面。一次手势只产生一个结果：进后台就停在后台，回桌面就是桌面。
 
-## 后台页面：没有导航条，但右滑能回桌面
+## 进后台立刻被回桌面
 
-- **判据拆成两个**：`edgeSurfaceEnabled`（触摸面是否工作：桌面、LiveContainer 界面、多任务应用、后台）与 `edgeBarVisible`（导航条是否显示：前三种，不含后台）。
-- 后台页窗口保持可见、触摸面可用，但条恒为 0，摸到也不点亮。
-- 在后台页右缘向左滑一次（位移 ≥ 40pt）直接回桌面；后台本身已是卡片态，**不做跟手缩放**。
-- `-edgeTargetShell` 增加后台分支，指向正在显示后台的那个 shell。
-- 诊断：`background edge armed`、`background edge travel=… -> home=…`。
+- **根因**：`-edgeSurfacePanned:` 每个事件都重新解析 `edgeTargetShell`，`-handleEdge:` 的 Ended 又实时读 `isBackgroundVisible`。dwell 在同一个手势中途切到后台后，抬手那一下被当成"后台右滑回桌面"，同一段位移把刚打开的后台立刻关掉。
+- **修复**：手势在 Began 时锁定所属 shell（`EDGE gesture bound shell=…`），Changed/Ended 一律交给它；`-handleEdge:` 记录 `edgeStartedInBackground`，后台分支只认这种手势；`showBackground` 置 `edgeGestureConsumed`，抬手只收尾（`edge gesture consumed`）。
+- **后台页自身再兜一层**：展示后 0.3 秒内拒绝 tap/pan（`background input ignored (settling)`），覆盖历史上"松手回 LiveContainer 界面"的同一类尾巴输入。
+
+## 应用内除导航条外全部归应用
+
+- 桌面在任务台上期间 `userInteractionEnabled = NO`（视觉仍留在任务下面），回桌面时恢复。
+- `LCOSDesktopMount -reassert` 在桌面不在前台时不再把桌面提到最前；找不到任务容器时也不重排。
+- overlay 的三指及以上只在**后台页**返回窗口本身；应用内与 LiveContainer 界面的三指手势一律穿透。
+- overlay 三指长按仅在后台页启用；设置仍从桌面三指长按进入。
+
+## 诊断
+
+- `PASS x=… y=…`：应用态下 overlay 把触摸交还下层窗口。
+- `DESKTOP hit x=… y=… suspended=1`：挂起的桌面命中了一次触摸。
+- 两条一起出现=桌面吃掉；只有 `PASS`=应用自己没接住。
 
 ## 不变
 
-- 后台页面其他 UI 与动效仍推迟到后续版本；标准模式应用无条无返回无后台；设置页等模态优先接收触摸；触摸面不穿透、不扩展高度。
-- 边缘窗口 1% 黑底保活、纯几何 `hitTest`、点按动画（0.85 → 左移 3pt → 弹簧回位 → 淡到 0）均不变。
+- 导航条几何、点按动画、淡到 0、边缘窗口 1% 黑底保活与纯几何 hitTest 均不改。
+- 后台页面 UI 与动效仍推迟；标准模式无条无返回无后台；设置页等模态优先接收触摸。

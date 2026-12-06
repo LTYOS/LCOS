@@ -52,6 +52,10 @@
         self.edgeRejected = NO;
         self.travel = 0;
         self.lastTaskIsBackground = NO;
+        // 一次手势只归一个起点：从应用起手就是应用手势，从后台起手才是后台手势。
+        // 中途进后台不会改写它，抬手的尾巴也就不会再把刚打开的后台关掉。
+        self.edgeStartedInBackground = self.isBackgroundVisible;
+        self.edgeGestureConsumed = NO;
         if (self.overlay.rootViewController.presentedViewController) {
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: edge begin rejected (modal)", self.name]];
             [self resetTransition];
@@ -95,9 +99,9 @@
     }
 
     if (gesture.state == UIGestureRecognizerStateChanged) {
-        if (self.edgeRejected) return;
+        if (self.edgeRejected || self.edgeGestureConsumed) return;
         CGPoint translation = [gesture translationInView:self.overlay];
-        if (self.isBackgroundVisible) {
+        if (self.edgeStartedInBackground) {
             // 只记位移，不碰卡片：后台页的手势只有一个结果——回桌面。
             self.travel = MAX(0, -translation.x);
             return;
@@ -134,7 +138,11 @@
         gesture.state == UIGestureRecognizerStateFailed) {
         self.edgeGestureActive = NO;
         [self cancelDwell];
-        if (self.isBackgroundVisible) {
+        BOOL startedInBackground = self.edgeStartedInBackground;
+        BOOL consumed = self.edgeGestureConsumed;
+        self.edgeStartedInBackground = NO;
+        self.edgeGestureConsumed = NO;
+        if (startedInBackground) {
             CGFloat backgroundTravel = MAX(0, -[gesture translationInView:self.overlay].x);
             BOOL backHome = gesture.state == UIGestureRecognizerStateEnded && backgroundTravel >= 40;
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
@@ -144,6 +152,15 @@
                 // 回到桌面后条该出现一下，和从应用返回桌面一致。
                 [self flashNavigationBar];
             }
+            [self resetTransition];
+            return;
+        }
+        if (consumed) {
+            // 这次手势在 Changed 里已经进了后台（dwell 到点），抬手只收尾。
+            // 以前这里会掉进下面的分支：背景页已经可见，于是把整段位移当成
+            // "后台右滑回桌面"，刚打开的后台被同一根手指关掉。
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"%@: edge gesture consumed (background presented mid-gesture)", self.name]];
             [self resetTransition];
             return;
         }

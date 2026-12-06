@@ -293,6 +293,9 @@
     [self restoreTaskStage];
     self.switcher = [[LCOSBackgroundView alloc] initWithFrame:self.root.bounds];
     self.switcher.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    // 后台页刚出现的一小段时间里，落在它上面的输入只可能是"打开它的那根手指"的
+    // 尾巴。记下时间，让后台页自己拒绝这段输入，而不是靠上层记得吞掉。
+    self.switcher.presentedAt = CACurrentMediaTime();
     self.switcher.backgroundColor = self.fromLCOS ? UIColor.clearColor : [UIColor colorWithWhite:0.10 alpha:0.35];
     // The desktop is never re-parented. It stays inside its container and the
     // layer contract puts it below the switcher and the chrome.
@@ -359,6 +362,8 @@
     self.activeTask = nil;
     self.hasActiveTask = NO;
     [self resetTransition];
+    // 这次手势已经出了结果（进了后台）。抬手时只收尾，不能再判成一次"后台右滑"。
+    self.edgeGestureConsumed = YES;
     [LCOSCore.sharedInstance layoutSystemLayers];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: background presented", self.name]];
     // iOS 只在真正进入多任务（后台）时给一次轻震动；返回桌面、取消、点按都不给。

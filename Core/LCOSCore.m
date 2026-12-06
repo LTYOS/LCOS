@@ -363,6 +363,9 @@ static BOOL LCOSAutoRestoreEnabled(void) {
 - (void)updateInteractionState {
     self.nativeDockGesture.enabled = self.dockTransitionActive || (!self.isLauncherVisible && !self.isBackgroundVisible);
     self.launcherDismissGesture.enabled = self.isLauncherVisible && !self.dockTransitionActive && !self.isBackgroundVisible;
+    // 三指手势归谁：只有后台页的 overlay 拥有整块画面。应用内、LiveContainer
+    // 界面除右缘导航条外全部属于它们自己，LCOS 不再用三指长按去开设置。
+    self.overlayLongPressGesture.enabled = self.isBackgroundVisible;
     self.rightEdgeZone.hidden = YES;
     self.navigationBar.hidden = YES;
     [self.nativeShell updateNavigation];

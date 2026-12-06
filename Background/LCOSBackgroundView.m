@@ -1,5 +1,7 @@
 #import "LCOSBackgroundView.h"
+#import "LCOSLogManager.h"
 #import <objc/runtime.h>
+#import <QuartzCore/QuartzCore.h>
 
 @interface LCOSTaskPlacement : NSObject
 @property (nonatomic, weak) UIView *task;
@@ -93,6 +95,8 @@
 @property (nonatomic, assign) CGFloat transitionProgress;
 @property (nonatomic, assign) BOOL presentingTask;
 @property (nonatomic, weak) UIView *draggedTask;
+/// 收尾窗口只记一次日志，避免拖动时刷屏。
+@property (nonatomic, assign) BOOL settlingLogged;
 @end
 
 @implementation LCOSBackgroundView
@@ -267,7 +271,20 @@
     [self setNeedsLayout];
 }
 
+// 展示后的 0.3 秒内，后台页上的输入只可能是打开它的那根手指的尾巴：
+// 松开时会被当成 tap/pan，历史上就出现过"松手直接回桌面"。
+- (BOOL)rejectsSettlingInput {
+    if (self.presentedAt <= 0) return NO;
+    if (CACurrentMediaTime() - self.presentedAt >= 0.3) return NO;
+    if (!self.settlingLogged) {
+        self.settlingLogged = YES;
+        [[LCOSLogManager sharedManager] forceLog:@"LCOS Background: input ignored (settling)"];
+    }
+    return YES;
+}
+
 - (void)handleTap:(UITapGestureRecognizer *)gesture {
+    if ([self rejectsSettlingInput]) return;
     if (gesture.state != UIGestureRecognizerStateEnded) return;
     CGPoint location = [gesture locationInView:self.scrollView];
     for (UIView *task in self.taskViews) {
@@ -296,6 +313,7 @@
 }
 
 - (void)handlePan:(UIPanGestureRecognizer *)gesture {
+    if ([self rejectsSettlingInput]) return;
     CGPoint location = [gesture locationInView:self.scrollView];
     UIView *task = nil;
     for (UIView *candidate in self.taskViews) {
