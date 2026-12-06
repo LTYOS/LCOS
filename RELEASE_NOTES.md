@@ -1,29 +1,22 @@
-# LCOS 1.0.134
+# LCOS 1.0.135
 
-## 交互契约
+## 应用内点不动、点击穿透到桌面
 
-应用内除右缘导航条触摸面外，其余区域 100% 归应用自身操作；桌面与 LiveContainer 界面各管自己的画面。一次手势只产生一个结果：进后台就停在后台，回桌面就是桌面。
+- **边缘窗口不再整屏铺底**：根视图恢复完全透明，保活改成一颗 **1×1 锚点**（白 alpha 0.01、不接收触摸），钉在热区正中心。1.0.132–1.0.134 压在应用之上的唯一整屏层就是这层 1% 黑底，这版把它彻底拿掉；条的空闲 alpha 回到 0，条真正消失。
+- **桌面门禁只看事实**：`LCOSLauncherContainerView.hitTest` 不再读 `isLauncherVisible`，改成读"屏幕上有没有任务视图真的可见"（`anyTaskViewOnScreen`）。有任务在台上，桌面一律让路并记 `DESKTOP probe`。
+- **`isLauncherVisible` 每个写入点加 reason**：`visible=0/1 reason=resume|mount|launch-handoff|teardown|dock-cancel|dock-abort|dock-finish`，下次状态再被写错，日志直接指出是谁。
 
-## 进后台立刻被回桌面
+## 交付确认
 
-- **根因**：`-edgeSurfacePanned:` 每个事件都重新解析 `edgeTargetShell`，`-handleEdge:` 的 Ended 又实时读 `isBackgroundVisible`。dwell 在同一个手势中途切到后台后，抬手那一下被当成"后台右滑回桌面"，同一段位移把刚打开的后台立刻关掉。
-- **修复**：手势在 Began 时锁定所属 shell（`EDGE gesture bound shell=…`），Changed/Ended 一律交给它；`-handleEdge:` 记录 `edgeStartedInBackground`，后台分支只认这种手势；`showBackground` 置 `edgeGestureConsumed`，抬手只收尾（`edge gesture consumed`）。
-- **后台页自身再兜一层**：展示后 0.3 秒内拒绝 tap/pan（`background input ignored (settling)`），覆盖历史上"松手回 LiveContainer 界面"的同一类尾巴输入。
-
-## 应用内除导航条外全部归应用
-
-- 桌面在任务台上期间 `userInteractionEnabled = NO`（视觉仍留在任务下面），回桌面时恢复。
-- `LCOSDesktopMount -reassert` 在桌面不在前台时不再把桌面提到最前；找不到任务容器时也不重排。
-- overlay 的三指及以上只在**后台页**返回窗口本身；应用内与 LiveContainer 界面的三指手势一律穿透。
-- overlay 三指长按仅在后台页启用；设置仍从桌面三指长按进入。
+- `presentTask` 完成 0.15 秒后读一次真实视图状态并记录：`APP live task=… super=… interaction=… hidden=… alpha=… window=… superInteraction=…`。
+- 发现 task 或宿主多任务容器被隐藏/透明/不可交互时修复一次，记 `APP repaired`；只修宿主容器，不碰应用自己的视图。
 
 ## 诊断
 
-- `PASS x=… y=…`：应用态下 overlay 把触摸交还下层窗口。
-- `DESKTOP hit x=… y=… suspended=1`：挂起的桌面命中了一次触摸。
-- 两条一起出现=桌面吃掉；只有 `PASS`=应用自己没接住。
+- `HIT win=overlay … launcher=%d task=%d`：每次右缘/中部触摸都能看到当时的状态判定。
+- 判据：`DESKTOP probe` 出现=桌面确实挡在触摸路径上；只有 `HIT`、没有 `APP live` 异常=触摸没送到任务视图。
 
 ## 不变
 
-- 导航条几何、点按动画、淡到 0、边缘窗口 1% 黑底保活与纯几何 hitTest 均不改。
-- 后台页面 UI 与动效仍推迟；标准模式无条无返回无后台；设置页等模态优先接收触摸。
+- 手势归属冻结、`edge gesture consumed`、后台 0.3 秒收尾窗口、三指只在后台页生效、标准模式与模态优先均不改。
+- 条几何、点按动画、纯几何 hitTest 不改。若这版条摸不出来，只调 `kLCOSEdgeAnchorAlpha`（0.01 → 0.05）。

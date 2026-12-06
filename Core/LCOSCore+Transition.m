@@ -57,6 +57,7 @@
     self.dockTransitionActive = NO;
     self.launcherTransitionActive = NO;
     self.isLauncherVisible = NO;
+    [[LCOSLogManager sharedManager] forceLog:@"LCOS Launcher: visible=0 reason=dock-cancel"];
     // A failed preparation must never restore this partial desktop on the next
     // LiveContainer launch. Leave the native UI available instead.
     [NSUserDefaults.standardUserDefaults setBool:NO forKey:kLCOSLauncherVisibleKey];
@@ -78,6 +79,7 @@
         [self finishInteractivePresentation];
     } else {
         self.isLauncherVisible = NO;
+        [[LCOSLogManager sharedManager] forceLog:@"LCOS Launcher: visible=0 reason=dock-abort"];
         self.launcherTransitionActive = YES;
         [UIView animateWithDuration:0.2 animations:^{
             self.launcherContainer.view.transform = CGAffineTransformMakeTranslation(0, self.launcherContainer.view.bounds.size.height);
@@ -93,6 +95,7 @@
     } completion:^(BOOL finished) {
         self.launcherTransitionActive = NO;
         self.isLauncherVisible = YES;
+        [[LCOSLogManager sharedManager] forceLog:@"LCOS Launcher: visible=1 reason=dock-finish"];
         [self saveLauncherState];
         [NSUserDefaults.standardUserDefaults setBool:YES forKey:kLCOSLauncherVisibleKey];
         [self updateInteractionState];

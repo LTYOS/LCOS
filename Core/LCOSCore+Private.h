@@ -58,6 +58,9 @@ typedef NS_ENUM(NSInteger, LCOSNavigationMode) {
 @property (nonatomic, strong) LCOSBackgroundView *backgroundView;
 @property (nonatomic, strong) LCOSNavigationTouchZone *rightEdgeZone;
 @property (nonatomic, assign) BOOL isBackgroundVisible;
+/// 屏幕上此刻是否真的有任务视图可见：只读视图事实，不读状态标记。
+/// 桌面在任务台上时靠它决定 hitTest 让路，避免某个写错的状态把桌面又变成前台。
+- (BOOL)anyTaskViewOnScreen;
 @property (nonatomic, assign) BOOL isGuestNavigation;
 
 - (BOOL)mountDesktopInHostWindow;

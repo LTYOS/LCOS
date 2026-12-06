@@ -14,8 +14,13 @@
 // 强制把触摸交给 LCOSEdgeZone，其余位置一律返回 nil，触摸照常穿透给应用。
 //
 // 铁律：一扇窗口里如果没有任何可见内容，系统就不再把触摸派发给它（1.0.130 实测：
-// 条 alpha=0 之后应用内整段没有 EDGE，hitTest 连一次都没被调用）。所以根视图常驻
-// 一层 1% 黑底，条可以真正淡到 0，窗口始终"活着"。
+// 条 alpha=0 之后应用内整段没有 EDGE，hitTest 连一次都没被调用）。保活改成一颗
+// 1×1 的锚点，钉在热区正中心：整屏铺底会让这扇窗口覆盖在所有应用之上，
+// 1.0.132–1.0.134 的应用内点按异常就是从那里开始的。
+static const CGFloat kLCOSEdgeAnchorAlpha = 0.01;
+// 条的空闲透明度：彻底消失。窗口的"活着"只由锚点负责。
+static const CGFloat kLCOSEdgeBarIdleAlpha = 0.0;
+
 @interface LCOSEdgeWindow : UIWindow
 @property (nonatomic, weak) UIView *touchZone;
 @property (nonatomic, assign) CGRect stripRect;
@@ -153,9 +158,9 @@ static __weak LCOSShellController *LCOSEdgeGestureShell = nil;
     window.backgroundColor = UIColor.clearColor;
     window.hidden = YES;
     UIViewController *root = [[UIViewController alloc] init];
-    // 1% 黑底：肉眼不可察，但这扇窗口因此永远有可见内容，系统始终把边缘触摸
-    // 派发过来。没有它，条一淡到 0 整扇窗口就"空"了，触摸再也进不来。
-    root.view.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.01];
+    // 根视图保持完全透明：整屏可见内容会让窗口挡在所有应用之上。
+    // 保活交给 refreshEdgeSurface 里那颗 1×1 锚点。
+    root.view.backgroundColor = UIColor.clearColor;
     window.rootViewController = root;
     objc_setAssociatedObject(self, @selector(edgeWindow), window, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
@@ -201,6 +206,18 @@ static __weak LCOSShellController *LCOSEdgeGestureShell = nil;
             return self.lcosShell.isBackgroundVisible ? self.lcosShell : self.nativeShell;
         default: return nil;
     }
+}
+
+// 保活锚：1×1、白 alpha 0.01、不接收触摸，钉在热区正中心。单一用途是让这扇
+// 窗口"有内容"，从而始终被系统询问；它不能挡住任何东西，也不跟随条缩放。
+- (UIView *)edgeAnchorView {
+    UIView *anchor = objc_getAssociatedObject(self, @selector(edgeAnchorView));
+    if (anchor) return anchor;
+    anchor = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 1, 1)];
+    anchor.userInteractionEnabled = NO;
+    anchor.backgroundColor = [UIColor colorWithWhite:1.0 alpha:kLCOSEdgeAnchorAlpha];
+    objc_setAssociatedObject(self, @selector(edgeAnchorView), anchor, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return anchor;
 }
 
 - (LCOSNavigationBar *)edgeBar {
@@ -271,6 +288,14 @@ static __weak LCOSShellController *LCOSEdgeGestureShell = nil;
     window.touchZone = zone;
     CGRect strip = [self edgeStripRectInWindow:window];
     BOOL moved = (container.superview != root);
+    // 锚点钉在热区正中心：无论系统按"整扇窗口有内容"还是"触摸点附近有内容"
+    // 判断，它都落在会被问到的那一块里。1×1、0.01、不接收触摸。
+    UIView *anchor = [self edgeAnchorView];
+    if (anchor.superview != root) {
+        [anchor removeFromSuperview];
+        [root addSubview:anchor];
+    }
+    anchor.frame = CGRectMake(CGRectGetMidX(strip), CGRectGetMidY(strip), 1.0, 1.0);
     if (moved) {
         [container removeFromSuperview];
         [root addSubview:container];
@@ -385,10 +410,10 @@ static __weak LCOSShellController *LCOSEdgeGestureShell = nil;
 }
 
 - (void)fadeEdgeBar {
-    // 条可以真正淡到 0：窗口靠根视图的 1% 黑底保持"有内容"，不再需要条兼职。
-    // 不要在这里改回"必须留一点 alpha"——那是没有底色时的补丁。
-    if (![self edgeBarVisible]) { self.edgeBar.alpha = 0; return; }
-    [UIView animateWithDuration:0.3 animations:^{ self.edgeBar.alpha = 0; }];
+    // 条可以真正淡到 0：窗口靠 1×1 锚点保持"有内容"，不再需要条兼职。
+    // 若这一版条又摸不出来，只调 kLCOSEdgeAnchorAlpha（0.01 → 0.05）即可。
+    if (![self edgeBarVisible]) { self.edgeBar.alpha = kLCOSEdgeBarIdleAlpha; return; }
+    [UIView animateWithDuration:0.3 animations:^{ self.edgeBar.alpha = kLCOSEdgeBarIdleAlpha; }];
 }
 
 @end
