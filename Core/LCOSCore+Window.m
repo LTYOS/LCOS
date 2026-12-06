@@ -108,27 +108,31 @@
         }
     }
     
-    // 3. For 3+ finger touches, return self so window's gesture recognizers work
-    // BUT only when launcher is NOT visible (launcher has its own gesture)
-    // We check this by seeing if launcherContainer is set and visible
-    // 结构式层级下桌面常驻可见（只是被任务盖住），"可见"不再等于"在前台"，
-    // 所以前台判定以 core 的状态为准，避免应用在前台时 3 指事件被误判。
-    BOOL launcherVisible = [LCOSCore sharedInstance].isLauncherVisible;
-    if (!launcherVisible && ![LCOSCore sharedInstance].desktopInHostWindow) {
-        launcherVisible = (self.launcherContainer && [self.launcherContainer isViewLoaded] &&
-                           self.launcherContainer.view && !self.launcherContainer.view.hidden &&
-                           self.launcherContainer.view.alpha > 0.01);
-    }
-    
-    if (!launcherVisible && event && event.type == UIEventTypeTouches) {
+    // 3. 三指及以上只归后台页：那里 overlay 才真正拥有整块画面。
+    // 应用内、LiveContainer 界面一律穿透——三指手势是应用自己的，LCOS 不去开设置。
+    // 结构式层级下桌面常驻可见（只是被任务盖住），"可见"不等于"在前台"，所以这里
+    // 只认 core 的实时状态，不读视图的 hidden/alpha。
+    if ([LCOSCore sharedInstance].isBackgroundVisible && event && event.type == UIEventTypeTouches) {
         NSSet *touches = [event allTouches];
         if (touches.count >= 3) {
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS PassThroughWindow: hitTest -> self (3+ fingers, count=%ld)", (long)touches.count]];
             return self; // Window receives touch for its gesture recognizers
         }
     }
-    
+
     // 4. All other touches pass through to LiveContainer
+    // 诊断：应用态下 overlay 把触摸交还下层窗口时记一行。配上 DESKTOP probe，
+    // 就能分清"应用点了没反应"是桌面吃掉，还是应用自己没接住。
+    if (event && event.type == UIEventTypeTouches && ![LCOSCore sharedInstance].isLauncherVisible &&
+        point.x < self.bounds.size.width - 48.0) {
+        static NSUInteger LCOSPassThroughLogs = 0;
+        if (LCOSPassThroughLogs < 40) {
+            LCOSPassThroughLogs += 1;
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"PASS x=%.0f y=%.0f background=%d", point.x, point.y,
+                [LCOSCore sharedInstance].isBackgroundVisible ? 1 : 0]];
+        }
+    }
     return nil;
 }
 @end

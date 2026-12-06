@@ -8,9 +8,34 @@
 @interface LCOSLauncherContainerVC : UIViewController
 @end
 
+// 桌面在任务台上时仍然挂载（结构式层级），是宿主窗口里唯一全屏、属于 LCOS
+// 的视图。它一旦参与命中，应用的所有指点都会被它吃掉。所以挂起期间它在这里
+// 直接让路：hitTest 返回 nil，触摸继续交给下面的任务窗口。
+// 同时留一行探针：只有它真的和触摸重叠时才会被问到，也才需要这行日志。
+@interface LCOSLauncherContainerView : UIView
+@end
+
+@implementation LCOSLauncherContainerView
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    LCOSCore *core = [LCOSCore sharedInstance];
+    if (core.isLauncherVisible) return [super hitTest:point withEvent:event];
+    UIView *hit = [super hitTest:point withEvent:event];
+    if (hit) {
+        static NSUInteger LCOSDesktopHitLogs = 0;
+        if (LCOSDesktopHitLogs < 40) {
+            LCOSDesktopHitLogs += 1;
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"DESKTOP probe x=%.0f y=%.0f passed=1", point.x, point.y]];
+        }
+    }
+    return nil;
+}
+@end
+
 @implementation LCOSLauncherContainerVC
 - (BOOL)shouldAutorotate { return YES; }
 - (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskAll; }
+- (void)loadView { self.view = [[LCOSLauncherContainerView alloc] initWithFrame:CGRectZero]; }
 @end
 
 
@@ -310,15 +335,17 @@
                 self.launcherContainer.view.alpha = 1.0;
                 if (self.launcherView.isViewLoaded) self.launcherView.view.alpha = 1.0;
                 [self reassertDesktopLayerOrder];
-                [[LCOSLogManager sharedManager] forceLog:@"LCOSCore: desktop kept below task (structural)"];
+                // 桌面留在任务下面只是叠放顺序；挂起期间它的 hitTest 直接让路，
+                // 应用的手势 100% 归应用（见 LCOSLauncherContainerView）。
+                [[LCOSLogManager sharedManager] forceLog:@"LCOSCore: desktop kept below task (structural, hitTest off)"];
             } else {
                 self.launcherContainer.view.hidden = YES;
                 if (self.launcherView.isViewLoaded) self.launcherView.view.hidden = YES;
             }
             self.isLauncherVisible = NO;
             self.launcherSuspended = YES;
-            self.overlayLongPressGesture.enabled = YES;
-            [[LCOSLogManager sharedManager] forceLog:@"LCOSCore: overlayLongPressGesture enabled (launcher suspended)"];
+            self.overlayLongPressGesture.enabled = NO;
+            [[LCOSLogManager sharedManager] forceLog:@"LCOSCore: overlayLongPressGesture disabled (app owns touches)"];
             [[LCOSLogManager sharedManager] forceLog:@"LCOSCore: launcher suspended (mounted, hidden)"];
             [[LCOSLogManager sharedManager] forceLog:@"LCOSCore: launcher state kept for next launch"];
             self.launcherTransitionActive = NO;
@@ -344,9 +371,9 @@
         self.isLauncherVisible = NO;
         self.launcherSuspended = NO;
         
-        // Re-enable overlay window gesture when launcher is hidden
-        self.overlayLongPressGesture.enabled = YES;
-        [[LCOSLogManager sharedManager] forceLog:@"LCOSCore: overlayLongPressGesture enabled (launcher hidden)"];
+        // 桌面销毁后画面交给 LiveContainer 自己：三指手势也归它，overlay 不再抢。
+        self.overlayLongPressGesture.enabled = NO;
+        [[LCOSLogManager sharedManager] forceLog:@"LCOSCore: overlayLongPressGesture disabled (native owns touches)"];
         
         // Only a user-initiated exit changes where the next launch lands.
         if (preserveState) {

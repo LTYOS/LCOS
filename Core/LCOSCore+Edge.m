@@ -78,6 +78,11 @@
 @end
 
 
+// 一次手势只归一个 shell：起手时定下来，Changed/Ended 都交给它。
+// 以前每个事件都重新解析 edgeTargetShell，手势中途进了后台，抬手那一下就被
+// 换成"后台页"处理，同一段位移就成了"后台右滑回桌面"。
+static __weak LCOSShellController *LCOSEdgeGestureShell = nil;
+
 @implementation LCOSCore (Edge)
 
 // 模式是唯一判据：条在不在、返回去哪、后台开不开，全都由它决定。
@@ -325,8 +330,24 @@
             @"EDGE pan ended state=%ld t=(%.0f,%.0f) v=(%.0f,%.0f)",
             (long)gesture.state, translation.x, translation.y, velocity.x, velocity.y]];
     }
-    LCOSShellController *shell = [self edgeTargetShell];
-    if (!shell) return;
+    LCOSShellController *shell = nil;
+    if (gesture.state == UIGestureRecognizerStateBegan) {
+        shell = [self edgeTargetShell];
+        LCOSEdgeGestureShell = shell;
+        if (shell) {
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"EDGE gesture bound shell=%@", shell.name]];
+        }
+    } else {
+        shell = LCOSEdgeGestureShell ?: [self edgeTargetShell];
+    }
+    BOOL finished = (gesture.state == UIGestureRecognizerStateEnded ||
+                     gesture.state == UIGestureRecognizerStateCancelled ||
+                     gesture.state == UIGestureRecognizerStateFailed);
+    if (!shell) {
+        if (finished) LCOSEdgeGestureShell = nil;
+        return;
+    }
     if (gesture.state == UIGestureRecognizerStateBegan) {
         // 真正开始拖动：停掉点亮时的回弹，条从此交给跟手进度控制。
         LCOSNavigationBar *bar = self.edgeBar;
@@ -335,6 +356,7 @@
         bar.alpha = 1.0;
     }
     [shell handleEdge:gesture];
+    if (finished) LCOSEdgeGestureShell = nil;
 }
 
 // 点一下的反馈沿用 1.0.118 的动画：先亮到 0.85，往左顶 3pt，再弹簧回位，
