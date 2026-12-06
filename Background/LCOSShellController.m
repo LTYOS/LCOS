@@ -5,6 +5,7 @@
 #import "LCOSLogManager.h"
 #import "LCOSPassThroughWindow.h"
 #import "LCOSLaunchBridge.h"
+#import "LCOSAppModel.h"
 #import "LCOSCore.h"
 #import "LCOSVirtualWindowCoordinator.h"
 #import "LCOSEdgeZone.h"
@@ -316,6 +317,12 @@
     }
     self.isBackgroundVisible = YES;
     UIView *presentedTask = self.activeTask;
+    // 进场起点：手势中的实时状态。restoreTaskStage 会把任务还原到全屏，
+    // 不先记下来，卡片就只能从全屏重新缩一次。
+    CGAffineTransform entryTransform = presentedTask.transform;
+    CGPoint entryCenter = presentedTask.center;
+    CGFloat entryRadius = presentedTask.layer.cornerRadius;
+    CGFloat entryAlpha = presentedTask.alpha;
     // Save the current transition baseline before removing taskState. Returning
     // from a card later restores this geometry, not a previous hidden frame.
     [self restoreTaskStage];
@@ -324,6 +331,15 @@
     // 后台页刚出现的一小段时间里，落在它上面的输入只可能是"打开它的那根手指"的
     // 尾巴。记下时间，让后台页自己拒绝这段输入，而不是靠上层记得吞掉。
     self.switcher.presentedAt = CACurrentMediaTime();
+    // 卡片左上角的图标与名称：dataUUID -> LCAppInfo，查不到就只显示卡片本身。
+    self.switcher.taskInfoProvider = ^NSDictionary<NSString *, id> *(UIView *task) {
+        LCOSAppModel *app = [[LCOSTaskRegistry shared] appModelForTask:task];
+        if (!app) return nil;
+        NSMutableDictionary *info = [NSMutableDictionary dictionary];
+        if (app.displayName.length) info[@"name"] = app.displayName;
+        if (app.icon) info[@"icon"] = app.icon;
+        return info.count > 0 ? [info copy] : nil;
+    };
     self.switcher.backgroundColor = self.fromLCOS ? UIColor.clearColor : [UIColor colorWithWhite:0.10 alpha:0.35];
     // The desktop is never re-parented. It stays inside its container and the
     // layer contract puts it below the switcher and the chrome.
@@ -356,7 +372,7 @@
         [weakSelf presentTask:task];
         [weakSelf resetTransition];
     };
-    NSMutableArray<UIView *> *tasks = [[self.tasks runningTasksFromLCOS:self.fromLCOS] mutableCopy];
+    NSMutableArray<UIView *> *tasks = [[self.tasks tasksByRecencyFromLCOS:self.fromLCOS] mutableCopy];
     if (presentedTask && [self.tasks isTaskRunning:presentedTask] && ![tasks containsObject:presentedTask]) [tasks addObject:presentedTask];
     [self.switcher setLiveTaskViews:tasks];
     // Keep the desktop below the switcher. Never use a guest window as its
@@ -382,8 +398,20 @@
     [self.root addSubview:self.switcher];
     [self.switcher setNeedsLayout];
     [self.switcher layoutIfNeeded];
+    // 桌面进入：没有当前应用，最近使用的一张就是主卡，右边不再挂一张。
+    if (!presentedTask) [self.switcher focusMostRecentCard];
     [self.switcher setTransitionProgress:1];
-    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: switcher placements=%lu cards=%lu", self.name, (unsigned long)self.switcher.placementCount, (unsigned long)self.switcher.cardCount]];
+    // 从手势中的尺寸直接滑进卡片位置（0.22 秒），不再先弹回全屏。
+    if (presentedTask && [tasks containsObject:presentedTask]) {
+        [UIView performWithoutAnimation:^{
+            presentedTask.transform = entryTransform;
+            presentedTask.center = entryCenter;
+            presentedTask.layer.cornerRadius = entryRadius;
+            presentedTask.alpha = entryAlpha;
+        }];
+        [self.switcher settleTaskInCard:presentedTask];
+    }
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: switcher placements=%lu cards=%lu focus=%lu", self.name, (unsigned long)self.switcher.placementCount, (unsigned long)self.switcher.cardCount, (unsigned long)self.switcher.focusIndex]];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: switcher tasks=%lu content=%@ frame=%@ host=%@", self.name, (unsigned long)self.switcher.taskViews.count, NSStringFromCGSize(self.switcher.scrollView.contentSize), NSStringFromCGRect(self.switcher.scrollView.frame), host ?: self.root]];
     _backgroundView = self.switcher;
     ((LCOSPassThroughWindow *)self.overlay).backgroundView = self.switcher;
@@ -394,6 +422,15 @@
     self.edgeGestureConsumed = YES;
     [LCOSCore.sharedInstance layoutSystemLayers];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: background presented", self.name]];
+    // 卡片先出场，图标与名称等索引建好再补：枚举应用列表要实例化 LCAppInfo，
+    // 放在出场动画那一下会把后台页卡住。
+    __weak typeof(self) weakIndexSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        LCOSShellController *shell = weakIndexSelf;
+        if (!shell || !shell.isBackgroundVisible || !shell.switcher) return;
+        [[LCOSTaskRegistry shared] prepareAppIndex];
+        [shell.switcher refreshCardBadges];
+    });
     // iOS 只在真正进入多任务（后台）时给一次轻震动；返回桌面、取消、点按都不给。
     UIImpactFeedbackGenerator *haptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
     [haptic prepare];
