@@ -5,6 +5,10 @@
 #import <QuartzCore/QuartzCore.h>
 #import <math.h>
 
+CGFloat const LCOSSwitcherCardScale = 0.681;
+static const CGFloat kLCOSCardGap = 8.0;
+static const CGFloat kLCOSCardCenterY = 0.49;
+
 #pragma mark - 一次布局的状态
 
 @interface LCOSTaskPlacement : NSObject
@@ -54,8 +58,8 @@
         _shadow.userInteractionEnabled = NO;
         _shadow.layer.shadowColor = UIColor.blackColor.CGColor;
         _shadow.layer.shadowOpacity = 0.30;
-        _shadow.layer.shadowRadius = 18;
-        _shadow.layer.shadowOffset = CGSizeMake(0, 10);
+        _shadow.layer.shadowRadius = 20;
+        _shadow.layer.shadowOffset = CGSizeMake(0, 12);
         [_parent insertSubview:_shadow belowSubview:task];
         task.hidden = NO;
         task.alpha = 1;
@@ -85,7 +89,7 @@
 }
 @end
 
-#pragma mark - 卡片左上角的图标与名称
+#pragma mark - 卡片上方的图标与名称
 
 @interface LCOSCardBadge : UIView
 @property (nonatomic, strong) UIImageView *iconView;
@@ -98,22 +102,24 @@
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
     if (self) {
-        self.backgroundColor = [UIColor colorWithWhite:0 alpha:0.34];
-        self.layer.cornerRadius = 14;
-        self.layer.cornerCurve = kCACornerCurveContinuous;
-        self.clipsToBounds = YES;
+        // 视频里标签悬在卡片上方：30pt 图标 + 17pt 半粗名称，没有底色胶囊。
+        self.backgroundColor = UIColor.clearColor;
         self.userInteractionEnabled = NO;
         _iconView = [[UIImageView alloc] initWithFrame:CGRectZero];
         _iconView.contentMode = UIViewContentModeScaleAspectFit;
         _iconView.clipsToBounds = YES;
-        _iconView.layer.cornerRadius = 5.5;
+        _iconView.layer.cornerRadius = 7;
         _iconView.layer.cornerCurve = kCACornerCurveContinuous;
-        _iconView.backgroundColor = [UIColor colorWithWhite:1 alpha:0.12];
         [self addSubview:_iconView];
         _nameLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-        _nameLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+        _nameLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
         _nameLabel.textColor = UIColor.whiteColor;
         _nameLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+        // 标签直接压在模糊背景上，加一点阴影保证浅色壁纸下也看得清。
+        _nameLabel.layer.shadowColor = UIColor.blackColor.CGColor;
+        _nameLabel.layer.shadowOpacity = 0.5;
+        _nameLabel.layer.shadowRadius = 6;
+        _nameLabel.layer.shadowOffset = CGSizeMake(0, 1);
         [self addSubview:_nameLabel];
     }
     return self;
@@ -125,54 +131,12 @@
 }
 
 - (void)layoutInCardWidth:(CGFloat)cardWidth {
-    CGFloat height = 28;
-    CGFloat nameWidth = self.nameLabel.text.length ? ceil([self.nameLabel sizeThatFits:CGSizeMake(240, height)].width) : 0;
-    CGFloat iconWidth = self.iconView.image ? 22 : 0;
-    CGFloat content = 6 + iconWidth + (iconWidth > 0 && nameWidth > 0 ? 6 : 0) + nameWidth + 10;
-    CGFloat badgeWidth = MIN(MAX(44, content), MAX(44, cardWidth - 24));
-    self.frame = CGRectMake(12, 12, badgeWidth, height);
-    self.iconView.frame = CGRectMake(5, 4, 22, 20);
-    self.nameLabel.frame = CGRectMake(5 + iconWidth + (iconWidth > 0 ? 6 : 0), 0, badgeWidth - (5 + iconWidth + 12), height);
+    self.frame = CGRectMake(4, -42, MAX(60, cardWidth - 8), 30);
+    self.iconView.frame = CGRectMake(0, 0, 30, 30);
+    CGFloat textX = self.iconView.image ? 40 : 0;
+    self.nameLabel.frame = CGRectMake(textX, 2, MAX(20, cardWidth - 8 - textX), 24);
 }
 @end
-
-#pragma mark - 叠放槽位
-
-static const CGFloat kLCOSDeckBackLimit = -2.0;
-static const CGFloat kLCOSDeckFrontLimit = 2.0;
-
-typedef struct {
-    CGFloat width;   // 卡片宽度 / 屏幕宽度
-    CGFloat centerX; // 卡片中心 X / 屏幕宽度
-    CGFloat centerY; // 卡片中心 Y / 屏幕高度
-} LCOSDeckSlot;
-
-// -2 最老最小，0 主卡最大居中偏右，+1 当前应用停在右缘外，+2 完全出屏。
-static const LCOSDeckSlot LCOSDeckSlots[5] = {
-    {0.62, 0.360, 0.545},
-    {0.70, 0.418, 0.525},
-    {0.82, 0.518, 0.500},
-    {0.72, 1.200, 0.490},
-    {0.62, 1.550, 0.480},
-};
-
-static LCOSDeckSlot LCOSDeckSlotAt(CGFloat delta) {
-    CGFloat clamped = MAX(kLCOSDeckBackLimit, MIN(kLCOSDeckFrontLimit, delta));
-    NSInteger lower = (NSInteger)floor(clamped);
-    NSInteger upper = lower + 1;
-    if (upper > (NSInteger)kLCOSDeckFrontLimit) {
-        lower = (NSInteger)kLCOSDeckFrontLimit;
-        upper = lower;
-    }
-    CGFloat t = clamped - (CGFloat)lower;
-    LCOSDeckSlot a = LCOSDeckSlots[lower + 2];
-    LCOSDeckSlot b = LCOSDeckSlots[upper + 2];
-    LCOSDeckSlot result;
-    result.width = a.width + (b.width - a.width) * t;
-    result.centerX = a.centerX + (b.centerX - a.centerX) * t;
-    result.centerY = a.centerY + (b.centerY - a.centerY) * t;
-    return result;
-}
 
 #pragma mark -
 
@@ -198,7 +162,6 @@ static LCOSDeckSlot LCOSDeckSlotAt(CGFloat delta) {
 @property (nonatomic, weak) UIView *draggedTask;
 /// 收尾窗口只记一次日志，避免拖动时刷屏。
 @property (nonatomic, assign) BOOL settlingLogged;
-@property (nonatomic, assign) BOOL hostSplitLogged;
 @end
 
 @implementation LCOSBackgroundView
@@ -223,7 +186,7 @@ static LCOSDeckSlot LCOSDeckSlotAt(CGFloat delta) {
         self.cardCanvas.backgroundColor = UIColor.clearColor;
         self.cardCanvas.clipsToBounds = NO;
         [self addSubview:self.cardCanvas];
-        // 后台页自己驱动叠放，不再用滚动视图翻页；这里只保留一个统一的坐标容器。
+        // 坐标容器：每张卡片一个 proxy，卡片上方的标签挂在 proxy 上。
         self.scrollView = [[UIScrollView alloc] init];
         self.scrollView.backgroundColor = UIColor.clearColor;
         self.scrollView.clipsToBounds = NO;
@@ -268,8 +231,8 @@ static LCOSDeckSlot LCOSDeckSlotAt(CGFloat delta) {
     [self.placements removeAllObjects];
     self.deckOffset = 0;
     self.deckDragging = NO;
-    // 主卡是"上一个应用"：倒数第二张。只有一张时它就是当前应用。
-    self.focusIndex = self.taskViews.count > 1 ? self.taskViews.count - 2 : 0;
+    // 当前应用居中：焦点就是最后一张，旧应用在它左边依次排开。
+    self.focusIndex = self.taskViews.count > 0 ? self.taskViews.count - 1 : 0;
     for (UIView *task in self.taskViews) {
         NSValue *key = [self keyForTask:task];
         LCOSTaskPlacement *placement = [[LCOSTaskPlacement alloc] initWithTask:task];
@@ -282,18 +245,6 @@ static LCOSDeckSlot LCOSDeckSlotAt(CGFloat delta) {
         [self attachBadgeForTask:task proxy:proxy];
     }
     self.emptyLabel.hidden = self.taskViews.count > 0;
-    // 卡片分属不同宿主父视图时，layer.zPosition 只能在各自父视图里排序，
-    // 叠放关系不可靠；记一行，真机日志能直接区分"布局错"还是"宿主分家"。
-    NSMutableSet<NSValue *> *hosts = [NSMutableSet set];
-    for (UIView *task in self.taskViews) {
-        if (task.superview) [hosts addObject:[NSValue valueWithNonretainedObject:task.superview]];
-    }
-    self.hostSplitLogged = NO;
-    if (hosts.count > 1) {
-        self.hostSplitLogged = YES;
-        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"LCOS Switcher: cards split across %lu hosts, z-order is per host", (unsigned long)hosts.count]];
-    }
     [self setNeedsLayout];
 }
 
@@ -315,6 +266,9 @@ static LCOSDeckSlot LCOSDeckSlotAt(CGFloat delta) {
     self.cardBadges[[self keyForTask:task]] = badge;
 }
 
+- (CGFloat)cardWidth { return self.bounds.size.width * LCOSSwitcherCardScale; }
+- (CGFloat)pitch { return [self cardWidth] + kLCOSCardGap; }
+
 - (CGFloat)deltaForTaskIndex:(NSUInteger)index {
     return (CGFloat)index - (CGFloat)self.focusIndex - self.deckOffset;
 }
@@ -323,20 +277,18 @@ static LCOSDeckSlot LCOSDeckSlotAt(CGFloat delta) {
     CGSize source = task.bounds.size;
     CGFloat width = self.bounds.size.width, height = self.bounds.size.height;
     if (source.width < 1 || source.height < 1 || width < 1 || height < 1) return CGRectZero;
-    LCOSDeckSlot slot = LCOSDeckSlotAt(delta);
-    CGFloat scale = (slot.width * width) / source.width;
+    CGFloat w = width * LCOSSwitcherCardScale;
+    CGFloat scale = w / source.width;
     if (!isfinite(scale) || scale <= 0) return CGRectZero;
-    CGFloat w = source.width * scale;
     CGFloat h = source.height * scale;
-    return CGRectMake(slot.centerX * width - w / 2, slot.centerY * height - h / 2, w, h);
+    CGFloat cx = width / 2.0 + delta * [self pitch];
+    CGFloat cy = height * kLCOSCardCenterY;
+    return CGRectMake(cx - w / 2, cy - h / 2, w, h);
 }
 
-// 层级：4(当前，右缘) > 3(主卡) > 2 > 1；更老的卡片一起压在 1 下面。
+// 只有居中那张完整可见，其余都只露一条边；焦点卡在最上面。
 - (NSInteger)zForDelta:(CGFloat)delta {
-    NSInteger step = (NSInteger)lround(delta);
-    if (step > 1) return 40 + (step - 1) * 5;
-    if (step < -2) return 10 + step;
-    return 30 + step * 10;
+    return fabs(delta) < 0.5 ? 30 : 20;
 }
 
 - (void)layoutSubviews {
@@ -351,7 +303,7 @@ static LCOSDeckSlot LCOSDeckSlotAt(CGFloat delta) {
     self.scrollView.contentSize = self.bounds.size;
     self.scrollView.contentInset = UIEdgeInsetsZero;
     self.emptyLabel.frame = CGRectMake(24, (height - 30) / 2, width - 48, 30);
-    self.stride = MAX(200.0, width * 0.82);
+    self.stride = [self pitch];
     for (NSUInteger index = 0; index < self.taskViews.count; index++) {
         UIView *task = self.taskViews[index];
         CGFloat delta = [self deltaForTaskIndex:index];
@@ -362,7 +314,11 @@ static LCOSDeckSlot LCOSDeckSlotAt(CGFloat delta) {
         UIView *proxy = self.cardProxies[key];
         proxy.frame = frame;
         proxy.layer.zPosition = (CGFloat)[self zForDelta:delta];
-        [self.cardBadges[key] layoutInCardWidth:frame.size.width];
+        LCOSCardBadge *badge = self.cardBadges[key];
+        [badge layoutInCardWidth:frame.size.width];
+        // 只露出几点的卡片不显示标签，避免半个名字挂在边缘。
+        CGFloat visible = MIN(CGRectGetMaxX(frame), width) - MAX(CGRectGetMinX(frame), 0);
+        badge.alpha = (visible >= 90.0 && self.transitionProgress > 0) ? 1.0 : 0.0;
         [self applyDepthForTask:task delta:delta];
         if (self.transitionProgress > 0 && task != self.draggedTask) [self placeTaskInCard:task];
     }
@@ -388,9 +344,9 @@ static LCOSDeckSlot LCOSDeckSlotAt(CGFloat delta) {
     // of a previous gesture's transform.
     task.transform = CGAffineTransformMakeScale(sx, sy);
     task.center = CGPointMake(CGRectGetMidX(frame), CGRectGetMidY(frame));
-    // 视觉半径始终是 sheetRadius：layer 半径会跟着 transform 一起缩，必须除回来。
-    // 桌面的 60、主卡的 60、转场终点的 60 因此是同一个 60。
-    task.layer.cornerRadius = [LCOSLayout value:@"sheetRadius"] / MAX(0.01, sx);
+    // 视频里卡片就是应用本身缩放过去：layer 半径保持 sheetRadius，不除以缩放。
+    // 缩到 0.681 后视觉半径约 41，和桌面圆弧是同一条曲线。
+    task.layer.cornerRadius = [LCOSLayout value:@"sheetRadius"];
     task.layer.maskedCorners = kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner | kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner;
     task.layer.cornerCurve = kCACornerCurveContinuous;
     task.layer.masksToBounds = YES;
@@ -403,8 +359,9 @@ static LCOSDeckSlot LCOSDeckSlotAt(CGFloat delta) {
 
 - (void)setTransitionProgress:(CGFloat)progress {
     _transitionProgress = MAX(0, MIN(1, progress));
-    self.dimView.alpha = 0.18 * _transitionProgress;
-    self.scrollView.alpha = _transitionProgress;
+    // 卡片本身是活视图，不跟着淡入；只让上方的标签淡入。
+    // dimView 不再压暗卡片（视频里卡片始终是原亮度）。
+    self.dimView.alpha = 0;
     self.emptyLabel.alpha = _transitionProgress;
     if (_transitionProgress > 0) [self layoutSubviews];
 }
@@ -415,7 +372,6 @@ static LCOSDeckSlot LCOSDeckSlotAt(CGFloat delta) {
 
 - (void)scrollViewDidScroll:(UIScrollView *)scrollView { [self layoutSubviews]; }
 
-// 应用索引是延迟建的，建好后把卡片左上角的图标名称补上，不阻塞后台出场。
 - (void)refreshCardBadges {
     for (NSValue *key in self.cardBadges.allKeys) {
         [self.cardBadges[key] removeFromSuperview];
@@ -425,14 +381,6 @@ static LCOSDeckSlot LCOSDeckSlotAt(CGFloat delta) {
         UIView *proxy = self.cardProxies[[self keyForTask:task]];
         if (proxy) [self attachBadgeForTask:task proxy:proxy];
     }
-    [self setNeedsLayout];
-    [self layoutIfNeeded];
-}
-
-- (void)focusMostRecentCard {
-    if (self.taskViews.count == 0) return;
-    self.focusIndex = self.taskViews.count - 1;
-    self.deckOffset = 0;
     [self setNeedsLayout];
     [self layoutIfNeeded];
 }
@@ -526,7 +474,7 @@ static LCOSDeckSlot LCOSDeckSlotAt(CGFloat delta) {
         if (!placement) return;
         [self prepareForTaskActivation];
         [self spreadCardsAroundTask:task];
-        // 从后排卡片缩回应用时必须盖在所有卡片之上，否则会被主卡和右缘卡压住。
+        // 被点的卡片要盖住其它卡片，否则从旁边缩回应用时会被焦点卡压住。
         task.layer.zPosition = 100;
         task.hidden = NO;
         task.alpha = 1;
@@ -564,8 +512,8 @@ static LCOSDeckSlot LCOSDeckSlotAt(CGFloat delta) {
     CGFloat targetOffset = (CGFloat)target - (CGFloat)self.focusIndex;
     BOOL changed = target != (NSInteger)self.focusIndex;
     __weak typeof(self) weakSelf = self;
-    [UIView animateWithDuration:0.55 delay:0
-         usingSpringWithDamping:0.82 initialSpringVelocity:0.0
+    [UIView animateWithDuration:0.45 delay:0
+         usingSpringWithDamping:0.86 initialSpringVelocity:0.0
                          options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
                       animations:^{
         self.deckOffset = targetOffset;
@@ -616,7 +564,6 @@ static LCOSDeckSlot LCOSDeckSlotAt(CGFloat delta) {
             [self layoutSubviews];
         } else {
             self.deckDragging = NO;
-            // 松手：弹簧慢慢回到中间（或翻到相邻一张）。
             [self settleDeck];
         }
         return;
@@ -654,8 +601,7 @@ static LCOSDeckSlot LCOSDeckSlotAt(CGFloat delta) {
 
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
     if ([gestureRecognizer isKindOfClass:UIPanGestureRecognizer.class]) {
-        // 方向由第一段位移决定（见 handlePan）。这里如果按 Began 的速度预筛，
-        // 上滑关闭和横向翻卡会互相误判。后台页没有别的竞争手势，放行即可。
+        // 方向由第一段位移决定（见 handlePan）。后台页没有别的竞争手势，放行即可。
         return YES;
     }
     return YES;

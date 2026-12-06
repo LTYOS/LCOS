@@ -398,8 +398,6 @@
     [self.root addSubview:self.switcher];
     [self.switcher setNeedsLayout];
     [self.switcher layoutIfNeeded];
-    // 桌面进入：没有当前应用，最近使用的一张就是主卡，右边不再挂一张。
-    if (!presentedTask) [self.switcher focusMostRecentCard];
     [self.switcher setTransitionProgress:1];
     // 从手势中的尺寸直接滑进卡片位置（0.22 秒），不再先弹回全屏。
     if (presentedTask && [tasks containsObject:presentedTask]) {
