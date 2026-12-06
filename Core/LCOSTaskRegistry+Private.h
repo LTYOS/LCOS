@@ -14,6 +14,7 @@
 @property (nonatomic, copy) NSString *pendingVirtualUUID;
 @property (nonatomic, strong) NSDate *pendingVirtualLaunchDate;
 - (LCOSTaskRecord *)recordForTask:(UIView *)view;
+- (void)touchRecencyForTask:(UIView *)view;
 - (BOOL)isRunning:(UIView *)view;
 - (void)presentTaskWhenReady:(UIView *)view fromLCOS:(BOOL)fromLCOS;
 - (void)presentTaskIfReady:(UIView *)view;
