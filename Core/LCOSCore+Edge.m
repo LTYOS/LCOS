@@ -17,12 +17,16 @@
 // 条 alpha=0 之后应用内整段没有 EDGE，hitTest 连一次都没被调用）。
 //
 // 1.0.135 用 1×1、alpha 0.01 的锚点保活，实测无效——判定看的是覆盖面积，1pt
-// 等于没有。现在改由**热区自己**当载体：整块 32×238 接收面铺一层 1% 白，
-// 面积和条一样是"真的画了东西"，肉眼不可见，也不接收触摸。
+// 等于没有（1.0.136 用整块热区铺 1% 白才恢复）。
+// 1.0.136 的问题是颜色：白色只会提亮，1% 白在深色背景上是一条明显可见的长方形。
+// 现在换成**纯黑 alpha 0.004**（1/255），面积与视觉导航条同尺寸（宽=热区宽，
+// 高=条高 150）：暗底黑叠黑等于没画，亮底只压暗 1/255。
 // 整屏铺底（1.0.132–1.0.134）会让窗口压在所有应用之上，那是应用内点按异常的
 // 起因，永远不要恢复。
-static const CGFloat kLCOSEdgeZoneVeilAlpha = 0.01;
-// 条的空闲透明度：彻底消失。窗口的"活着"只由热区的 1% 铺底负责。
+static const CGFloat kLCOSEdgeVeilAlpha = 0.004;
+/// 保活铺底的高度与视觉导航条一致。
+static const CGFloat kLCOSEdgeVeilHeight = 150.0;
+// 条的空闲透明度：彻底消失。窗口的"活着"只由铺底负责。
 static const CGFloat kLCOSEdgeBarIdleAlpha = 0.0;
 
 @interface LCOSEdgeWindow : UIWindow
@@ -212,6 +216,19 @@ static __weak LCOSShellController *LCOSEdgeGestureShell = nil;
     }
 }
 
+// 保活铺底：与视觉导航条同高（150）、与热区同宽（32），纯黑 alpha 0.004。
+// 条空闲时是 0，这扇窗口靠它"有内容"；它不接收触摸，命中全交给 LCOSEdgeZone。
+// 只有 0.004 的纯黑：暗色背景上等于没画，亮色背景上只压暗 1/255，肉眼不可见。
+- (UIView *)edgeVeilView {
+    UIView *veil = objc_getAssociatedObject(self, @selector(edgeVeilView));
+    if (veil) return veil;
+    veil = [[UIView alloc] initWithFrame:CGRectZero];
+    veil.userInteractionEnabled = NO;
+    veil.backgroundColor = [UIColor colorWithWhite:0.0 alpha:kLCOSEdgeVeilAlpha];
+    objc_setAssociatedObject(self, @selector(edgeVeilView), veil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return veil;
+}
+
 - (LCOSNavigationBar *)edgeBar {
     LCOSNavigationBar *bar = objc_getAssociatedObject(self, @selector(edgeBar));
     if (bar) return bar;
@@ -243,9 +260,8 @@ static __weak LCOSShellController *LCOSEdgeGestureShell = nil;
     LCOSEdgeZone *zone = objc_getAssociatedObject(self, @selector(edgeSurface));
     if (zone) return zone;
     zone = [[LCOSEdgeZone alloc] initWithFrame:CGRectZero];
-    // 整块接收面铺 1% 白：这是窗口"有内容"的唯一来源，肉眼不可见。
-    // 不能用 1×1 锚点——面积太小，系统不认（1.0.135 实测）。
-    zone.backgroundColor = [UIColor colorWithWhite:1.0 alpha:kLCOSEdgeZoneVeilAlpha];
+    // 接收面本身保持透明：保活交给同尺寸的黑色铺底（见 edgeVeilView）。
+    zone.backgroundColor = UIColor.clearColor;
     zone.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin |
                             UIViewAutoresizingFlexibleTopMargin |
                             UIViewAutoresizingFlexibleBottomMargin;
@@ -281,6 +297,15 @@ static __weak LCOSShellController *LCOSEdgeGestureShell = nil;
     window.hidden = NO;
     window.touchZone = zone;
     CGRect strip = [self edgeStripRectInWindow:window];
+    // 铺底：宽=热区宽（32），高=条高（150），垂直居中——和条的位置完全一致。
+    UIView *veil = [self edgeVeilView];
+    if (veil.superview != root) {
+        [veil removeFromSuperview];
+        [root addSubview:veil];
+    }
+    veil.frame = CGRectMake(CGRectGetMinX(strip),
+                            CGRectGetMidY(strip) - kLCOSEdgeVeilHeight / 2.0,
+                            strip.size.width, kLCOSEdgeVeilHeight);
     BOOL moved = (container.superview != root);
     if (moved) {
         [container removeFromSuperview];
@@ -396,8 +421,8 @@ static __weak LCOSShellController *LCOSEdgeGestureShell = nil;
 }
 
 - (void)fadeEdgeBar {
-    // 条可以真正淡到 0：窗口靠热区那层 1% 白保持"有内容"，不再需要条兼职。
-    // 若这一版条又摸不出来，只调 kLCOSEdgeZoneVeilAlpha（0.01 → 0.05）即可。
+    // 条可以真正淡到 0：窗口靠那块黑色铺底保持"有内容"，不再需要条兼职。
+    // 若这一版条又摸不出来，只调 kLCOSEdgeVeilAlpha（0.004 → 0.01）即可。
     if (![self edgeBarVisible]) { self.edgeBar.alpha = kLCOSEdgeBarIdleAlpha; return; }
     [UIView animateWithDuration:0.3 animations:^{ self.edgeBar.alpha = kLCOSEdgeBarIdleAlpha; }];
 }
