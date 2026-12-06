@@ -1,22 +1,20 @@
-# LCOS 1.0.135
+# LCOS 1.0.136
 
-## 应用内点不动、点击穿透到桌面
+## 条淡出后摸不到：保活载体从 1×1 锚点换成热区本身
 
-- **边缘窗口不再整屏铺底**：根视图恢复完全透明，保活改成一颗 **1×1 锚点**（白 alpha 0.01、不接收触摸），钉在热区正中心。1.0.132–1.0.134 压在应用之上的唯一整屏层就是这层 1% 黑底，这版把它彻底拿掉；条的空闲 alpha 回到 0，条真正消失。
-- **桌面门禁只看事实**：`LCOSLauncherContainerView.hitTest` 不再读 `isLauncherVisible`，改成读"屏幕上有没有任务视图真的可见"（`anyTaskViewOnScreen`）。有任务在台上，桌面一律让路并记 `DESKTOP probe`。
-- **`isLauncherVisible` 每个写入点加 reason**：`visible=0/1 reason=resume|mount|launch-handoff|teardown|dock-cancel|dock-abort|dock-finish`，下次状态再被写错，日志直接指出是谁。
-
-## 交付确认
-
-- `presentTask` 完成 0.15 秒后读一次真实视图状态并记录：`APP live task=… super=… interaction=… hidden=… alpha=… window=… superInteraction=…`。
-- 发现 task 或宿主多任务容器被隐藏/透明/不可交互时修复一次，记 `APP repaired`；只修宿主容器，不碰应用自己的视图。
-
-## 诊断
-
-- `HIT win=overlay … launcher=%d task=%d`：每次右缘/中部触摸都能看到当时的状态判定。
-- 判据：`DESKTOP probe` 出现=桌面确实挡在触摸路径上；只有 `HIT`、没有 `APP live` 异常=触摸没送到任务视图。
+- **根因**：1.0.135 用 1×1、alpha 0.01 的锚点给边缘窗口"保活"，实测无效——系统判断窗口有没有内容看的是覆盖面积，1pt 等于没有。条淡到 0 之后窗口又变成空窗口，`hitTest` 不再被调用（真机日志：只有 `bar=1.00` 的 1.8 秒内有 `EDGE`，之后整段 0 条）。
+- **修复**：删掉锚点。由**接收面自己**当载体——整块 32×238 热区铺一层 **1% 白**（`kLCOSEdgeZoneVeilAlpha = 0.01`）。面积覆盖整个热区（含条覆盖不到的上下各 44pt），肉眼不可见，不接收触摸这件事不变。
+- **条的空闲 alpha 保持 0**：条彻底消失，窗口的"活着"只由热区负责。
+- 后台页同样受益：那里条恒为 0，以前窗口同样会空掉；现在热区的 1% 铺底让右滑回桌面继续可用。
 
 ## 不变
 
-- 手势归属冻结、`edge gesture consumed`、后台 0.3 秒收尾窗口、三指只在后台页生效、标准模式与模态优先均不改。
-- 条几何、点按动画、纯几何 hitTest 不改。若这版条摸不出来，只调 `kLCOSEdgeAnchorAlpha`（0.01 → 0.05）。
+- 应用内可操作、桌面门禁只看 `anyTaskViewOnScreen`、`APP live` 交付确认、`visible=… reason=…` 日志、手势归属冻结、后台 0.3 秒收尾窗口、三指只在后台页生效，全部不改。
+- 条几何、点按动画、纯几何 hitTest 不改；整屏铺底永不恢复。
+
+## 判据
+
+- 条淡出后摸右缘：应出现 `EDGE win hit` + `EDGE touch down … bar=0.00`。
+- 热区上、中、下三个高度都应能点亮（条只覆盖中间 150pt，上下靠热区）。
+- 后台页：没有条、摸到不亮、右滑仍能回桌面（`background edge armed`）。
+- 若仍摸不到，只调 `kLCOSEdgeZoneVeilAlpha`（0.01 → 0.05），不用改结构。
