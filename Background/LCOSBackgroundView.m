@@ -364,7 +364,7 @@ static const CGFloat kLCOSCardCenterY = 0.49;
     if (!entry || CGRectIsEmpty(rect)) return;
     CGRect target = entry.cardView.frame;
     if (CGRectIsEmpty(target)) return;
-    entry.cardView.layer.removeAllAnimations();
+    [entry.cardView.layer removeAllAnimations];
     entry.cardView.frame = rect;
     entry.cardView.layer.cornerRadius = radius;
     [UIView animateWithDuration:0.26 delay:0
