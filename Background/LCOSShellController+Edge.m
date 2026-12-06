@@ -207,6 +207,8 @@
 
 - (void)updateInteractiveProgress {
     if (!self.taskState || !self.activeTask) return;
+    // 后台已经展示：卡片是截图，任何尾巴事件都不许再改活视图的尺寸和圆角。
+    if (self.isBackgroundVisible || self.launchingBackground) return;
     self.lastTaskIsBackground = self.dwellTimer != nil || self.dwellReached;
     // 跟手缩放：进度只由位移决定。以前 dwell 一到就整段 return，视图会先弹回
     // 1.0 再进后台，看起来像"按了没反应，然后突然跳一下"。
