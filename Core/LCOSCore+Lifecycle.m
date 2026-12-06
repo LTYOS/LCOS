@@ -9,26 +9,26 @@
 @end
 
 // 桌面在任务台上时仍然挂载（结构式层级），是宿主窗口里唯一全屏、属于 LCOS
-// 的视图。它一旦参与命中，应用的所有指点都会被它吃掉。所以挂起期间它在这里
-// 直接让路：hitTest 返回 nil，触摸继续交给下面的任务窗口。
-// 同时留一行探针：只有它真的和触摸重叠时才会被问到，也才需要这行日志。
+// 的视图。它一旦参与命中，应用的所有指点都会被它吃掉。
+//
+// 门禁只看事实、不看状态：_isLauncherVisible 可能被某条路径写回 YES（1.0.134
+// 的真机日志里就出现过），而"有没有任务真的显示在屏上"是视图自己说了算。
+// 只要有任何任务视图可见，桌面就让路，命中返回 nil。
 @interface LCOSLauncherContainerView : UIView
 @end
 
 @implementation LCOSLauncherContainerView
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
-    LCOSCore *core = [LCOSCore sharedInstance];
-    if (core.isLauncherVisible) return [super hitTest:point withEvent:event];
-    UIView *hit = [super hitTest:point withEvent:event];
-    if (hit) {
+    if ([LCOSCore sharedInstance].anyTaskViewOnScreen) {
         static NSUInteger LCOSDesktopHitLogs = 0;
         if (LCOSDesktopHitLogs < 40) {
             LCOSDesktopHitLogs += 1;
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
                 @"DESKTOP probe x=%.0f y=%.0f passed=1", point.x, point.y]];
         }
+        return nil;
     }
-    return nil;
+    return [super hitTest:point withEvent:event];
 }
 @end
 
@@ -40,6 +40,21 @@
 
 
 @implementation LCOSCore (Lifecycle)
+
+// 屏幕事实：有没有任何一个任务视图真的显示在屏上。只读视图属性，不读任何
+// 状态标记，所以它不会像 isLauncherVisible 那样被写错后一直错下去。
+- (BOOL)anyTaskViewOnScreen {
+    LCOSTaskRegistry *registry = [LCOSTaskRegistry shared];
+    NSMutableArray<UIView *> *tasks = [NSMutableArray array];
+    [tasks addObjectsFromArray:[registry runningTasksFromLCOS:YES] ?: @[]];
+    [tasks addObjectsFromArray:[registry runningTasksFromLCOS:NO] ?: @[]];
+    for (UIView *task in tasks) {
+        if (!task.window) continue;
+        if (task.hidden || task.alpha < 0.001) continue;
+        return YES;
+    }
+    return NO;
+}
 
 - (void)showLauncherImmediately {
     BOOL animations = UIView.areAnimationsEnabled;
@@ -119,6 +134,7 @@
         }
         [self setLauncherRoundedCorners:NO];
         self.isLauncherVisible = YES;
+        [[LCOSLogManager sharedManager] forceLog:@"LCOS Launcher: visible=1 reason=resume"];
         self.launcherSuspended = NO;
         self.launcherTransitionActive = NO;
         self.rightEdgeZone.hidden = YES;
@@ -266,6 +282,8 @@
     }
     
     self.isLauncherVisible = !self.dockTransitionActive;
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Launcher: visible=%d reason=mount dock=%d", self.isLauncherVisible ? 1 : 0, self.dockTransitionActive ? 1 : 0]];
     
     if (!self.launcherDismissGesture) {
         self.launcherDismissGesture = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleLauncherDismissGesture:)];
@@ -343,6 +361,7 @@
                 if (self.launcherView.isViewLoaded) self.launcherView.view.hidden = YES;
             }
             self.isLauncherVisible = NO;
+            [[LCOSLogManager sharedManager] forceLog:@"LCOS Launcher: visible=0 reason=launch-handoff"];
             self.launcherSuspended = YES;
             self.overlayLongPressGesture.enabled = NO;
             [[LCOSLogManager sharedManager] forceLog:@"LCOSCore: overlayLongPressGesture disabled (app owns touches)"];
@@ -369,6 +388,7 @@
         }
         
         self.isLauncherVisible = NO;
+        [[LCOSLogManager sharedManager] forceLog:@"LCOS Launcher: visible=0 reason=teardown"];
         self.launcherSuspended = NO;
         
         // 桌面销毁后画面交给 LiveContainer 自己：三指手势也归它，overlay 不再抢。

@@ -82,8 +82,10 @@
         if (LCOSRightEdgeTouchLogs < 60) {
             LCOSRightEdgeTouchLogs += 1;
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                @"HIT win=overlay x=%.0f y=%.0f w=%.0f h=%.0f",
-                point.x, point.y, self.bounds.size.width, self.bounds.size.height]];
+                @"HIT win=overlay x=%.0f y=%.0f w=%.0f h=%.0f launcher=%d task=%d",
+                point.x, point.y, self.bounds.size.width, self.bounds.size.height,
+                [LCOSCore sharedInstance].isLauncherVisible ? 1 : 0,
+                [LCOSCore sharedInstance].anyTaskViewOnScreen ? 1 : 0]];
         }
     }
     // 边缘触摸由独立的 LCOSEdgeWindow 接住（层级在系统弹窗之下），overlay 这里
