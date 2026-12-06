@@ -213,30 +213,31 @@
     // 跟手缩放：进度只由位移决定。以前 dwell 一到就整段 return，视图会先弹回
     // 1.0 再进后台，看起来像"按了没反应，然后突然跳一下"。
     CGFloat progress = MIN(1, MAX(0, self.travel / MAX(80, self.overlay.bounds.size.width * 0.42)));
-    // 缩到后台卡片的统一尺寸，和卡片落位一致；卡片始终不透明，只缩不淡。
-    CGFloat scale = 1 - (1 - LCOSSwitcherCardScale) * progress;
+    // 越拖越小：最远缩到默认后台卡片的 1/4（0.25 × 0.681 ≈ 0.17）。
+    CGFloat minScale = LCOSSwitcherCardScale * 0.25;
+    CGFloat scale = 1 - (1 - minScale) * progress;
     self.activeTask.transform = CGAffineTransformMakeScale(scale, scale);
     self.activeTask.alpha = 1;
-    // 视频里卡片就是应用本身缩小过去：layer 半径保持 sheetRadius，跟着 transform
-    // 一起缩，缩到 0.681 时视觉约 41。不要再除以缩放，否则会比视频明显更圆。
-    self.activeTask.layer.cornerRadius = [LCOSLayout value:@"sheetRadius"] * progress;
+    // 四个角先固定成后台卡片的弧度，再跟着缩放一起变小：
+    // layer 半径恒为 sheetRadius，视觉半径 = 60 × 当前缩放，缩到卡片位正好约 41。
+    self.activeTask.layer.cornerRadius = [LCOSLayout value:@"sheetRadius"];
+    self.activeTask.layer.cornerCurve = kCACornerCurveContinuous;
     self.activeTask.layer.masksToBounds = YES;
     self.navigationBar.transform = CGAffineTransformMakeScale(scale, scale);
 }
 
 - (void)finishTransitionHome:(BOOL)home cancelled:(BOOL)cancelled {
     if (home) {
-        // 先留一张离场画面：后面的淡出会把 alpha 打到 0，那时再截就是黑的。
-        if (self.activeTask) [LCOSBackgroundView captureSnapshotForTask:self.activeTask];
         if (!LCOSCore.sharedInstance.desktopInHostWindow) {
             // 退回模式：桌面藏在 overlay 里，任何淡出都会先露出 LiveContainer。
             [self returnHome];
             return;
         }
         // 结构式层级：桌面就在任务层下面，任务缩小、淡出时露出的是桌面。
-        // 这也是以后做"缩回桌面"动画的正确位置，不会露出宿主界面。
+        // 从当前缩放继续缩一点再淡出，不能先弹回 0.94 再淡（那会先放大一下）。
+        CGFloat currentScale = self.activeTask.transform.a;
         [UIView animateWithDuration:0.24 delay:0 options:UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionBeginFromCurrentState animations:^{
-            self.activeTask.transform = CGAffineTransformMakeScale(0.94, 0.94);
+            self.activeTask.transform = CGAffineTransformMakeScale(currentScale * 0.86, currentScale * 0.86);
             self.activeTask.alpha = 0;
             self.navigationBar.alpha = 0;
         } completion:^(BOOL finished) { [self returnHome]; }];
