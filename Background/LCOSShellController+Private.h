@@ -40,6 +40,9 @@
 @property (nonatomic, assign) CGFloat startX;
 @property (nonatomic, assign) CGFloat travel;
 @property (nonatomic, assign) BOOL standardGuest;
+/// 这一次 presentTask 来自后台卡片：任务几何已经在后台页开场前恢复好，
+/// 不能再走"冷启动 0.92 → 1.0"的出场动画，否则应用会被放大一下。
+@property (nonatomic, assign) BOOL returningFromSwitcher;
 @property (nonatomic, assign) CGPoint dwellPoint;
 @property (nonatomic, strong) NSMutableDictionary *taskState;
 /// "Home" 在 LCOS 里就是桌面：任务隐藏后必须重新挂回，否则落点是宿主原生界面。
