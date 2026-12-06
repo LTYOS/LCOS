@@ -511,7 +511,7 @@ static LCOSDeckSlot LCOSDeckSlotAt(CGFloat delta) {
         CGFloat direction = CGRectGetMidX(frame) >= tappedX ? 1.0 : -1.0;
         [UIView animateWithDuration:0.16 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
             other.center = CGPointMake(other.center.x + direction * 26.0, other.center.y);
-        }];
+        } completion:nil];
     }
 }
 
