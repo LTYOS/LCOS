@@ -1,7 +1,7 @@
 #pragma once
 #import <UIKit/UIKit.h>
 
-/// 后台卡片的统一缩放比例。所有卡片同一个尺寸，折叠时只改位置。
+/// 后台卡片的基础缩放比例（焦点卡）。4 张卡时其余卡片以它为准递进大小。
 extern CGFloat const LCOSSwitcherCardScale;
 
 typedef NSDictionary<NSString *, id> *LCOSCardInfo;
@@ -20,12 +20,18 @@ typedef NSDictionary<NSString *, id> *LCOSCardInfo;
 @property (nonatomic, assign, readonly) NSUInteger focusIndex;
 /// 从桌面进入：3 张、整排从左侧滑入；从应用进入：4 张、当前应用在右缘外。
 @property (nonatomic, assign) BOOL desktopEntry;
+/// 卡片回应用时，让导航条和卡片一起从卡片尺寸放大回原位（scale, duration）。
+@property (nonatomic, copy) void (^onActivationBarFollow)(CGFloat scale, NSTimeInterval duration);
 /// 后台页被展示的时刻（CACurrentMediaTime）。刚展示的一小段里拒绝输入：
 /// 那时落在页面上的只可能是"打开后台的那根手指"的尾巴。
 @property (nonatomic, assign) NSTimeInterval presentedAt;
 /// 进场中那张卡：setLiveTaskViews 先保持它在手势里的尺寸，
 /// 由 animateEntryForTask 从当前位置弹簧到卡片位。
 @property (nonatomic, weak) UIView *entryTask;
+/// 后台背景：任务宿主里的 SystemThinMaterialDark + 轻压暗。起手就装，
+/// 进后台复用同一层，取消或回桌面时移除。
++ (void)installBackdropInHost:(UIView *)host;
++ (void)removeBackdropFromHost:(UIView *)host;
 /// 卡片就是真实任务视图：按卡片矩形做 transform，不截图、不隐藏。
 - (void)setLiveTaskViews:(NSArray<UIView *> *)taskViews;
 - (void)setTransitionProgress:(CGFloat)progress;

@@ -2,6 +2,7 @@
 #import "LCOSLogManager.h"
 #import "LCOSLayout.h"
 #import <QuartzCore/QuartzCore.h>
+#import <objc/runtime.h>
 #import <math.h>
 
 CGFloat const LCOSSwitcherCardScale = 0.681;
@@ -10,8 +11,16 @@ CGFloat const LCOSSwitcherCardScale = 0.681;
 static const CGFloat kLCOSCardCenterY = 0.49;
 // d = -2 / -1 / 0 / +1 四个槽位的左边缘：0、10%、20%、68%。
 static const CGFloat kLCOSSlotRatios[4] = {0.00, 0.10, 0.20, 0.68};
+// 4 张卡时的水平微调：2 号左移 18（1 号图标正好贴住 2 号图标），
+// 3 号右移 18，4 号右移 36（2 倍）。只有 4 张卡时生效，3 张卡保持原槽位。
+static const CGFloat kLCOSSlotOffsets[4] = {0.0, -18.0, 18.0, 36.0};
+// 4 张卡时以焦点卡为准的高度增量：4 号上下各外扩 5（一个视觉导航条宽度），
+// 2 号比焦点小 10，1 号比焦点小 20。宽度按同一比例跟着变。
+static const CGFloat kLCOSSizeDeltas[4] = {-20.0, -10.0, 0.0, 10.0};
+// 卡片视觉半径：60 × 0.681 ≈ 41。卡片大小不同，按 scale 反算图层半径才能一样。
+static const CGFloat kLCOSCardVisualRadius = 41.0;
 static const CGFloat kLCOSLabelGap = 42.0;    // 30pt 标签 + 12pt 间距
-static const CGFloat kLCOSIconOnlyMinVisible = 40.0;
+static const CGFloat kLCOSLabelInset = 22.0;  // 标签左边缘相对卡片左边缘
 
 #pragma mark - 卡片上方的图标与名称
 
@@ -72,6 +81,8 @@ static const CGFloat kLCOSIconOnlyMinVisible = 40.0;
 @interface LCOSCardPlacement : NSObject
 @property (nonatomic, weak) UIView *task;
 @property (nonatomic, strong) UIView *shadow;
+/// 卡片上一层透明挡板：只吸触摸，没有任何手势，后台里手指落不到应用。
+@property (nonatomic, strong) UIView *shield;
 @property (nonatomic, strong) LCOSCardBadge *label;
 /// 卡片位（后台页坐标）与任务在父视图里的落位中心。
 @property (nonatomic, assign) CGRect cardRect;
@@ -99,8 +110,8 @@ static const CGFloat kLCOSIconOnlyMinVisible = 40.0;
 @property (nonatomic, assign) BOOL dragAxisUndecided;
 @property (nonatomic, assign) BOOL presentingTask;
 @property (nonatomic, weak) UIView *taskHost;
-@property (nonatomic, strong) UIVisualEffectView *backdrop;
-@property (nonatomic, strong) UIView *backdropDim;
+@property (nonatomic, strong) NSMutableArray<UIView *> *clearedRadiusViews;
+@property (nonatomic, strong) NSMutableArray<NSNumber *> *clearedRadiusValues;
 @property (nonatomic, strong) UILabel *emptyLabel;
 @property (nonatomic, weak) LCOSCardPlacement *draggedPlacement;
 @property (nonatomic, assign) CGPoint draggedBaseCenter;
@@ -110,6 +121,10 @@ static const CGFloat kLCOSIconOnlyMinVisible = 40.0;
 - (void)installBackdropForTasks:(NSArray<UIView *> *)tasks;
 - (LCOSCardBadge *)badgeForTask:(UIView *)task;
 - (void)layoutCards;
+- (CGFloat)cardLeftForDelta:(NSInteger)delta;
+- (CGFloat)cardHeightDeltaForDelta:(NSInteger)delta;
+- (void)clearAncestorRoundingForTasks:(NSArray<UIView *> *)tasks;
+- (void)restoreAncestorRounding;
 - (LCOSCardPlacement *)placementForTask:(UIView *)task;
 - (LCOSCardPlacement *)placementAtPoint:(CGPoint)point;
 - (void)applyCardRect:(CGRect)rect delta:(NSInteger)delta toPlacement:(LCOSCardPlacement *)placement;
@@ -167,24 +182,85 @@ static const CGFloat kLCOSIconOnlyMinVisible = 40.0;
     return host;
 }
 
-// 后台只有一层：任务宿主里的 SystemMaterialDark，所有卡片共享，overlay 保持透明。
+// 后台只有一层：任务宿主里的 SystemThinMaterialDark + 0.06 压暗。所有卡片共享，
+// overlay 保持透明。起手（armEdgeTransition）就装，进后台复用同一层，不再换层。
+static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
+
++ (void)installBackdropInHost:(UIView *)host {
+    if (!host) return;
+    NSArray<UIView *> *views = objc_getAssociatedObject(host, kLCOSBackdropKey);
+    if (![views isKindOfClass:NSArray.class] || views.count != 2) {
+        UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialDark]];
+        blur.userInteractionEnabled = NO;
+        blur.accessibilityElementsHidden = YES;
+        UIView *dim = [[UIView alloc] init];
+        dim.backgroundColor = [UIColor colorWithWhite:0 alpha:0.06];
+        dim.userInteractionEnabled = NO;
+        views = @[blur, dim];
+        objc_setAssociatedObject(host, kLCOSBackdropKey, views, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    UIView *blur = views.firstObject;
+    UIView *dim = views.lastObject;
+    for (UIView *view in views) {
+        view.frame = host.bounds;
+        view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    }
+    if (blur.superview != host) [host insertSubview:blur atIndex:0];
+    if (dim.superview != host) [host insertSubview:dim aboveSubview:blur];
+}
+
++ (void)removeBackdropFromHost:(UIView *)host {
+    if (!host) return;
+    NSArray<UIView *> *views = objc_getAssociatedObject(host, kLCOSBackdropKey);
+    if (![views isKindOfClass:NSArray.class]) return;
+    for (UIView *view in views) [view removeFromSuperview];
+}
+
 - (void)installBackdropForTasks:(NSArray<UIView *> *)tasks {
     UIView *host = [self commonHostForTasks:tasks];
     if (!host || host == self) host = nil;
     self.taskHost = host;
     if (!host) return;
-    UIVisualEffectView *backdrop = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterialDark]];
-    backdrop.frame = host.bounds;
-    backdrop.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    backdrop.userInteractionEnabled = NO;
-    [host insertSubview:backdrop atIndex:0];
-    UIView *dim = [[UIView alloc] initWithFrame:host.bounds];
-    dim.backgroundColor = [UIColor colorWithWhite:0 alpha:0.12];
-    dim.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    dim.userInteractionEnabled = NO;
-    [host insertSubview:dim aboveSubview:backdrop];
-    self.backdrop = backdrop;
-    self.backdropDim = dim;
+    [LCOSBackgroundView installBackdropInHost:host];
+}
+
+// 卡片视觉半径 = kLCOSCardVisualRadius，所以图层半径要按 scale 反算：
+// 任务 440 宽还是 404 宽，落到卡片上看到的是同一条弧。
+- (CGFloat)cardRadiusForScale:(CGFloat)scale {
+    if (scale < 0.02) return kLCOSCardVisualRadius;
+    return kLCOSCardVisualRadius / scale;
+}
+
+// 宿主给任务父链加过 10pt 圆角（DecoratedAppSceneViewController），
+// 卡片里再切一刀就是"弧度不一样"。后台期间临时清零，收尾恢复。
+- (void)clearAncestorRoundingForTasks:(NSArray<UIView *> *)tasks {
+    [self restoreAncestorRounding];
+    self.clearedRadiusViews = [NSMutableArray array];
+    self.clearedRadiusValues = [NSMutableArray array];
+    for (UIView *task in tasks) {
+        for (UIView *view = task.superview; view && view != self && view.window;
+             view = view.superview) {
+            if (view != task && !CGRectIsEmpty(view.bounds) &&
+                view.layer.cornerRadius > 0.5 && view.layer.masksToBounds) {
+                if (![self.clearedRadiusViews containsObject:view]) {
+                    [self.clearedRadiusViews addObject:view];
+                    [self.clearedRadiusValues addObject:@(view.layer.cornerRadius)];
+                    view.layer.cornerRadius = 0;
+                }
+            }
+            if (view == view.window) break;
+        }
+    }
+}
+
+- (void)restoreAncestorRounding {
+    for (NSUInteger index = 0; index < self.clearedRadiusViews.count; index++) {
+        UIView *view = self.clearedRadiusViews[index];
+        NSNumber *value = index < self.clearedRadiusValues.count ? self.clearedRadiusValues[index] : nil;
+        if (view && value) view.layer.cornerRadius = value.doubleValue;
+    }
+    [self.clearedRadiusViews removeAllObjects];
+    [self.clearedRadiusValues removeAllObjects];
 }
 
 #pragma mark - 卡片装配
@@ -205,6 +281,7 @@ static const CGFloat kLCOSIconOnlyMinVisible = 40.0;
         self.focusIndex = self.taskViews.count > 1 ? self.taskViews.count - 2 : 0;
     }
     [self installBackdropForTasks:validTasks];
+    [self clearAncestorRoundingForTasks:validTasks];
     BOOL siblingLabels = (self.taskHost != nil);
     for (UIView *task in validTasks) {
         if (task.superview != self.taskHost) { siblingLabels = NO; break; }
@@ -229,6 +306,13 @@ static const CGFloat kLCOSIconOnlyMinVisible = 40.0;
         // 插在最前面：zPosition 决定绘制顺序，同时不改变宿主 subviews.lastObject 的语义。
         [task.superview insertSubview:shadow atIndex:0];
         placement.shadow = shadow;
+
+        UIView *shield = [[UIView alloc] initWithFrame:CGRectZero];
+        shield.backgroundColor = UIColor.clearColor;
+        // 只吸触摸、不带任何手势：就算 overlay 让路，手指也落不到应用上。
+        shield.userInteractionEnabled = YES;
+        [task.superview insertSubview:shield atIndex:0];
+        placement.shield = shield;
 
         LCOSCardBadge *badge = [self badgeForTask:task];
         if (badge) {
@@ -285,30 +369,49 @@ static const CGFloat kLCOSIconOnlyMinVisible = 40.0;
 #pragma mark - 折叠槽位
 
 // 槽位只跟"相对焦点的序号"有关：-2 贴左边、-1 露出一条、0 居中偏右、+1 大半个在屏幕外。
-- (CGFloat)slotXForDelta:(NSInteger)delta {
+- (CGFloat)cardLeftForDelta:(NSInteger)delta {
     CGFloat width = self.bounds.size.width;
     if (delta <= -3) return -width;
     if (delta >= 2) return width * 2.0;
-    return kLCOSSlotRatios[delta + 2] * width;
+    CGFloat left = kLCOSSlotRatios[delta + 2] * width;
+    // 4 张卡：2 号左移 18（1 号图标贴住 2 号图标），3 号右移 18，4 号右移 36。
+    if (self.placements.count >= 4) {
+        left += kLCOSSlotOffsets[delta + 2];
+        // 翻到最上面那张（右边再没有卡）时焦点卡居中：4 张变 3 张的那一帧。
+        if (delta == 0 && (NSInteger)self.focusIndex + 1 >= (NSInteger)self.placements.count) {
+            left = (width - [self cardWidth]) / 2.0;
+        }
+    }
+    return left;
 }
 
+- (CGFloat)cardHeightDeltaForDelta:(NSInteger)delta {
+    if (self.placements.count < 4) return 0;
+    if (delta <= -3 || delta >= 2) return 0;
+    return kLCOSSizeDeltas[delta + 2];
+}
+
+// 以焦点卡为准递进大小：4 号最高、1 号最小，垂直中心不动，只上下外扩/内收。
 - (CGRect)cardRectForDelta:(NSInteger)delta {
     CGFloat width = self.bounds.size.width;
-    CGFloat cardWidth = [self cardWidth];
-    CGFloat cardHeight = [self cardHeight];
+    CGFloat baseWidth = [self cardWidth];
+    CGFloat baseHeight = [self cardHeight];
+    if (width < 1 || baseHeight < 1) return CGRectZero;
+    CGFloat height = MAX(80.0, baseHeight + [self cardHeightDeltaForDelta:delta]);
+    CGFloat cardWidth = baseWidth * (height / baseHeight);
     CGFloat x;
     if (self.placements.count == 1) x = (width - cardWidth) / 2.0;
-    else x = [self slotXForDelta:delta];
+    else x = [self cardLeftForDelta:delta];
     x += self.deckShiftX;
-    CGFloat y = self.bounds.size.height * kLCOSCardCenterY - cardHeight / 2.0;
-    return CGRectMake(x, y, cardWidth, cardHeight);
+    CGFloat y = self.bounds.size.height * kLCOSCardCenterY - height / 2.0;
+    return CGRectMake(x, y, cardWidth, height);
 }
 
 - (CGFloat)visibleWidthForDelta:(NSInteger)delta rect:(CGRect)rect {
     CGFloat width = self.bounds.size.width;
     CGFloat left = MAX(CGRectGetMinX(rect), 0);
     CGFloat right = width;
-    if (delta < 1) right = MIN(right, [self slotXForDelta:delta + 1] + self.deckShiftX);
+    if (delta < 1) right = MIN(right, [self cardLeftForDelta:delta + 1] + self.deckShiftX);
     if (delta <= -3) right = MIN(right, 0);
     return MAX(0, right - left);
 }
@@ -343,13 +446,16 @@ static const CGFloat kLCOSIconOnlyMinVisible = 40.0;
         if (!placement.task.superview) continue;
         if (placement.task == self.entryTask) {
             // 进场中：保持在手势里的尺寸，等 animateEntryForTask 弹簧到卡片位。
+            placement.task.userInteractionEnabled = NO;
             if (placement.label) placement.label.alpha = 0;
             continue;
         }
         [self applyCardRect:rect delta:delta toPlacement:placement];
         CGFloat visible = [self visibleWidthForDelta:delta rect:rect];
         if (placement.label) {
-            placement.label.alpha = (visible >= kLCOSIconOnlyMinVisible && self.transitionProgress > 0) ? 1.0 : 0.0;
+            // 标签排在整排卡片之上，不再靠"露出的宽度"决定生死：只要这张卡还有
+            // 一截在屏幕上就显示，缩到 1/4 的跟手过程里也一直看得见。
+            placement.label.alpha = (visible > 1.0 && self.transitionProgress > 0) ? 1.0 : 0.0;
         }
     }
 }
@@ -362,14 +468,24 @@ static const CGFloat kLCOSIconOnlyMinVisible = 40.0;
     CGFloat scale = rect.size.width / source.width;
     CGPoint screenCenter = CGPointMake(CGRectGetMidX(rect), CGRectGetMidY(rect));
     CGPoint center = [self convertPoint:screenCenter toView:task.superview];
-    CGFloat radius = [LCOSLayout value:@"sheetRadius"];
+    CGFloat radius = [self cardRadiusForScale:scale];
     task.transform = CGAffineTransformMakeScale(scale, scale);
     task.center = center;
     task.layer.cornerRadius = radius;
     task.layer.cornerCurve = kCACornerCurveContinuous;
     task.layer.masksToBounds = YES;
     task.layer.zPosition = 30 + (CGFloat)delta;
+    // 后台里卡片就是应用本身：每次布局都重申一次只读，不让别处的修复闭包改回来。
+    task.userInteractionEnabled = NO;
     placement.baseCenter = center;
+
+    UIView *shield = placement.shield;
+    if (shield.superview) {
+        shield.bounds = CGRectMake(0, 0, source.width, source.height);
+        shield.center = center;
+        shield.transform = task.transform;
+        shield.layer.zPosition = 30 + (CGFloat)delta + 0.25;
+    }
 
     UIView *shadow = placement.shadow;
     if (shadow.superview) {
@@ -385,12 +501,16 @@ static const CGFloat kLCOSIconOnlyMinVisible = 40.0;
     LCOSCardBadge *label = placement.label;
     if (label) {
         label.showsName = (delta == 0);
-        [label layoutForWidth:rect.size.width - 8.0];
-        CGPoint origin = [self convertPoint:CGPointMake(rect.origin.x + 4.0, rect.origin.y - kLCOSLabelGap) toView:label.superview];
-        label.frame = CGRectMake(origin.x, origin.y, label.showsName ? MAX(60, rect.size.width - 8.0) : 26.0, 30);
+        CGFloat labelWidth = MAX(60.0, rect.size.width - kLCOSLabelInset - 8.0);
+        [label layoutForWidth:labelWidth];
+        CGPoint origin = [self convertPoint:CGPointMake(rect.origin.x + kLCOSLabelInset,
+                                                       rect.origin.y - kLCOSLabelGap)
+                                    toView:label.superview];
+        label.frame = CGRectMake(origin.x, origin.y, label.showsName ? labelWidth : 26.0, 30);
         [label layoutForWidth:label.frame.size.width];
-        // 标签在卡片图层下面：上滑时卡片盖住它，正常时它露在卡片上方。
-        label.layer.zPosition = 30 + (CGFloat)delta - 0.5;
+        // 标签排在整排卡片之上：卡片互相压住时图标仍然连成一行；
+        // 手指拎起某张卡时由 handlePan 把那一张的标签收掉，卡片盖住画面。
+        label.layer.zPosition = 1000 + (CGFloat)delta;
     }
 }
 
@@ -404,6 +524,7 @@ static const CGFloat kLCOSIconOnlyMinVisible = 40.0;
 - (void)teardownPlacements {
     for (LCOSCardPlacement *placement in self.placements) {
         [placement.shadow removeFromSuperview];
+        [placement.shield removeFromSuperview];
         [placement.label removeFromSuperview];
         UIView *task = placement.task;
         if (task.superview) {
@@ -419,10 +540,8 @@ static const CGFloat kLCOSIconOnlyMinVisible = 40.0;
         }
     }
     [self.placements removeAllObjects];
-    [self.backdrop removeFromSuperview];
-    [self.backdropDim removeFromSuperview];
-    self.backdrop = nil;
-    self.backdropDim = nil;
+    [LCOSBackgroundView removeBackdropFromHost:self.taskHost];
+    [self restoreAncestorRounding];
     self.taskHost = nil;
 }
 
@@ -467,11 +586,13 @@ static const CGFloat kLCOSIconOnlyMinVisible = 40.0;
     placement.shadow.bounds = CGRectMake(0, 0, source.width, source.height);
     placement.shadow.center = [self convertPoint:CGPointMake(CGRectGetMidX(rect), CGRectGetMidY(rect)) toView:task.superview];
     placement.shadow.transform = task.transform;
-    // 先固定四个角的弧度，再从手势里的尺寸弹簧回卡片位。
+    // 先固定四个角的弧度，再从手势里的尺寸弹簧回卡片位；
+    // 收尾半径按目标 scale 反算：任务 440 宽还是 404 宽，视觉上都是同一条弧。
     task.layer.cornerRadius = [LCOSLayout value:@"sheetRadius"];
     task.layer.cornerCurve = kCACornerCurveContinuous;
     task.layer.masksToBounds = YES;
     task.layer.zPosition = 60;
+    CGFloat targetRadius = [self cardRadiusForScale:scale];
     __weak typeof(self) weakSelf = self;
     [UIView animateWithDuration:0.55 delay:0
          usingSpringWithDamping:0.82 initialSpringVelocity:0.0
@@ -479,6 +600,7 @@ static const CGFloat kLCOSIconOnlyMinVisible = 40.0;
                       animations:^{
         task.transform = CGAffineTransformMakeScale(scale, scale);
         task.center = center;
+        task.layer.cornerRadius = targetRadius;
         placement.shadow.transform = task.transform;
         placement.shadow.center = center;
     } completion:^(BOOL finished) {
@@ -535,6 +657,14 @@ static const CGFloat kLCOSIconOnlyMinVisible = 40.0;
     if (!self.onActivateTask || !self.onActivateTask(task)) return;
     [self prepareForTaskActivation];
     [self restoreOtherCardsForActivation:placement];
+    // 这一张的标签在卡片放大时留在原地会浮在半空，一并收掉。
+    [UIView animateWithDuration:0.15 animations:^{ placement.label.alpha = 0; }];
+    // 导航条跟着卡片一起进场：从卡片尺寸放大回原位，比卡片早 0.02 秒到位，
+    // 之后由 shell 让它停 1.5 秒再淡出。
+    CGFloat cardScale = placement.cardRect.size.width / MAX(1.0, task.bounds.size.width);
+    if (self.onActivationBarFollow) {
+        self.onActivationBarFollow(MAX(0.05, MIN(1.0, cardScale)), 0.28);
+    }
     CGPoint center = [self convertPoint:CGPointMake(CGRectGetMidX(self.bounds), CGRectGetMidY(self.bounds)) toView:task.superview];
     [[LCOSLogManager sharedManager] forceLog:@"LCOS Switcher: activate task (live view -> fullscreen)"];
     __weak typeof(self) weakSelf = self;
@@ -571,8 +701,8 @@ static const CGFloat kLCOSIconOnlyMinVisible = 40.0;
 - (void)settleDeckWithTranslation:(CGPoint)translation velocity:(CGPoint)velocity {
     NSInteger count = (NSInteger)self.placements.count;
     NSInteger target = (NSInteger)self.focusIndex;
-    // 一半卡位 = 顶卡从 +1 槽滑到焦点槽距离的一半。
-    CGFloat threshold = (kLCOSSlotRatios[3] - kLCOSSlotRatios[2]) * self.bounds.size.width * 0.5;
+    // 一半卡位 = 顶卡从 +1 槽滑到焦点槽距离的一半（含 4 张卡时的水平微调）。
+    CGFloat threshold = ([self cardLeftForDelta:1] - [self cardLeftForDelta:0]) * 0.5;
     if (translation.x <= -threshold || (velocity.x <= -700 && translation.x < -20)) {
         if ((NSInteger)self.focusIndex + 1 < count) target = (NSInteger)self.focusIndex + 1;
     } else if (translation.x >= threshold || (velocity.x >= 700 && translation.x > 20)) {
@@ -612,6 +742,8 @@ static const CGFloat kLCOSIconOnlyMinVisible = 40.0;
             if (!placement) return;
             self.draggedPlacement = placement;
             self.draggedBaseCenter = placement.baseCenter;
+            // 拎起卡片：这一张的图标与名称立刻收起，卡片上滑不会压在画面里。
+            placement.label.hidden = YES;
         }
     }
     if (self.deckDragging) {
@@ -634,7 +766,7 @@ static const CGFloat kLCOSIconOnlyMinVisible = 40.0;
         CGFloat travel = MIN(0, translation.y);
         task.center = CGPointMake(self.draggedBaseCenter.x, self.draggedBaseCenter.y + travel);
         placement.shadow.center = task.center;
-        // 卡片往上走会盖住自己的标签（标签在卡片图层下面）。
+        // 这张卡的标签在拎起时已经收起：卡片上滑不会把图标和名称压在画面里。
     } else if (gesture.state == UIGestureRecognizerStateEnded || gesture.state == UIGestureRecognizerStateCancelled) {
         self.draggedPlacement = nil;
         BOOL remove = gesture.state == UIGestureRecognizerStateEnded &&
@@ -649,6 +781,7 @@ static const CGFloat kLCOSIconOnlyMinVisible = 40.0;
                 if (self.onCloseTask && self.onCloseTask(task)) return;
                 task.alpha = 1;
                 placement.shadow.alpha = 1;
+                placement.label.hidden = NO;
                 [self layoutCards];
             }];
             return;
@@ -656,6 +789,9 @@ static const CGFloat kLCOSIconOnlyMinVisible = 40.0;
         [UIView animateWithDuration:0.25 animations:^{
             task.center = self.draggedBaseCenter;
             placement.shadow.center = self.draggedBaseCenter;
+        } completion:^(BOOL finished) {
+            placement.label.hidden = NO;
+            [self layoutCards];
         }];
     }
 }

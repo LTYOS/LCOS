@@ -138,7 +138,12 @@
     // discoverable without hunting for the edge. Native-launched tasks get the
     // same bar: without it their right edge silently belongs to the app.
     [LCOSCore.sharedInstance refreshInteractionState];
-    [self flashNavigationBar];
+    if (self.returningFromSwitcher) {
+        // 条已经跟着卡片一起放大到位：进场后再停 1.5 秒淡出，不重播点亮动画。
+        [[LCOSCore sharedInstance] holdEdgeBarFor:1.5];
+    } else {
+        [self flashNavigationBar];
+    }
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: task active", self.name]];
     // 交付确认：LCOS 只写过 task 自己，父链（宿主的多任务容器）从没人验证过。
     // 延后一帧读一次真实视图状态，不对就修，并留下判据日志。
@@ -154,6 +159,8 @@
             live.userInteractionEnabled ? 1 : 0, live.hidden ? 1 : 0, live.alpha,
             live.window ? NSStringFromClass(live.window.class) : @"nil",
             host ? (host.userInteractionEnabled ? 1 : 0) : -1]];
+        // 后台已经接管：这里只读状态，绝不把交互改回来，否则卡片又能操作应用。
+        if (self.isBackgroundVisible) return;
         BOOL repaired = NO;
         if (live.hidden) { live.hidden = NO; repaired = YES; }
         if (live.alpha < 0.001) { live.alpha = 1; repaired = YES; }
@@ -274,7 +281,14 @@
     self.navigationBar.transform = CGAffineTransformIdentity;
     // 这里不再碰 alpha：条的亮与淡只由 LCOSCore 的 flashEdgeBar / fadeEdgeBar 管。
     // 以前清零，后台点卡片回应用时条刚被 presentTask 点亮就被抹掉，要等下一次事件才出现。
+    // 背景层只在"起手 → 进后台"这段存在：取消、回桌面、退出后台一律撤掉。
+    if (!self.isBackgroundVisible) [self clearEdgeBackdrop];
     [self updateNavigation];
+}
+
+- (void)clearEdgeBackdrop {
+    [LCOSBackgroundView removeBackdropFromHost:self.edgeBackdropHost];
+    self.edgeBackdropHost = nil;
 }
 
 - (void)scheduleDwellAtPoint:(CGPoint)point {
@@ -348,7 +362,11 @@
         if (app.icon) info[@"icon"] = app.icon;
         return info.count > 0 ? [info copy] : nil;
     };
-    // 后台页整页透明：背景由任务宿主里的 SystemMaterialDark 负责，卡片是活视图。
+    // 卡片回应用：条和卡片一起放大进场，进场后停 1.5 秒再淡出。
+    self.switcher.onActivationBarFollow = ^(CGFloat scale, NSTimeInterval duration) {
+        [[LCOSCore sharedInstance] followEdgeBarFromScale:scale duration:duration];
+    };
+    // 后台页整页透明：背景由任务宿主里的 SystemThinMaterialDark 负责，卡片是活视图。
     self.switcher.backgroundColor = UIColor.clearColor;
     // The desktop is never re-parented. It stays inside its container and the
     // layer contract puts it below the switcher and the chrome.
@@ -408,6 +426,8 @@
     self.activeTask = nil;
     self.hasActiveTask = NO;
     [self resetTransition];
+    // 后台页没有导航条：卡片一到位就把条收掉，不再等下一次刷新。
+    [[LCOSCore sharedInstance] hideEdgeBarForBackground];
     // 这次手势已经出了结果（进了后台）。抬手时只收尾，不能再判成一次"后台右滑"。
     self.edgeGestureConsumed = YES;
     [LCOSCore.sharedInstance layoutSystemLayers];

@@ -19,6 +19,10 @@
 @property (nonatomic, strong) UIView *taskStage;
 @property (nonatomic, weak) UIView *activeTask;
 @property (nonatomic, strong) LCOSBackgroundView *switcher;
+/// 这次手势起手时装上背景层的那个任务宿主；取消或退出后台时从这里撤掉。
+@property (nonatomic, weak) UIView *edgeBackdropHost;
+/// 撤掉背景层（取消、回桌面、退出后台）。
+- (void)clearEdgeBackdrop;
 @property (nonatomic, strong) NSMutableArray<UIVisualEffectView *> *hostBlurViews;
 @property (nonatomic, strong) NSTimer *dwellTimer;
 @property (nonatomic, assign) BOOL transitionActive;
