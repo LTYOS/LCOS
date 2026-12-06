@@ -92,9 +92,23 @@
     }
     if (fromLCOS) self.activeLCOSTask = view;
     else self.activeNativeTask = view;
+    // 最近使用顺序：每次激活都把记录移到末尾，后台卡片因此能区分"当前应用"
+    // 和"上一个应用"。注册顺序只代表启动顺序，不能当使用顺序用。
+    [self touchRecencyForTask:view];
     for (UIView *other in [self runningTasksFromLCOS:fromLCOS]) {
         if (other != view) { other.hidden = YES; other.alpha = 0; }
     }
+}
+
+- (void)touchRecencyForTask:(UIView *)view {
+    LCOSTaskRecord *record = [self recordForTask:view];
+    if (!record) return;
+    [self.records removeObject:record];
+    [self.records addObject:record];
+}
+
+- (NSArray<UIView *> *)tasksByRecencyFromLCOS:(BOOL)fromLCOS {
+    return [self runningTasksFromLCOS:fromLCOS];
 }
 
 - (BOOL)hasRunningTaskWithUUID:(NSString *)uuid {

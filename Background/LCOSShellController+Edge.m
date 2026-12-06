@@ -12,6 +12,7 @@
 #import "LCOSCore.h"
 #import "LCOSCore+Private.h"
 #import "LCOSTaskRegistry.h"
+#import "LCOSLayout.h"
 #import <QuartzCore/QuartzCore.h>
 #import <math.h>
 
@@ -107,14 +108,15 @@
             return;
         }
         if (!self.transitionActive) {
-            // 8pt、且方向偏左才算一次手势。轻点、抖动、竖向滚动都留在应用手里。
-            BOOL leftward = translation.x <= -8.0 &&
-                fabs(translation.y) <= fabs(translation.x) * 0.5;
+            // 方向必须偏左（竖向滚动、轻点都留在应用手里），但距离不再卡 8pt：
+            // 手指一动，应用就开始跟着缩，不必先"空走"一段。
+            BOOL leftward = translation.x <= -2.0 &&
+                fabs(translation.y) <= fabs(translation.x) * 0.6;
             if (!leftward) return;
             [self armEdgeTransition];
             if (!self.transitionActive) return;
         }
-        if (translation.x >= -6 || fabs(translation.y) > fabs(translation.x) * 2.0) {
+        if (translation.x >= -1 || fabs(translation.y) > fabs(translation.x) * 2.0) {
             self.travel = 0;
             [self cancelDwell];
             self.dwellReached = NO;
@@ -206,18 +208,17 @@
 - (void)updateInteractiveProgress {
     if (!self.taskState || !self.activeTask) return;
     self.lastTaskIsBackground = self.dwellTimer != nil || self.dwellReached;
-    // A dwell is a card transition, not a home transition. Do not run the
-    // home scale/alpha path and then apply another card scale on top.
-    if (self.lastTaskIsBackground) {
-        self.navigationBar.transform = CGAffineTransformIdentity;
-        return;
-    }
+    // 跟手缩放：进度只由位移决定。以前 dwell 一到就整段 return，视图会先弹回
+    // 1.0 再进后台，看起来像"按了没反应，然后突然跳一下"。
     CGFloat progress = MIN(1, MAX(0, self.travel / MAX(80, self.overlay.bounds.size.width * 0.42)));
-    self.activeTask.transform = CGAffineTransformMakeScale(1 - 0.22 * progress, 1 - 0.22 * progress);
-    self.activeTask.alpha = 1 - 0.65 * progress;
-    self.activeTask.layer.cornerRadius = 60 * progress;
+    CGFloat scale = 1 - 0.28 * progress;
+    self.activeTask.transform = CGAffineTransformMakeScale(scale, scale);
+    self.activeTask.alpha = 1 - 0.55 * progress;
+    // 圆角必须除以当前缩放：layer 的半径会跟着 transform 一起被缩放。不除回来，
+    // 桌面上是 60、拖动中变成 46.8、进后台再跳回 60 —— 三个值来自同一段动画。
+    self.activeTask.layer.cornerRadius = ([LCOSLayout value:@"sheetRadius"] * progress) / MAX(0.01, scale);
     self.activeTask.layer.masksToBounds = YES;
-    self.navigationBar.transform = CGAffineTransformMakeScale(1 - 0.22 * progress, 1 - 0.22 * progress);
+    self.navigationBar.transform = CGAffineTransformMakeScale(scale, scale);
 }
 
 - (void)finishTransitionHome:(BOOL)home cancelled:(BOOL)cancelled {

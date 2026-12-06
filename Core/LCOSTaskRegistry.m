@@ -4,6 +4,7 @@
 #import "LCOSVirtualWindowCoordinator.h"
 #import "LCOSLaunchCoordinator.h"
 #import "LCOSDataStore.h"
+#import "LCOSAppModel.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
 
@@ -14,6 +15,9 @@ static void (*orig_appDidExit)(id, SEL, id);
 static void LCOSAddRunningApp(id self, SEL _cmd, NSString *name, NSString *uuid, UIView *view);
 static void LCOSRemoveRunningApp(id self, SEL _cmd, NSString *uuid);
 static void LCOSAppDidExit(id self, SEL _cmd, id scene);
+static NSMutableDictionary<NSString *, LCOSAppModel *> *LCOSSwitcherAppIndex;
+static BOOL LCOSSwitcherAppIndexLoaded = NO;
+
 static void (*orig_appDidInitialize)(id, SEL, id, NSError *);
 static void (*orig_presenterReady)(id, SEL);
 static void LCOSAppDidInitialize(id self, SEL _cmd, id scene, NSError *error);
@@ -364,6 +368,34 @@ static void LCOSPresenterReady(id self, SEL _cmd) {
 
 - (NSValue *)pendingKeyForTask:(UIView *)view {
     return [NSValue valueWithNonretainedObject:view];
+}
+
+// 后台卡片左上角的图标和名称：dataUUID 就是 LCAppInfo 的 containerFolderName。
+// 列表枚举会实例化每个 LCAppInfo 并取图标，放在主线程一次完成并缓存；后台卡片
+// 先出场，0.35 秒后再补图标名称，避免打开后台的那一下卡住。
+- (LCOSAppModel *)appModelForTask:(UIView *)view {
+    LCOSTaskRecord *record = [self recordForTask:view];
+    NSString *uuid = record.uuid;
+    if (!uuid.length) return nil;
+    NSDictionary *snapshot = nil;
+    @synchronized (self.class) { snapshot = LCOSSwitcherAppIndex; }
+    return snapshot[uuid];
+}
+
+- (void)prepareAppIndex {
+    @synchronized (self.class) {
+        if (LCOSSwitcherAppIndexLoaded) return;
+        LCOSSwitcherAppIndexLoaded = YES;
+        CFAbsoluteTime started = CFAbsoluteTimeGetCurrent();
+        NSMutableDictionary *built = [NSMutableDictionary dictionary];
+        for (LCOSAppModel *model in [LCOSAppModel allInstalledApps]) {
+            if (model.containerFolderName.length) built[model.containerFolderName] = model;
+        }
+        LCOSSwitcherAppIndex = built;
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Switcher: app index built count=%lu cost=%.0fms",
+            (unsigned long)built.count, (CFAbsoluteTimeGetCurrent() - started) * 1000.0]];
+    }
 }
 
 
