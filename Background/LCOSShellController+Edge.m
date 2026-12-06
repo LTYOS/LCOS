@@ -211,12 +211,13 @@
     // 跟手缩放：进度只由位移决定。以前 dwell 一到就整段 return，视图会先弹回
     // 1.0 再进后台，看起来像"按了没反应，然后突然跳一下"。
     CGFloat progress = MIN(1, MAX(0, self.travel / MAX(80, self.overlay.bounds.size.width * 0.42)));
-    CGFloat scale = 1 - 0.28 * progress;
+    // 缩到后台卡片的统一尺寸，和卡片落位一致；卡片始终不透明，只缩不淡。
+    CGFloat scale = 1 - (1 - LCOSSwitcherCardScale) * progress;
     self.activeTask.transform = CGAffineTransformMakeScale(scale, scale);
-    self.activeTask.alpha = 1 - 0.55 * progress;
-    // 圆角必须除以当前缩放：layer 的半径会跟着 transform 一起被缩放。不除回来，
-    // 桌面上是 60、拖动中变成 46.8、进后台再跳回 60 —— 三个值来自同一段动画。
-    self.activeTask.layer.cornerRadius = ([LCOSLayout value:@"sheetRadius"] * progress) / MAX(0.01, scale);
+    self.activeTask.alpha = 1;
+    // 视频里卡片就是应用本身缩小过去：layer 半径保持 sheetRadius，跟着 transform
+    // 一起缩，缩到 0.681 时视觉约 41。不要再除以缩放，否则会比视频明显更圆。
+    self.activeTask.layer.cornerRadius = [LCOSLayout value:@"sheetRadius"] * progress;
     self.activeTask.layer.masksToBounds = YES;
     self.navigationBar.transform = CGAffineTransformMakeScale(scale, scale);
 }
