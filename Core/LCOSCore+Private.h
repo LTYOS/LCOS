@@ -33,6 +33,7 @@ typedef NS_ENUM(NSInteger, LCOSNavigationMode) {
 - (UIView *)edgeContainerView;
 - (void)setEdgeChromeTransform:(CGAffineTransform)transform;
 - (BOOL)edgeSurfaceEnabled;
+- (BOOL)edgeBarVisible;
 - (CGRect)edgeStripRectInWindow:(UIWindow *)window;
 - (void)refreshEdgeSurface;
 - (void)flashEdgeBar;
