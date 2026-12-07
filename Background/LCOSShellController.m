@@ -138,12 +138,8 @@
     // discoverable without hunting for the edge. Native-launched tasks get the
     // same bar: without it their right edge silently belongs to the app.
     [LCOSCore.sharedInstance refreshInteractionState];
-    if (self.returningFromSwitcher) {
-        // 条已经跟着卡片一起放大到位：进场后再停 1.5 秒淡出，不重播点亮动画。
-        [[LCOSCore sharedInstance] holdEdgeBarFor:1.5];
-    } else {
-        [self flashNavigationBar];
-    }
+    // 打开应用和从卡片回应用走同一套：条淡入，停 1.5 秒再淡出。
+    [[LCOSCore sharedInstance] fadeInEdgeBarThenHold:1.5];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: task active", self.name]];
     // 交付确认：LCOS 只写过 task 自己，父链（宿主的多任务容器）从没人验证过。
     // 延后一帧读一次真实视图状态，不对就修，并留下判据日志。
@@ -278,7 +274,8 @@
     self.transitionArmedAt = 0;
     self.travel = 0;
     [self cancelDwell];
-    self.navigationBar.transform = CGAffineTransformIdentity;
+    // 进后台时条要保持手势里的缩放，才能跟着卡片缩进卡片位；其余路径才归一。
+    if (!self.isBackgroundVisible) self.navigationBar.transform = CGAffineTransformIdentity;
     // 这里不再碰 alpha：条的亮与淡只由 LCOSCore 的 flashEdgeBar / fadeEdgeBar 管。
     // 以前清零，后台点卡片回应用时条刚被 presentTask 点亮就被抹掉，要等下一次事件才出现。
     // 背景层只在"起手 → 进后台"这段存在：取消、回桌面、退出后台一律撤掉。
@@ -331,6 +328,8 @@
         return;
     }
     self.isBackgroundVisible = YES;
+    // 条要跟着卡片缩进卡片位再淡出：这段里边缘刷新别提前把它按成 0。
+    [LCOSCore sharedInstance].edgeBarRetractPending = YES;
     // 桌面进入后台时 activeTask 还留着"上次返回桌面"的那一个，它并不在舞台上；
     // 只有应用真的在前台才算"应用进入"，否则 3 张卡会被当成 4 张、焦点也错位。
     UIView *presentedTask = desktopEntry ? nil : self.activeTask;
@@ -361,10 +360,6 @@
         if (app.displayName.length) info[@"name"] = app.displayName;
         if (app.icon) info[@"icon"] = app.icon;
         return info.count > 0 ? [info copy] : nil;
-    };
-    // 卡片回应用：条和卡片一起放大进场，进场后停 1.5 秒再淡出。
-    self.switcher.onActivationBarFollow = ^(CGFloat scale, NSTimeInterval duration) {
-        [[LCOSCore sharedInstance] followEdgeBarFromScale:scale duration:duration];
     };
     // 后台页整页透明：背景由任务宿主里的 SystemThinMaterialDark 负责，卡片是活视图。
     self.switcher.backgroundColor = UIColor.clearColor;
@@ -426,8 +421,8 @@
     self.activeTask = nil;
     self.hasActiveTask = NO;
     [self resetTransition];
-    // 后台页没有导航条：卡片一到位就把条收掉，不再等下一次刷新。
-    [[LCOSCore sharedInstance] hideEdgeBarForBackground];
+    // 条跟着卡片缩到卡片位，再淡出；后台页稳定后不会再有条。
+    [[LCOSCore sharedInstance] retractEdgeBarToScale:[self.switcher focusCardScale]];
     // 这次手势已经出了结果（进了后台）。抬手时只收尾，不能再判成一次"后台右滑"。
     self.edgeGestureConsumed = YES;
     [LCOSCore.sharedInstance layoutSystemLayers];

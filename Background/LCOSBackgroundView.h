@@ -20,8 +20,8 @@ typedef NSDictionary<NSString *, id> *LCOSCardInfo;
 @property (nonatomic, assign, readonly) NSUInteger focusIndex;
 /// 从桌面进入：3 张、整排从左侧滑入；从应用进入：4 张、当前应用在右缘外。
 @property (nonatomic, assign) BOOL desktopEntry;
-/// 卡片回应用时，让导航条和卡片一起从卡片尺寸放大回原位（scale, duration）。
-@property (nonatomic, copy) void (^onActivationBarFollow)(CGFloat scale, NSTimeInterval duration);
+/// 焦点卡的最终缩放比例：导航条收缩到这个比例再淡出。
+- (CGFloat)focusCardScale;
 /// 后台页被展示的时刻（CACurrentMediaTime）。刚展示的一小段里拒绝输入：
 /// 那时落在页面上的只可能是"打开后台的那根手指"的尾巴。
 @property (nonatomic, assign) NSTimeInterval presentedAt;
