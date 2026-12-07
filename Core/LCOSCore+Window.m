@@ -72,12 +72,18 @@
     }
     
     // 后台页：整页触摸都归 switcher，纯几何判断，不依赖子树里命中了谁。
-    // 万一 overlay 这一下没接住，后台页自己也把任务窗口的交互关掉了。
+    // 1.0.146 起不再要求 switcher 必须挂在本窗口：桌面搬进宿主窗口后这个前提
+    // 会静默失效，那时的表现就是"后台卡片还能操作应用"。只要后台可见就交给它。
     if ([LCOSCore sharedInstance].isBackgroundVisible) {
         UIView *switcher = self.backgroundView;
-        if (switcher && !switcher.hidden && switcher.alpha > 0.01 && switcher.window == self) {
-            CGPoint localPoint = [switcher convertPoint:point fromView:self];
-            if (CGRectContainsPoint(switcher.bounds, localPoint)) return switcher;
+        if (switcher && !switcher.hidden && switcher.alpha > 0.01) {
+            static NSUInteger LCOSBackgroundGateLogs = 0;
+            if (LCOSBackgroundGateLogs < 30) {
+                LCOSBackgroundGateLogs += 1;
+                [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                    @"BG gate overlay hit x=%.0f y=%.0f -> switcher", point.x, point.y]];
+            }
+            return switcher;
         }
     }
     // 右边缘触摸的完整记录：这一下到底有没有进到 overlay、落在什么位置、当时窗口多宽。
