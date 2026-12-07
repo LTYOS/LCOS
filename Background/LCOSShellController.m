@@ -421,8 +421,11 @@
     self.activeTask = nil;
     self.hasActiveTask = NO;
     [self resetTransition];
-    // 条跟着卡片缩到卡片位，再淡出；后台页稳定后不会再有条。
-    [[LCOSCore sharedInstance] retractEdgeBarToScale:[self.switcher focusCardScale]];
+    // 条跟着卡片缩到卡片位（应用进入时是收缩的那张卡），再淡出。
+    CGRect retractRect = [self.switcher cardRectForTask:presentedTask];
+    CGPoint retractCenter = CGPointMake(CGRectGetMidX(retractRect), CGRectGetMidY(retractRect));
+    [[LCOSCore sharedInstance] retractEdgeBarToScale:[self.switcher cardScaleForTask:presentedTask]
+                                              center:retractCenter];
     // 这次手势已经出了结果（进了后台）。抬手时只收尾，不能再判成一次"后台右滑"。
     self.edgeGestureConsumed = YES;
     [LCOSCore.sharedInstance layoutSystemLayers];
