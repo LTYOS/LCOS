@@ -287,7 +287,7 @@ static __weak LCOSShellController *LCOSEdgeGestureShell = nil;
         bar.alpha = 0;
         return;
     }
-    if (![self edgeBarVisible]) bar.alpha = 0;
+    if (![self edgeBarVisible] && !self.edgeBarRetractPending) bar.alpha = 0;
     UIWindowScene *scene = [self edgeActiveScene];
     if (scene && window.windowScene != scene) {
         window.windowScene = scene;
@@ -317,7 +317,11 @@ static __weak LCOSShellController *LCOSEdgeGestureShell = nil;
         [bar removeFromSuperview];
         [container addSubview:bar];
     }
-    bar.frame = [self edgeBarRectInWindow:window];
+    // transform 不是 identity 时不能改 frame：进场跟手阶段条正带着缩放，
+    // 这时候写 frame 会把条的尺寸/位置算歪。等它回到 identity 再对位。
+    if (CGAffineTransformIsIdentity(bar.transform)) {
+        bar.frame = [self edgeBarRectInWindow:window];
+    }
     [container bringSubviewToFront:bar];
     if (zone.superview != root) {
         [zone removeFromSuperview];
@@ -427,45 +431,48 @@ static __weak LCOSShellController *LCOSEdgeGestureShell = nil;
     [UIView animateWithDuration:0.3 animations:^{ self.edgeBar.alpha = kLCOSEdgeBarIdleAlpha; }];
 }
 
-// 卡片回应用（后台 → 应用）：条从卡片那一步的尺寸放大回原位。和跟手缩放用同一个
-// 锚点（屏幕中心），看起来就是"跟着卡片一起长回来"。
-- (void)followEdgeBarFromScale:(CGFloat)scale duration:(NSTimeInterval)duration {
+// 卡片落位：条缩到卡片那一步的比例（和跟手缩放同一个屏幕中心锚点），然后淡出。
+- (void)retractEdgeBarToScale:(CGFloat)scale {
     LCOSNavigationBar *bar = self.edgeBar;
     CGFloat s = MAX(0.05, MIN(1.0, scale));
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(fadeEdgeBar) object:nil];
     [bar.layer removeAllAnimations];
     UIView *superview = bar.superview;
     CGSize size = superview ? superview.bounds.size : UIScreen.mainScreen.bounds.size;
-    CGAffineTransform start = CGAffineTransformMakeScale(s, s);
-    start.tx = size.width * 0.5 * (1 - s);
-    start.ty = size.height * 0.5 * (1 - s);
-    bar.transform = start;
-    bar.alpha = 0.85;
-    [UIView animateWithDuration:MAX(0.15, duration) delay:0
-        options:UIViewAnimationOptionCurveEaseInOut | UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
-        animations:^{ bar.transform = CGAffineTransformIdentity; } completion:nil];
+    CGAffineTransform target = CGAffineTransformMakeScale(s, s);
+    target.tx = size.width * 0.5 * (1 - s);
+    target.ty = size.height * 0.5 * (1 - s);
+    bar.alpha = MAX(bar.alpha, 0.85);
+    __weak typeof(self) weakSelf = self;
+    [UIView animateWithDuration:0.45 delay:0
+        options:UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionBeginFromCurrentState
+                     animations:^{
+        bar.transform = target;
+        bar.alpha = kLCOSEdgeBarIdleAlpha;
+    } completion:^(BOOL finished) {
+        weakSelf.edgeBarRetractPending = NO;
+        // 收回途中被别的动画（回应用淡入、下一次收条）接管时，交给它收尾。
+        if (!finished) return;
+        bar.transform = CGAffineTransformIdentity;
+        bar.alpha = kLCOSEdgeBarIdleAlpha;
+    }];
 }
 
-// 进场后保持可见，seconds 秒后再淡出：点卡片回应用时给 1.5 秒。
-- (void)holdEdgeBarFor:(NSTimeInterval)seconds {
+// 打开应用 / 从卡片回应用：同一套淡入 → 停 hold 秒 → 淡出。
+- (void)fadeInEdgeBarThenHold:(NSTimeInterval)hold {
     if (![self edgeBarVisible]) return;
     LCOSNavigationBar *bar = self.edgeBar;
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(fadeEdgeBar) object:nil];
     [bar.layer removeAllAnimations];
     bar.transform = CGAffineTransformIdentity;
-    bar.alpha = 0.85;
-    [self performSelector:@selector(fadeEdgeBar) withObject:nil afterDelay:MAX(0.3, seconds)];
-}
-
-// 进后台：条立刻收掉。后台页没有导航条，也不等下一次边缘刷新。
-- (void)hideEdgeBarForBackground {
-    LCOSNavigationBar *bar = self.edgeBar;
-    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(fadeEdgeBar) object:nil];
-    [bar.layer removeAllAnimations];
-    bar.transform = CGAffineTransformIdentity;
-    [UIView animateWithDuration:0.18 delay:0 options:UIViewAnimationOptionBeginFromCurrentState
-                     animations:^{ bar.alpha = kLCOSEdgeBarIdleAlpha; }
-                     completion:^(BOOL finished) { bar.alpha = kLCOSEdgeBarIdleAlpha; }];
+    bar.alpha = 0;
+    [UIView animateWithDuration:0.18 delay:0
+        options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState
+                     animations:^{ bar.alpha = 0.85; }
+                     completion:^(BOOL finished) {
+        if (!finished) return;
+        [self performSelector:@selector(fadeEdgeBar) withObject:nil afterDelay:MAX(0.3, hold)];
+    }];
 }
 
 @end
