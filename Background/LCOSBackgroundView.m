@@ -125,9 +125,15 @@ static const CGFloat kLCOSCompactMiddleX = 13.0;
 - (void)installBackdropForTasks:(NSArray<UIView *> *)tasks;
 - (LCOSCardBadge *)badgeForTask:(UIView *)task;
 - (void)layoutCards;
+- (CGFloat)cardLeftForDelta:(NSInteger)delta focus:(NSUInteger)focus count:(NSUInteger)count;
 - (CGFloat)cardLeftForDelta:(NSInteger)delta;
 - (CGFloat)cardHeightDeltaForDelta:(NSInteger)delta;
-- (CGFloat)cardAlphaForDelta:(NSInteger)delta;
+- (CGFloat)cardAlphaForX:(CGFloat)x;
+- (CGFloat)speedFactorForDelta:(NSInteger)delta;
+- (NSInteger)deckFocusTarget;
+- (CGFloat)leftForDelta:(NSInteger)delta index:(NSUInteger)index;
+- (void)animateCardsInFromLeftExcluding:(UIView *)exclude;
+- (void)animateExitToLeftWithCompletion:(void (^)(void))completion;
 - (void)clearAncestorRoundingForTasks:(NSArray<UIView *> *)tasks;
 - (void)restoreAncestorRounding;
 - (CGFloat)aspectForTask:(UIView *)task;
@@ -212,9 +218,21 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
     for (UIView *view in views) {
         view.frame = host.bounds;
         view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        view.alpha = 1.0;
     }
     if (blur.superview != host) [host insertSubview:blur atIndex:0];
     if (dim.superview != host) [host insertSubview:dim aboveSubview:blur];
+}
+
+// 退场时背景跟卡片一起淡化。
++ (void)setBackdropAlpha:(CGFloat)alpha inHost:(UIView *)host duration:(NSTimeInterval)duration {
+    if (!host) return;
+    NSArray<UIView *> *views = objc_getAssociatedObject(host, kLCOSBackdropKey);
+    if (![views isKindOfClass:NSArray.class]) return;
+    for (UIView *view in views) {
+        if (duration <= 0) { view.alpha = alpha; continue; }
+        [UIView animateWithDuration:duration animations:^{ view.alpha = alpha; }];
+    }
 }
 
 + (void)removeBackdropFromHost:(UIView *)host {
@@ -280,20 +298,33 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
     return self.bounds.size.height / MAX(1.0, width);
 }
 
-// 后台页期间把任务所在窗口整体关掉交互。参考项目靠独立 OverviewWindow 做到这点，
-// 我们没有独立窗口，就用同一窗口上的封锁：任何没被 overlay 接住的触摸也到不了应用。
+// 后台页期间把场景里所有可交互窗口（overlay、边缘窗口、系统弹窗层除外）整体关掉交互。
+// 参考项目靠独立 OverviewWindow 做到这点；客应用可能挂在任何窗口上，所以整场景扫一遍。
 - (void)blockTaskWindowsForTasks:(NSArray<UIView *> *)tasks {
     [self restoreBlockedWindows];
     self.blockedWindows = [NSMutableArray array];
     self.blockedWindowValues = [NSMutableArray array];
+    NSMutableArray<UIWindow *> *candidates = [NSMutableArray array];
+    UIWindowScene *scene = self.window.windowScene;
+    if (scene) [candidates addObjectsFromArray:scene.windows];
     for (UIView *task in tasks) {
         UIWindow *window = task.window;
+        if (window && ![candidates containsObject:window]) [candidates addObject:window];
+    }
+    NSUInteger blocked = 0;
+    for (UIWindow *window in candidates) {
         if (!window || window == self.window) continue;
+        if ([NSStringFromClass(window.class) containsString:@"LCOSEdgeWindow"]) continue;
+        if (window.windowLevel >= UIWindowLevelAlert - 0.5) continue;
+        if (window.hidden || window.alpha < 0.01) continue;
         if ([self.blockedWindows containsObject:window]) continue;
         [self.blockedWindows addObject:window];
         [self.blockedWindowValues addObject:@(window.userInteractionEnabled)];
         window.userInteractionEnabled = NO;
+        blocked += 1;
     }
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"BG block windows=%lu", (unsigned long)blocked]];
 }
 
 - (void)restoreBlockedWindows {
@@ -398,13 +429,14 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
 
 #pragma mark - 折叠槽位
 
-// 槽位只跟"相对焦点的序号"有关：-2 贴左边、-1 露出一条、0 居中偏右、+1 大半个在屏幕外。
-- (CGFloat)cardLeftForDelta:(NSInteger)delta {
+// 槽位只跟"相对焦点序号"有关：-2 贴左边、-1 露出一条、0 居中偏右、+1 大半个在屏幕外。
+// focus/count 显式传入：拖动时要同时算"当前布局"和"下一张布局"。
+- (CGFloat)cardLeftForDelta:(NSInteger)delta focus:(NSUInteger)focus count:(NSUInteger)count {
     CGFloat width = self.bounds.size.width;
     if (delta >= 2) return width * 2.0;
     // 焦点右边已经没有卡：收拢态。1 号贴着左缘不动，2 号左移到平时 1 号露出的一半，
     // 焦点卡居中。左滑到最上面那张时就是这个形态。
-    BOOL compact = (NSInteger)self.focusIndex + 1 >= (NSInteger)self.placements.count;
+    BOOL compact = (NSInteger)focus + 1 >= (NSInteger)count;
     if (compact) {
         if (delta <= -3) return -width;
         if (delta == -2) return 0;
@@ -418,21 +450,66 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
     return left;
 }
 
+- (CGFloat)cardLeftForDelta:(NSInteger)delta {
+    return [self cardLeftForDelta:delta focus:self.focusIndex count:self.placements.count];
+}
+
 - (CGFloat)cardHeightDeltaForDelta:(NSInteger)delta {
     if (delta <= -3 || delta >= 2) return 0;
     return kLCOSSizeDeltas[delta + 2];
 }
 
-// 1 号 80%、2 号 90%，其余不透明。
-- (CGFloat)cardAlphaForDelta:(NSInteger)delta {
-    if (delta <= -2) return 0.8;
-    if (delta == -1) return 0.9;
-    return 1.0;
+// 透明度按卡片当前 x 求值：1 号位 80%，2 号位起 100%，中间线性过渡，
+// 所以 2 号滑到 1 号位时会平滑变淡，不会跳。
+- (CGFloat)cardAlphaForX:(CGFloat)x {
+    CGFloat x1 = [self cardLeftForDelta:-2];
+    CGFloat x2 = [self cardLeftForDelta:-1];
+    if (x2 - x1 < 1.0) return (x <= x1) ? 0.8 : 1.0;
+    CGFloat t = (x - x1) / (x2 - x1);
+    t = MAX(0.0, MIN(1.0, t));
+    return 0.8 + 0.2 * t;
+}
+
+// 每张卡的速度系数：越上层越快，越下层越慢（手风琴、进场、退场共用）。
+- (CGFloat)speedFactorForDelta:(NSInteger)delta {
+    switch (delta) {
+        case 1: return 1.4;
+        case 0: return 1.0;
+        case -1: return 0.75;
+        case -2: return 0.55;
+        default: return 0.45;
+    }
+}
+
+// 拖动目标焦点：往左滑翻到下一张（更新的），往右滑翻回上一张。
+- (NSInteger)deckFocusTarget {
+    NSInteger focus = (NSInteger)self.focusIndex;
+    NSInteger count = (NSInteger)self.placements.count;
+    NSInteger target = self.deckShiftX < 0 ? focus + 1 : focus - 1;
+    if (target < 0 || target >= count) return focus;
+    return target;
+}
+
+// 拖动时的横向位置：在两套布局之间插值（A=当前焦点，B=目标焦点）。
+// 每张卡到 B 的距离不同，同一个进度下自然是手风琴：上层走得快、下层走得慢。
+- (CGFloat)leftForDelta:(NSInteger)delta index:(NSUInteger)index {
+    CGFloat a = [self cardLeftForDelta:delta];
+    if (fabs(self.deckShiftX) < 0.5) return a;
+    NSInteger target = [self deckFocusTarget];
+    if (target == (NSInteger)self.focusIndex) return a;
+    CGFloat from = [self cardLeftForDelta:0 focus:self.focusIndex count:self.placements.count];
+    CGFloat to = [self cardLeftForDelta:0 focus:(NSUInteger)target count:self.placements.count];
+    CGFloat distance = to - from;
+    if (fabs(distance) < 1.0) return a;
+    CGFloat progress = MAX(-1.0, MIN(1.0, self.deckShiftX / distance));
+    NSInteger targetDelta = (NSInteger)index - target;
+    CGFloat b = [self cardLeftForDelta:targetDelta focus:(NSUInteger)target count:self.placements.count];
+    return a + (b - a) * progress;
 }
 
 // 卡片高度 = 基准高度 ×（任务自身宽高比 / 屏幕宽高比）：4 张时位置与宽度不变，
 // 任务窗口不是全屏几何时卡片也不会比画面高出一截或短一截。
-- (CGRect)cardRectForDelta:(NSInteger)delta task:(UIView *)task {
+- (CGRect)cardRectForDelta:(NSInteger)delta index:(NSUInteger)index task:(UIView *)task {
     CGFloat width = self.bounds.size.width;
     CGFloat baseWidth = [self cardWidth];
     CGFloat baseHeight = [self cardHeight];
@@ -444,19 +521,9 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
     CGFloat cardWidth = height / MAX(0.01, taskAspect);
     CGFloat x;
     if (self.placements.count <= 1) x = (width - cardWidth) / 2.0;
-    else x = [self cardLeftForDelta:delta];
-    x += self.deckShiftX;
+    else x = [self leftForDelta:delta index:index];
     CGFloat y = self.bounds.size.height * kLCOSCardCenterY - height / 2.0;
     return CGRectMake(x, y, cardWidth, height);
-}
-
-- (CGFloat)visibleWidthForDelta:(NSInteger)delta rect:(CGRect)rect {
-    CGFloat width = self.bounds.size.width;
-    CGFloat left = MAX(CGRectGetMinX(rect), 0);
-    CGFloat right = width;
-    if (delta < 1) right = MIN(right, [self cardLeftForDelta:delta + 1] + self.deckShiftX);
-    if (delta <= -3) right = MIN(right, 0);
-    return MAX(0, right - left);
 }
 
 #pragma mark - 布局
@@ -484,7 +551,7 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
     for (NSUInteger index = 0; index < self.placements.count; index++) {
         LCOSCardPlacement *placement = self.placements[index];
         NSInteger delta = (NSInteger)index - (NSInteger)self.focusIndex;
-        CGRect rect = [self cardRectForDelta:delta task:placement.task];
+        CGRect rect = [self cardRectForDelta:delta index:index task:placement.task];
         placement.cardRect = rect;
         if (!placement.task.superview) continue;
         if (placement.task == self.entryTask) {
@@ -502,12 +569,12 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
             continue;
         }
         [self applyCardRect:rect delta:delta toPlacement:placement];
-        CGFloat visible = [self visibleWidthForDelta:delta rect:rect];
         if (placement.label) {
-            // 标签排在整排卡片之上，不再靠"露出的宽度"决定生死：只要这张卡还有
-            // 一截在屏幕上就显示，缩到 1/4 的跟手过程里也一直看得见。
-            placement.label.alpha = (visible > 1.0 && self.transitionProgress > 0)
-                ? [self cardAlphaForDelta:delta] : 0.0;
+            // 标签只要自己的卡片还露出一截就显示；居中卡和收拢态焦点卡都算在内。
+            CGRect intersection = CGRectIntersection(rect, self.bounds);
+            BOOL onScreen = !CGRectIsNull(intersection) && intersection.size.width > 8.0;
+            placement.label.alpha = (onScreen && self.transitionProgress > 0)
+                ? [self cardAlphaForX:CGRectGetMinX(rect)] : 0.0;
         }
     }
 }
@@ -529,8 +596,8 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
     task.layer.zPosition = 30 + (CGFloat)delta;
     // 后台里卡片就是应用本身：每次布局都重申一次只读，不让别处的修复闭包改回来。
     task.userInteractionEnabled = NO;
-    // 1 号 80%、2 号 90%：越靠左越淡。
-    task.alpha = [self cardAlphaForDelta:delta];
+    // 透明度按位置求值：1 号位 80%、2 号位起 100%，滑动时随位置连续变化。
+    task.alpha = [self cardAlphaForX:CGRectGetMinX(rect)];
     placement.baseCenter = center;
 
     UIView *shield = placement.shield;
@@ -607,6 +674,21 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
     return placement.cardRect.size.width / task.bounds.size.width;
 }
 
+- (CGRect)cardRectForTask:(UIView *)task {
+    LCOSCardPlacement *placement = task ? [self placementForTask:task] : nil;
+    if (!placement && self.focusIndex < self.placements.count) placement = self.placements[self.focusIndex];
+    if (!placement) return CGRectZero;
+    return placement.cardRect;
+}
+
+- (CGFloat)cardScaleForTask:(UIView *)task {
+    LCOSCardPlacement *placement = task ? [self placementForTask:task] : nil;
+    if (!placement && self.focusIndex < self.placements.count) placement = self.placements[self.focusIndex];
+    UIView *card = placement.task;
+    if (!card || card.bounds.size.width < 1 || CGRectIsEmpty(placement.cardRect)) return LCOSSwitcherCardScale;
+    return placement.cardRect.size.width / card.bounds.size.width;
+}
+
 - (void)restoreTaskGeometry {
     [self.layer removeAllAnimations];
     [self teardownPlacements];
@@ -637,7 +719,7 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
     if (!placement || !task.superview) return;
     NSUInteger index = [self.placements indexOfObject:placement];
     NSInteger delta = (NSInteger)index - (NSInteger)self.focusIndex;
-    CGRect cardRect = [self cardRectForDelta:delta task:task];
+    CGRect cardRect = [self cardRectForDelta:delta index:index task:task];
     CGSize source = task.bounds.size;
     if (source.width < 1) return;
     CGFloat scale = cardRect.size.width / source.width;
@@ -665,17 +747,71 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
         strongSelf.entryTask = nil;
         [strongSelf layoutCards];
     }];
+    // 其余卡片按各自速度从左侧滑入；正在收缩的这一张保持自己的弹簧。
+    [self animateCardsInFromLeftExcluding:task];
 }
 
 - (void)animateDeckEntryFromLeft {
     if (self.placements.count == 0) return;
-    self.deckShiftX = -self.bounds.size.width * 0.55;
     [self layoutCards];
-    [UIView animateWithDuration:0.30 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
-        self.deckShiftX = 0;
-        [self layoutCards];
-    } completion:^(BOOL finished) {
-    }];
+    [self animateCardsInFromLeftExcluding:nil];
+}
+
+// 除 exclude 之外的卡片，按速度系数从屏幕左侧滑入自己的位置：
+// 上层快、下层慢，到达时间不同；起点也按层级错开，看起来是从左边平滑推入。
+- (void)animateCardsInFromLeftExcluding:(UIView *)exclude {
+    CGFloat width = self.bounds.size.width;
+    if (width < 1) return;
+    for (NSUInteger index = 0; index < self.placements.count; index++) {
+        LCOSCardPlacement *placement = self.placements[index];
+        UIView *card = placement.task;
+        if (!card || !card.superview || card == exclude) continue;
+        NSInteger delta = (NSInteger)index - (NSInteger)self.focusIndex;
+        CGFloat speed = [self speedFactorForDelta:delta];
+        CGPoint finalCenter = card.center;
+        CGFloat startX = finalCenter.x - (width * 0.55 + 80.0 * (CGFloat)fabs((double)delta));
+        card.center = CGPointMake(startX, finalCenter.y);
+        placement.baseCenter = finalCenter;
+        NSTimeInterval duration = MIN(0.70, 0.40 / MAX(0.2, speed));
+        [UIView animateWithDuration:duration delay:0
+             usingSpringWithDamping:0.88 initialSpringVelocity:0.0
+                             options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
+                          animations:^{
+            card.center = finalCenter;
+        } completion:nil];
+    }
+}
+
+// 退出后台（点空白）：卡片按各自速度比例快速从屏幕左侧滑出，背景同步淡化。
+- (void)animateExitToLeftWithCompletion:(void (^)(void))completion {
+    CGFloat width = self.bounds.size.width;
+    NSTimeInterval longest = 0.20;
+    for (NSUInteger index = 0; index < self.placements.count; index++) {
+        LCOSCardPlacement *placement = self.placements[index];
+        UIView *card = placement.task;
+        if (!card || !card.superview) continue;
+        NSInteger delta = (NSInteger)index - (NSInteger)self.focusIndex;
+        CGFloat speed = [self speedFactorForDelta:delta];
+        NSTimeInterval duration = MIN(0.45, 0.34 / MAX(0.2, speed));
+        longest = MAX(longest, duration);
+        CGPoint center = card.center;
+        [UIView animateWithDuration:duration delay:0
+             options:UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionBeginFromCurrentState
+                          animations:^{
+            card.center = CGPointMake(center.x - (width + 260.0), center.y);
+            card.alpha = 0;
+            placement.label.alpha = 0;
+        } completion:nil];
+    }
+    [LCOSBackgroundView setBackdropAlpha:0 inHost:self.taskHost duration:0.30];
+    // 期间不要再被 layoutSubviews 把卡片拉回原位；等最慢的那张飞出去再收尾。
+    self.presentingTask = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((longest + 0.02) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        LCOSBackgroundView *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (completion) completion();
+    });
 }
 
 #pragma mark - 输入
@@ -725,7 +861,12 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"BG tap x=%.0f y=%.0f card=%d", tapPoint.x, tapPoint.y, placement ? 1 : 0]];
     if (!placement) {
-        if (self.onHome) self.onHome();
+        // 点空白退出后台：卡片按各自速度滑出，背景淡化，完成后才回桌面。
+        __weak typeof(self) weakSelf = self;
+        [self animateExitToLeftWithCompletion:^{
+            LCOSBackgroundView *strongSelf = weakSelf;
+            if (strongSelf.onHome) strongSelf.onHome();
+        }];
         return;
     }
     UIView *task = placement.task;
@@ -767,19 +908,28 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
 
 - (void)settleDeckWithTranslation:(CGPoint)translation velocity:(CGPoint)velocity {
     NSInteger count = (NSInteger)self.placements.count;
-    NSInteger target = (NSInteger)self.focusIndex;
-    // 一半卡位 = 顶卡从 +1 槽滑到焦点槽距离的一半（含 4 张卡时的水平微调）。
-    CGFloat threshold = ([self cardLeftForDelta:1] - [self cardLeftForDelta:0]) * 0.5;
-    if (translation.x <= -threshold || (velocity.x <= -700 && translation.x < -20)) {
-        if ((NSInteger)self.focusIndex + 1 < count) target = (NSInteger)self.focusIndex + 1;
-    } else if (translation.x >= threshold || (velocity.x >= 700 && translation.x > 20)) {
-        if ((NSInteger)self.focusIndex > 0) target = (NSInteger)self.focusIndex - 1;
+    NSInteger focus = (NSInteger)self.focusIndex;
+    NSInteger target = focus;
+    BOOL forward = self.deckShiftX < 0;
+    NSInteger candidate = forward ? focus + 1 : focus - 1;
+    if (candidate >= 0 && candidate < count) {
+        // 两个焦点区各自算距离：普通 4 张态焦点在 3 号位，收拢态在居中位。
+        CGFloat from = [self cardLeftForDelta:0 focus:self.focusIndex count:self.placements.count];
+        CGFloat to = [self cardLeftForDelta:0 focus:(NSUInteger)candidate count:self.placements.count];
+        CGFloat distance = fabs(to - from);
+        if (distance < 1.0) distance = 120.0;
+        CGFloat progress = forward ? (-self.deckShiftX / distance) : (self.deckShiftX / distance);
+        BOOL advance = progress >= 0.35 ||
+            (forward && velocity.x <= -700) || (!forward && velocity.x >= 700);
+        if (advance) target = candidate;
     }
     self.deckDragging = NO;
     self.deckShiftX = 0;
     self.focusIndex = (NSUInteger)MAX(0, target);
-    [UIView animateWithDuration:0.32 delay:0
-         usingSpringWithDamping:0.9 initialSpringVelocity:0.0
+    // 弹簧吸附：把松手速度带进去，不是线性动画。
+    CGFloat springVelocity = MAX(-3.0, MIN(3.0, velocity.x / 600.0));
+    [UIView animateWithDuration:0.45 delay:0
+         usingSpringWithDamping:0.8 initialSpringVelocity:springVelocity
                          options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
                       animations:^{
         [self layoutCards];
@@ -804,12 +954,15 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
         if (fabs(translation.x) < 4.0 && fabs(translation.y) < 4.0) return;
         self.dragAxisUndecided = NO;
         self.deckDragging = fabs(translation.x) > fabs(translation.y);
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"BG drag axis=%@ t=(%.0f,%.0f)", self.deckDragging ? @"deck" : @"vertical",
+            translation.x, translation.y]];
         if (!self.deckDragging) {
             LCOSCardPlacement *placement = [self placementAtPoint:[gesture locationInView:self]];
             if (!placement) return;
             self.draggedPlacement = placement;
             self.draggedBaseCenter = placement.baseCenter;
-            // 拎起卡片：这一张的图标与名称立刻收起，卡片上滑不会压在画面里。
+            // 拎起卡片：这一张的图标与名称立刻收起，卡片上下滑动不会压在画面里。
             placement.label.hidden = YES;
         }
     }
@@ -818,7 +971,10 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
             CGFloat dx = translation.x;
             BOOL canForward = (NSInteger)self.focusIndex + 1 < (NSInteger)self.placements.count;
             BOOL canBack = self.focusIndex > 0;
-            if ((dx < 0 && !canForward) || (dx > 0 && !canBack)) dx *= 0.25;
+            // 橡皮筋：翻到头以后继续拉，阻力随距离增大，不会翻页。
+            if ((dx < 0 && !canForward) || (dx > 0 && !canBack)) {
+                dx = dx / (1.0 + fabs(dx) / 160.0);
+            }
             self.deckShiftX = dx;
             [self layoutCards];
         } else {
@@ -830,13 +986,15 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
     if (!placement || !placement.task.superview) return;
     UIView *task = placement.task;
     if (gesture.state == UIGestureRecognizerStateChanged) {
-        CGFloat travel = MIN(0, translation.y);
-        task.center = CGPointMake(self.draggedBaseCenter.x, self.draggedBaseCenter.y + travel);
-        // 这张卡的标签在拎起时已经收起：卡片上滑不会把图标和名称压在画面里。
+        // 竖直方向跟手上下移动（上移可退出，下移只是拉动）。
+        task.center = CGPointMake(self.draggedBaseCenter.x, self.draggedBaseCenter.y + translation.y);
     } else if (gesture.state == UIGestureRecognizerStateEnded || gesture.state == UIGestureRecognizerStateCancelled) {
         self.draggedPlacement = nil;
+        CGFloat velocityY = [gesture velocityInView:self].y;
         BOOL remove = gesture.state == UIGestureRecognizerStateEnded &&
-            (translation.y < -100 || [gesture velocityInView:self].y < -800);
+            (translation.y < -100 || velocityY < -800);
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"BG card drag y=%.0f v=%.0f remove=%d", translation.y, velocityY, remove ? 1 : 0]];
         if (remove) {
             [UIView animateWithDuration:0.22 animations:^{
                 task.center = CGPointMake(task.center.x, task.center.y - 140);
@@ -850,7 +1008,12 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
             }];
             return;
         }
-        [UIView animateWithDuration:0.25 animations:^{
+        // 没到退出条件：带阻尼弹簧回原位（往上往下都一样）。
+        CGFloat springVelocity = MAX(-3.0, MIN(3.0, -velocityY / 1000.0));
+        [UIView animateWithDuration:0.45 delay:0
+             usingSpringWithDamping:0.82 initialSpringVelocity:springVelocity
+                             options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
+                          animations:^{
             task.center = self.draggedBaseCenter;
         } completion:^(BOOL finished) {
             placement.label.hidden = NO;

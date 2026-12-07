@@ -22,6 +22,11 @@ typedef NSDictionary<NSString *, id> *LCOSCardInfo;
 @property (nonatomic, assign) BOOL desktopEntry;
 /// 焦点卡的最终缩放比例：导航条收缩到这个比例再淡出。
 - (CGFloat)focusCardScale;
+/// 某张卡（nil = 焦点卡）的最终矩形 / 缩放：导航条缩进这张卡的位置。
+- (CGRect)cardRectForTask:(UIView *)task;
+- (CGFloat)cardScaleForTask:(UIView *)task;
+/// 退出后台：卡片按各自速度从屏幕左侧滑出，背景淡化，完成后回调。
+- (void)animateExitToLeftWithCompletion:(void (^)(void))completion;
 /// 后台页被展示的时刻（CACurrentMediaTime）。刚展示的一小段里拒绝输入：
 /// 那时落在页面上的只可能是"打开后台的那根手指"的尾巴。
 @property (nonatomic, assign) NSTimeInterval presentedAt;
