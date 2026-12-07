@@ -38,8 +38,8 @@ typedef NS_ENUM(NSInteger, LCOSNavigationMode) {
 - (void)refreshEdgeSurface;
 - (void)flashEdgeBar;
 - (void)fadeEdgeBar;
-/// 卡片落位：条缩到卡片比例再淡出。
-- (void)retractEdgeBarToScale:(CGFloat)scale;
+/// 卡片落位：条缩到卡片比例、平移到卡片中心，再淡出。
+- (void)retractEdgeBarToScale:(CGFloat)scale center:(CGPoint)center;
 /// 打开应用 / 从卡片回应用：条淡入，停 hold 秒后淡出。
 - (void)fadeInEdgeBarThenHold:(NSTimeInterval)hold;
 /// 后台进场期间为 YES：条要跟到卡片位再淡出，边缘刷新别提前把它按成 0。

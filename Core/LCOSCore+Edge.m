@@ -431,19 +431,21 @@ static __weak LCOSShellController *LCOSEdgeGestureShell = nil;
     [UIView animateWithDuration:0.3 animations:^{ self.edgeBar.alpha = kLCOSEdgeBarIdleAlpha; }];
 }
 
-// 卡片落位：条缩到卡片那一步的比例（和跟手缩放同一个屏幕中心锚点），然后淡出。
-- (void)retractEdgeBarToScale:(CGFloat)scale {
+// 卡片落位：条缩到卡片那一步的比例，并平移到卡片中心，再淡出。
+- (void)retractEdgeBarToScale:(CGFloat)scale center:(CGPoint)center {
     LCOSNavigationBar *bar = self.edgeBar;
     CGFloat s = MAX(0.05, MIN(1.0, scale));
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(fadeEdgeBar) object:nil];
     [bar.layer removeAllAnimations];
-    UIView *superview = bar.superview;
-    CGSize size = superview ? superview.bounds.size : UIScreen.mainScreen.bounds.size;
+    CGPoint barCenter = bar.center;
     CGAffineTransform target = CGAffineTransformMakeScale(s, s);
-    target.tx = size.width * 0.5 * (1 - s);
-    target.ty = size.height * 0.5 * (1 - s);
+    target.tx = center.x - barCenter.x;
+    target.ty = center.y - barCenter.y;
     bar.alpha = MAX(bar.alpha, 0.85);
     __weak typeof(self) weakSelf = self;
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"EDGE bar retract scale=%.2f center=(%.0f,%.0f) bar=(%.0f,%.0f)",
+        s, center.x, center.y, barCenter.x, barCenter.y]];
     [UIView animateWithDuration:0.45 delay:0
         options:UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionBeginFromCurrentState
                      animations:^{
