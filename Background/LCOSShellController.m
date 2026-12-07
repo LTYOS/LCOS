@@ -155,6 +155,11 @@
             live.userInteractionEnabled ? 1 : 0, live.hidden ? 1 : 0, live.alpha,
             live.window ? NSStringFromClass(live.window.class) : @"nil",
             host ? (host.userInteractionEnabled ? 1 : 0) : -1]];
+        // 趁应用还在前台，把后台卡片要用的应用索引建好（只建一次，约 0.2 秒）。
+        // 晚一点跑，避开启动首帧；这样进后台时标签已经能跟着卡片一起滑入。
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.60 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [[LCOSTaskRegistry shared] prepareAppIndex];
+        });
         // 后台已经接管：这里只读状态，绝不把交互改回来，否则卡片又能操作应用。
         if (self.isBackgroundVisible) return;
         BOOL repaired = NO;
@@ -275,6 +280,8 @@
     self.travel = 0;
     [self cancelDwell];
     // 进后台时条要保持手势里的缩放，才能跟着卡片缩进卡片位；其余路径才归一。
+    // 跟手标记必须在这里清掉：下一次手势要重新从 flashEdgeBar 起手。
+    [LCOSCore sharedInstance].edgeBarFollowActive = NO;
     if (!self.isBackgroundVisible) self.navigationBar.transform = CGAffineTransformIdentity;
     // 这里不再碰 alpha：条的亮与淡只由 LCOSCore 的 flashEdgeBar / fadeEdgeBar 管。
     // 以前清零，后台点卡片回应用时条刚被 presentTask 点亮就被抹掉，要等下一次事件才出现。
@@ -400,6 +407,9 @@
     if (presentedTask && [self.tasks isTaskRunning:presentedTask] && ![tasks containsObject:presentedTask]) [tasks addObject:presentedTask];
     // 桌面进入：3 张、从左侧滑入；应用进入：4 张、焦点是上一个应用。
     self.switcher.desktopEntry = desktopEntry;
+    // 卡片的图标与名称来自应用索引。进后台前先建好（已建过就是空操作），
+    // 标签才能和卡片一起滑进来，而不是 0.35 秒后突然跳出来。
+    [[LCOSTaskRegistry shared] prepareAppIndex];
     // 当前应用保持手势里的尺寸，交给 animateEntry 弹簧回卡片位。
     self.switcher.entryTask = presentedTask;
     [self.switcher setLiveTaskViews:tasks];

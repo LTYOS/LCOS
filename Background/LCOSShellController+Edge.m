@@ -230,12 +230,11 @@
     self.activeTask.layer.cornerRadius = [LCOSLayout value:@"sheetRadius"];
     self.activeTask.layer.cornerCurve = kCACornerCurveContinuous;
     self.activeTask.layer.masksToBounds = YES;
-    // 条跟着画面一起缩，而且跟着应用的右边缘往中间走：以屏幕中心为锚点做同一个
-    // 等比变换，不是原地缩小、也不贴着屏幕右缘不动。
-    CGAffineTransform barTransform = CGAffineTransformMakeScale(scale, scale);
-    barTransform.tx = self.overlay.bounds.size.width * 0.5 * (1 - scale);
-    barTransform.ty = self.overlay.bounds.size.height * 0.5 * (1 - scale);
-    self.navigationBar.transform = barTransform;
+    // 条贴着应用画面走：几何直接取应用当前在窗口里的矩形，条的中心跟它的右边缘
+    // 同一条竖线，缩放用同一个值。以前用"屏幕中心等比"近似，手指一停条就弹回右缘。
+    CGRect appRect = [self.activeTask convertRect:self.activeTask.bounds toView:self.overlay];
+    CGPoint barCenter = CGPointMake(CGRectGetMaxX(appRect) + 4.0, CGRectGetMidY(appRect));
+    [[LCOSCore sharedInstance] followEdgeBarWithScale:scale center:barCenter];
 }
 
 - (void)finishTransitionHome:(BOOL)home cancelled:(BOOL)cancelled {
