@@ -71,8 +71,14 @@
         [NSNotificationCenter.defaultCenter postNotificationName:@"LCOSOverlayScreenTouchedNotification" object:nil];
     }
     
-    if (self.backgroundView && !self.backgroundView.hidden && self.backgroundView.alpha > 0.01) {
-        return [super hitTest:point withEvent:event];
+    // 后台页：整页触摸都归 switcher，纯几何判断，不依赖子树里命中了谁。
+    // 万一 overlay 这一下没接住，后台页自己也把任务窗口的交互关掉了。
+    if ([LCOSCore sharedInstance].isBackgroundVisible) {
+        UIView *switcher = self.backgroundView;
+        if (switcher && !switcher.hidden && switcher.alpha > 0.01 && switcher.window == self) {
+            CGPoint localPoint = [switcher convertPoint:point fromView:self];
+            if (CGRectContainsPoint(switcher.bounds, localPoint)) return switcher;
+        }
     }
     // 右边缘触摸的完整记录：这一下到底有没有进到 overlay、落在什么位置、当时窗口多宽。
     // 上一版只有 x≥宽-34 的"未命中"记录，于是"手没到窗口"和"手到了但落在热区左边"
