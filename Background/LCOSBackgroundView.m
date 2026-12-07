@@ -556,7 +556,8 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
         if (fabs(label.nameLabel.alpha - nameAlpha) > 0.02) {
             [UIView animateWithDuration:0.18 delay:0
                 options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
-                             animations:^{ label.nameLabel.alpha = nameAlpha; }];
+                             animations:^{ label.nameLabel.alpha = nameAlpha; }
+                             completion:nil];
         } else {
             label.nameLabel.alpha = nameAlpha;
         }
