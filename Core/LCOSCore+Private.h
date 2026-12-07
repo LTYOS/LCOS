@@ -44,6 +44,10 @@ typedef NS_ENUM(NSInteger, LCOSNavigationMode) {
 - (void)fadeInEdgeBarThenHold:(NSTimeInterval)hold;
 /// 后台进场期间为 YES：条要跟到卡片位再淡出，边缘刷新别提前把它按成 0。
 @property (nonatomic, assign) BOOL edgeBarRetractPending;
+/// 跟手期间为 YES：条的几何由 updateInteractiveProgress 独占，flash 动画不得把它弹回原位。
+@property (nonatomic, assign) BOOL edgeBarFollowActive;
+/// 跟手：条贴在应用当前右边缘的中点上，缩放用应用当前的缩放。
+- (void)followEdgeBarWithScale:(CGFloat)scale center:(CGPoint)center;
 @property (nonatomic, strong) UILongPressGestureRecognizer *overlayLongPressGesture;
 @property (nonatomic, strong) UILongPressGestureRecognizer *launcherLongPressGesture;
 @property (nonatomic, strong) UIPanGestureRecognizer *nativeDockGesture;
