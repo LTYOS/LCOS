@@ -25,6 +25,9 @@
 @property (nonatomic, strong) LCOSBackgroundView *switcher;
 /// 这次手势起手时装上背景层的那个任务宿主；取消或退出后台时从这里撤掉。
 @property (nonatomic, weak) UIView *edgeBackdropHost;
+/// 起手时被关掉交互的任务窗口。dwell 把后台拉起来的那根手指还在按着，
+/// 起手就关窗，尾巴落不到应用上；后台呈现前先恢复，再由触摸幕统一接管。
+@property (nonatomic, weak) UIWindow *edgeBlockedTaskWindow;
 /// 撤掉背景层（取消、回桌面、退出后台）。
 - (void)clearEdgeBackdrop;
 @property (nonatomic, strong) NSMutableArray<UIVisualEffectView *> *hostBlurViews;

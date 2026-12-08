@@ -77,16 +77,15 @@
     if ([LCOSCore sharedInstance].isBackgroundVisible) {
         UIView *switcher = self.backgroundView;
         if (switcher && !switcher.hidden && switcher.alpha > 0.01) {
-            // 每根手指按下记一条、不设上限：上一版的上限正好在卡片区域被吃完，
-            // 结果"卡片上的触摸到底进了哪一层"没有证据。
-            BOOL began = NO;
-            for (UITouch *touch in event.allTouches) {
-                if (touch.phase == UITouchPhaseBegan) { began = YES; break; }
-            }
-            if (began) {
+            // 每个事件记一条：hitTest 阶段新手指还没以 Began 进 allTouches，
+            // 以前按 phase 过滤，整份日志一条都没有，等于没有证据。
+            static NSUInteger LCOSGateTouchLogs = 0;
+            if (LCOSGateTouchLogs < 400) {
+                LCOSGateTouchLogs += 1;
                 [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                    @"BG gate touch x=%.0f y=%.0f win=%@ level=%.0f -> switcher",
-                    point.x, point.y, NSStringFromClass(self.class), self.windowLevel]];
+                    @"BG gate touch x=%.0f y=%.0f win=%@ level=%.0f touches=%lu -> switcher",
+                    point.x, point.y, NSStringFromClass(self.class), self.windowLevel,
+                    (unsigned long)event.allTouches.count]];
             }
             return switcher;
         }

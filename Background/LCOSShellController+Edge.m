@@ -26,8 +26,11 @@
         self.name, self.travel, self.transitionActive, self.hasActiveTask, self.taskState != nil]];
     if (self.transitionActive) return;
     self.transitionArmedAt = CFAbsoluteTimeGetCurrent();
-    // 有任务在舞台上就不是"桌面进后台"，哪怕 launcher 的可见状态一时没退下来。
-    if (self.isDesktopFrontmost && !self.hasActiveTask) {
+    // 有任务真的在舞台上才不是"桌面进后台"。回桌面后 activeTask 只是为了下次
+    // 恢复留着，任务已经 hidden；只看 hasActiveTask 会把第一下滑动误判成
+    // "应用进后台"，背景一装就是 alpha=1，表现就是先看到后台背景。
+    BOOL taskOnStage = self.hasActiveTask && self.activeTask && !self.activeTask.hidden;
+    if (self.isDesktopFrontmost && !taskOnStage) {
         self.transitionActive = YES;
         self.openingSwitcher = YES;
         self.navigationBar.transform = CGAffineTransformIdentity;
@@ -48,6 +51,14 @@
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: edge begin rejected (no verified task stage)", self.name]];
         [self resetTransition];
         return;
+    }
+    // 起手就关掉应用所在窗口的交互：dwell 到点把后台拉起来时，那根手指还在按着，
+    // 它的后续事件仍然属于应用窗口。呈现后台前会先恢复成 YES，再由触摸幕统一接管，
+    // 所以后台收尾记录到的原值不会是被关掉的状态。
+    UIWindow *taskWindow = self.activeTask.window;
+    if (taskWindow) {
+        self.edgeBlockedTaskWindow = taskWindow;
+        taskWindow.userInteractionEnabled = NO;
     }
     // 手势一起手就把后台背景装上：应用开始变小时，外面已经是后台那一层，
     // 进后台不换层，模糊不会"啪"地出现。
@@ -140,7 +151,8 @@
         self.travel = MAX(0, -translation.x);
         if (self.openingSwitcher) {
             // 桌面起手：背景随距离淡入，松手后卡片进场；取消时 resetTransition 会把这一层移除。
-            CGFloat progress = MIN(1.0, self.travel / MAX(80.0, self.overlay.bounds.size.width * 0.42));
+            // 到全模糊的距离只需半屏的 21%（440 宽约 92pt），上一版 42% 要滑很长一段。
+            CGFloat progress = MIN(1.0, self.travel / MAX(40.0, self.overlay.bounds.size.width * 0.21));
             if (self.edgeBackdropHost) {
                 [LCOSBackgroundView setBackdropAlpha:progress inHost:self.edgeBackdropHost duration:0];
             }
