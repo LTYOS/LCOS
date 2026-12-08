@@ -319,7 +319,7 @@ static __weak LCOSShellController *LCOSEdgeGestureShell = nil;
     }
     // transform 不是 identity 时不能改 frame：进场跟手阶段条正带着缩放，
     // 这时候写 frame 会把条的尺寸/位置算歪。等它回到 identity 再对位。
-    if (!self.edgeBarFollowActive && CGAffineTransformIsIdentity(bar.transform)) {
+    if (CGAffineTransformIsIdentity(bar.transform)) {
         bar.frame = [self edgeBarRectInWindow:window];
     }
     [container bringSubviewToFront:bar];
@@ -403,8 +403,6 @@ static __weak LCOSShellController *LCOSEdgeGestureShell = nil;
 // 1.5 秒后淡出。不是硬切 alpha。
 - (void)flashEdgeBar {
     if (![self edgeBarVisible]) return;
-    // 跟手期间条的几何由 followEdgeBarWithScale 独占：这里再写 identity 就把条拽回右缘。
-    if (self.edgeBarFollowActive) return;
     LCOSNavigationBar *bar = self.edgeBar;
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(fadeEdgeBar) object:nil];
     [bar.layer removeAllAnimations];
@@ -417,8 +415,6 @@ static __weak LCOSShellController *LCOSEdgeGestureShell = nil;
         } completion:^(BOOL finished) {
             // 动画被打断（例如手指已经开始拖动）就不再回弹，条交给跟手进度。
             if (!finished) return;
-            // 跟手已经接管条的几何：这里再弹一次会把条从画面边缘拽回屏幕右缘。
-            if (self.edgeBarFollowActive) return;
             [UIView animateWithDuration:0.42 delay:0 usingSpringWithDamping:0.78 initialSpringVelocity:0.15
                 options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
                 animations:^{
@@ -433,85 +429,6 @@ static __weak LCOSShellController *LCOSEdgeGestureShell = nil;
     // 若这一版条又摸不出来，只调 kLCOSEdgeVeilAlpha（0.004 → 0.01）即可。
     if (![self edgeBarVisible]) { self.edgeBar.alpha = kLCOSEdgeBarIdleAlpha; return; }
     [UIView animateWithDuration:0.3 animations:^{ self.edgeBar.alpha = kLCOSEdgeBarIdleAlpha; }];
-}
-
-// 条在窗口里的基准中心（identity 时的位置）：x 贴着屏幕右缘，y 垂直居中。
-- (CGPoint)edgeBarBaseCenter {
-    CGRect bounds = self.overlayWindow.bounds;
-    if (CGRectIsEmpty(bounds)) bounds = UIScreen.mainScreen.bounds;
-    return CGPointMake(bounds.size.width - 2.0 - 23.0 * 0.5, bounds.size.height * 0.5);
-}
-
-// 让条"缩放 scale 后中心正好落在 center"的仿射矩阵。
-// 注意不能写成 tx = center - barCenter：缩放是绕条自身中心做的，
-// 那个写法只有在 scale == 1 时才成立，也是上一版条缩进卡片位却偏一截的原因。
-- (CGAffineTransform)edgeBarTransformToScale:(CGFloat)scale center:(CGPoint)center {
-    CGPoint base = [self edgeBarBaseCenter];
-    CGAffineTransform transform = CGAffineTransformMakeScale(scale, scale);
-    transform.tx = center.x - scale * base.x;
-    transform.ty = center.y - scale * base.y;
-    return transform;
-}
-
-// 跟手：手指一按在条上开始滑，条就贴着应用画面的右边缘走，不再留在屏幕右缘。
-- (void)followEdgeBarWithScale:(CGFloat)scale center:(CGPoint)center {
-    LCOSNavigationBar *bar = self.edgeBar;
-    if (!bar) return;
-    if (!self.edgeBarFollowActive) {
-        // 第一次进入跟手：把 flashEdgeBar 那段回弹动画停掉，之后每帧直接写几何。
-        self.edgeBarFollowActive = YES;
-        [bar.layer removeAllAnimations];
-        [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(fadeEdgeBar) object:nil];
-    }
-    CGFloat clamped = MAX(0.05, MIN(1.0, scale));
-    bar.transform = [self edgeBarTransformToScale:clamped center:center];
-    bar.alpha = MAX(bar.alpha, 0.85);
-    // 跟手采样日志：下次一眼能看出条到底有没有在跟随。
-    static NSUInteger LCOSEdgeFollowLogs = 0;
-    LCOSEdgeFollowLogs += 1;
-    if (LCOSEdgeFollowLogs % 5 == 1) {
-        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"EDGE bar follow scale=%.2f center=(%.0f,%.0f) alpha=%.2f",
-            clamped, center.x, center.y, bar.alpha]];
-    }
-}
-
-// 卡片落位：条先跟到卡片那一步的比例和中心，落位后再淡出（不再边飞边消失）。
-- (void)retractEdgeBarToScale:(CGFloat)scale center:(CGPoint)center {
-    LCOSNavigationBar *bar = self.edgeBar;
-    if (!bar) return;
-    CGFloat s = MAX(0.05, MIN(1.0, scale));
-    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(fadeEdgeBar) object:nil];
-    [bar.layer removeAllAnimations];
-    self.edgeBarFollowActive = NO;
-    self.edgeBarRetractPending = YES;
-    CGAffineTransform target = [self edgeBarTransformToScale:s center:center];
-    bar.alpha = MAX(bar.alpha, 0.85);
-    __weak typeof(self) weakSelf = self;
-    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"EDGE bar retract scale=%.2f center=(%.0f,%.0f) base=(%.0f,%.0f)",
-        s, center.x, center.y, [self edgeBarBaseCenter].x, [self edgeBarBaseCenter].y]];
-    // 卡片是 0.55 秒弹簧回卡位，条走同一条曲线：先跟到卡片，再淡出。
-    [UIView animateWithDuration:0.55 delay:0
-         usingSpringWithDamping:0.82 initialSpringVelocity:0.0
-                         options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
-                      animations:^{
-        bar.transform = target;
-    } completion:^(BOOL finished) {
-        LCOSCore *strongSelf = weakSelf;
-        if (!strongSelf) return;
-        strongSelf.edgeBarRetractPending = NO;
-        // 收回途中被别的动画（回应用淡入、下一次收条）接管时，交给它收尾。
-        if (!finished) return;
-        [UIView animateWithDuration:0.30 delay:0
-             options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState
-                          animations:^{
-            bar.alpha = kLCOSEdgeBarIdleAlpha;
-        } completion:^(BOOL done) {
-            bar.transform = CGAffineTransformIdentity;
-            bar.alpha = kLCOSEdgeBarIdleAlpha;
-        }];
-    }];
 }
 
 // 打开应用 / 从卡片回应用：同一套淡入 → 停 hold 秒 → 淡出。
