@@ -83,6 +83,29 @@ static void lcos_makeKeyAndVisible(id self, SEL _cmd) {
     return LCOSCapturedHostMainWindow;
 }
 
+// 从桌面图标放大：图标矩形只在"点图标 → 任务就绪"这一小段里有效，6 秒后作废。
+- (void)recordLaunchIconFrame:(CGRect)frame forBundleIdentifier:(NSString *)bundleIdentifier {
+    if (CGRectIsEmpty(frame) || bundleIdentifier.length == 0) return;
+    self.pendingLaunchIconFrame = frame;
+    self.pendingLaunchIconBundleIdentifier = bundleIdentifier;
+    self.pendingLaunchIconStamp = CFAbsoluteTimeGetCurrent();
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Desktop: launch icon frame=%@ bundle=%@", NSStringFromCGRect(frame), bundleIdentifier]];
+}
+
+- (CGRect)consumeLaunchIconFrameForBundleIdentifier:(NSString *)bundleIdentifier {
+    CGRect frame = self.pendingLaunchIconFrame;
+    NSString *recorded = self.pendingLaunchIconBundleIdentifier;
+    NSTimeInterval stamp = self.pendingLaunchIconStamp;
+    self.pendingLaunchIconFrame = CGRectZero;
+    self.pendingLaunchIconBundleIdentifier = nil;
+    self.pendingLaunchIconStamp = 0;
+    if (CGRectIsEmpty(frame) || bundleIdentifier.length == 0 || recorded.length == 0) return CGRectZero;
+    if (![recorded isEqualToString:bundleIdentifier]) return CGRectZero;
+    if (CFAbsoluteTimeGetCurrent() - stamp > 6.0) return CGRectZero;
+    return frame;
+}
+
 // 宿主窗口在 tweak 加载之前就已经 makeKeyAndVisible，swizzle 收不到它。桌面创建时
 // 拿不到窗口，就只能先显示在 overlay 里，等第一次启动派发时再搬进宿主窗口——那一次
 // 换父正是"第一次打开应用闪一下"的来源。这里在初始化阶段主动扫描，并短时重试。

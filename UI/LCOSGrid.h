@@ -22,6 +22,18 @@ NS_ASSUME_NONNULL_BEGIN
 /** Suspends paging while another full-screen gesture owns the touch. */
 - (void)setLauncherGestureActive:(BOOL)active;
 
+/**
+ 应用图标在所有页里的矩形（换算到 view 坐标）。用于从桌面图标放大。
+ 找不到返回 CGRectZero。
+ */
+- (CGRect)iconFrameForAppModel:(LCOSAppModel *)appModel inView:(UIView *)view;
+
+/**
+ 应用图标在**当前页**的矩形（换算到 view 坐标）。用于从应用缩回桌面图标。
+ 当前页没有该应用、或应用在别的页时返回 CGRectZero。
+ */
+- (CGRect)iconFrameForAppModel:(LCOSAppModel *)appModel onCurrentPageInView:(UIView *)view;
+
 @end
 
 NS_ASSUME_NONNULL_END

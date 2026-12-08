@@ -57,6 +57,10 @@ typedef NS_ENUM(NSInteger, LCOSNavigationMode) {
 @property (nonatomic, assign) BOOL launcherSuspended;
 /// 桌面是否挂在宿主窗口、多任务容器之下（结构式层级）。YES 时桌面永远不去显隐整个窗口。
 @property (nonatomic, assign) BOOL desktopInHostWindow;
+/// 桌面图标点击时记下的图标矩形（窗口坐标）与对应的 bundle：只给紧接着的 presentTask 用。
+@property (nonatomic, assign) CGRect pendingLaunchIconFrame;
+@property (nonatomic, copy) NSString *pendingLaunchIconBundleIdentifier;
+@property (nonatomic, assign) NSTimeInterval pendingLaunchIconStamp;
 @property (nonatomic, assign) CGPoint dockGestureStart;
 @property (nonatomic, strong) LCOSNavigationBar *navigationBar;
 @property (nonatomic, strong) LCOSBackgroundView *backgroundView;
