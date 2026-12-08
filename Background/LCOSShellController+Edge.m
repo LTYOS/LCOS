@@ -29,8 +29,10 @@
     if (self.isDesktopFrontmost && !self.hasActiveTask) {
         self.transitionActive = YES;
         self.openingSwitcher = YES;
-        self.navigationBar.transform = CGAffineTransformIdentity;
-        self.navigationBar.alpha = 1;
+        if (![LCOSCore sharedInstance].edgeBarFollowActive) {
+            self.navigationBar.transform = CGAffineTransformIdentity;
+            self.navigationBar.alpha = 1;
+        }
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: edge begin (desktop to switcher)", self.name]];
         return;
     }
@@ -48,8 +50,10 @@
         [LCOSBackgroundView installBackdropInHost:host];
         self.edgeBackdropHost = host;
     }
-    self.navigationBar.transform = CGAffineTransformIdentity;
-    self.navigationBar.alpha = 1;
+    if (![LCOSCore sharedInstance].edgeBarFollowActive) {
+        self.navigationBar.transform = CGAffineTransformIdentity;
+        self.navigationBar.alpha = 1;
+    }
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: navigation began", self.name]];
 }
 
@@ -100,8 +104,10 @@
             return;
         }
         // 只亮条，不进转场：是否起手由 Changed 的距离决定。
-        self.navigationBar.transform = CGAffineTransformIdentity;
-        self.navigationBar.alpha = 1;
+        if (![LCOSCore sharedInstance].edgeBarFollowActive) {
+            self.navigationBar.transform = CGAffineTransformIdentity;
+            self.navigationBar.alpha = 1;
+        }
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: edge armed", self.name]];
         return;
     }

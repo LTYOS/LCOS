@@ -319,7 +319,7 @@ static __weak LCOSShellController *LCOSEdgeGestureShell = nil;
     }
     // transform 不是 identity 时不能改 frame：进场跟手阶段条正带着缩放，
     // 这时候写 frame 会把条的尺寸/位置算歪。等它回到 identity 再对位。
-    if (CGAffineTransformIsIdentity(bar.transform)) {
+    if (!self.edgeBarFollowActive && CGAffineTransformIsIdentity(bar.transform)) {
         bar.frame = [self edgeBarRectInWindow:window];
     }
     [container bringSubviewToFront:bar];
@@ -403,6 +403,8 @@ static __weak LCOSShellController *LCOSEdgeGestureShell = nil;
 // 1.5 秒后淡出。不是硬切 alpha。
 - (void)flashEdgeBar {
     if (![self edgeBarVisible]) return;
+    // 跟手期间条的几何由 followEdgeBarWithScale 独占：这里再写 identity 就把条拽回右缘。
+    if (self.edgeBarFollowActive) return;
     LCOSNavigationBar *bar = self.edgeBar;
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(fadeEdgeBar) object:nil];
     [bar.layer removeAllAnimations];
@@ -464,6 +466,14 @@ static __weak LCOSShellController *LCOSEdgeGestureShell = nil;
     CGFloat clamped = MAX(0.05, MIN(1.0, scale));
     bar.transform = [self edgeBarTransformToScale:clamped center:center];
     bar.alpha = MAX(bar.alpha, 0.85);
+    // 跟手采样日志：下次一眼能看出条到底有没有在跟随。
+    static NSUInteger LCOSEdgeFollowLogs = 0;
+    LCOSEdgeFollowLogs += 1;
+    if (LCOSEdgeFollowLogs % 5 == 1) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"EDGE bar follow scale=%.2f center=(%.0f,%.0f) alpha=%.2f",
+            clamped, center.x, center.y, bar.alpha]];
+    }
 }
 
 // 卡片落位：条先跟到卡片那一步的比例和中心，落位后再淡出（不再边飞边消失）。
