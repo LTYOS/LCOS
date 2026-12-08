@@ -11,6 +11,7 @@
 #import "LCOSLogManager.h"
 #import "LCOSCore.h"
 #import "LCOSCore+Private.h"
+#import "LCOSAppModel.h"
 #import "LCOSTaskRegistry.h"
 #import "LCOSLayout.h"
 #import "LCOSBackgroundView.h"
