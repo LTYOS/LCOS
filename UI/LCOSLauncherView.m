@@ -41,9 +41,18 @@
     [self.view addSubview:self.wallpaperView];
     [self reloadWallpaper];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(reloadWallpaper) name:@"LCOSWallpaperDidChange" object:nil];
+
+    // 页面容器：图标、页面指示器、dock 都装在这里，整体绕屏幕中心缩放。
+    // 壁纸留在容器外，后台背景模糊到的就是"缩放后的这一页"。
+    [[LCOSLogManager sharedManager] forceLog:@"LCOS Launcher: page container stage"];
+    self.pageContainer = [[UIView alloc] initWithFrame:self.view.bounds];
+    self.pageContainer.backgroundColor = UIColor.clearColor;
+    self.pageContainer.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [self.view addSubview:self.pageContainer];
+    _pageScale = 1.0;
     
     [[LCOSLogManager sharedManager] forceLog:@"LCOS Launcher: grid allocation stage"];
-    self.grid = [[LCOSGrid alloc] initWithFrame:self.view.bounds];
+    self.grid = [[LCOSGrid alloc] initWithFrame:self.pageContainer.bounds];
     self.grid.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     self.grid.onAppTapped = ^(LCOSAppModel *appModel) {
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Launcher: app tapped - %@", appModel.displayName]];
@@ -51,7 +60,7 @@
         [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"LCOSLaunchFromDesktop"];
         [appModel launch];
     };
-    [self.view addSubview:self.grid];
+    [self.pageContainer addSubview:self.grid];
     
     [[LCOSLogManager sharedManager] forceLog:@"LCOS Launcher: app enumeration stage"];
     NSArray<LCOSAppModel *> *installedApps = [LCOSAppModel allInstalledApps];
@@ -60,7 +69,7 @@
 
     [[LCOSLogManager sharedManager] forceLog:@"LCOS Launcher: dock allocation stage"];
     self.dock = [[LCOSDock alloc] initWithFrame:CGRectZero];
-    [self.view addSubview:self.dock];
+    [self.pageContainer addSubview:self.dock];
     
     // The shared floating button remains above the launcher and acts as its
     // close button. Do not create a second button with a different position.
@@ -76,6 +85,10 @@
 
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
+    // 排布局时 transform 必须先归位：transform 不是 identity 时写 frame 是未定义行为，
+    // 会被拉歪。排完再按当前 pageScale 重新设一次。
+    self.pageContainer.transform = CGAffineTransformIdentity;
+    self.pageContainer.frame = self.view.bounds;
     CGFloat w = self.view.bounds.size.width;
     CGFloat h = self.view.bounds.size.height;
     CGFloat bottomInset = self.view.safeAreaInsets.bottom;
@@ -94,6 +107,17 @@
     if (self.closeButton) {
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Launcher: closeButton frame=%@", NSStringFromCGRect(self.closeButton.frame)]];
     }
+    // 布局重排后按当前缩放重新应用（缩放中旋转/改布局也不会跳）。
+    [self updatePageScale:self.pageScale];
+}
+
+- (void)updatePageScale:(CGFloat)scale {
+    CGFloat clamped = MAX(0.5, MIN(1.0, scale));
+    _pageScale = clamped;
+    UIView *container = self.pageContainer;
+    if (!container) return;
+    // 容器本身就是全屏，绕自己的中心缩放等于绕屏幕中心缩放。
+    container.transform = CGAffineTransformMakeScale(clamped, clamped);
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
