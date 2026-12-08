@@ -37,6 +37,12 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)restoreOverlayKeyIfDesktopActive;
 /// 任务激活后刷新交互状态：pass-through 窗口的触控区等缓存值必须立即跟上当前 shell。
 - (void)refreshInteractionState;
+/// 桌面页（图标 + 页面指示器 + dock）整体绕屏幕中心等比缩放：桌面 1.0、应用/后台 0.90、
+/// 拖动中最低 0.85。壁纸不参与缩放。animated 时走 ease-out。
+- (void)setDesktopPageScale:(CGFloat)scale animated:(BOOL)animated duration:(NSTimeInterval)duration;
+/// 后台呈现时把桌面显示出来（仍在任务窗口之下），让背景层模糊到的就是桌面页本身。
+/// 只改视图可见性，不动 isLauncherVisible 与持久化状态。
+- (void)showDesktopBehindBackground;
 /// 系统层级契约：LiveContainer → 桌面 → 后台 → 应用 → 导航与手势区。任何挂载后都走这里。
 - (void)layoutSystemLayers;
 - (void)toggleLauncher;

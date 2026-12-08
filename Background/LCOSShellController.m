@@ -307,6 +307,10 @@
         self.edgeBlockedTaskWindow.userInteractionEnabled = YES;
         self.edgeBlockedTaskWindow = nil;
     }
+    // 桌面滑动取消：页面从拖动中的缩放回到 100%，和背景撤离同一段 0.20 秒。
+    if (!self.isBackgroundVisible) {
+        [[LCOSCore sharedInstance] setDesktopPageScale:1.0 animated:YES duration:0.20];
+    }
     [self updateNavigation];
 }
 
@@ -359,6 +363,14 @@
     if (self.edgeBlockedTaskWindow) {
         self.edgeBlockedTaskWindow.userInteractionEnabled = YES;
         self.edgeBlockedTaskWindow = nil;
+    }
+    // 后台背景就是桌面页本身的模糊：应用在前台时桌面是 hidden 的，这里把它显示回来
+    // （仍在任务窗口之下），否则背景层模糊到的是一层空窗口，看着就是一块深色材质。
+    // 原生界面（fromLCOS=NO）的归途是 LiveContainer，不属于桌面页这一套。
+    if (self.fromLCOS) {
+        [[LCOSCore sharedInstance] showDesktopBehindBackground];
+        // 松手进后台：桌面页从拖动中的位置（最低 85%）收回到标准 90%。
+        [[LCOSCore sharedInstance] setDesktopPageScale:0.90 animated:YES duration:0.30];
     }
     self.isBackgroundVisible = YES;
     // 条要跟着卡片缩进卡片位再淡出：这段里边缘刷新别提前把它按成 0。
@@ -420,6 +432,8 @@
         ((LCOSPassThroughWindow *)weakSelf.overlay).backgroundView = nil;
         for (UIVisualEffectView *blur in weakSelf.hostBlurViews) [blur removeFromSuperview];
         [weakSelf.hostBlurViews removeAllObjects];
+        // 后台退场到应用：桌面页 0.90 → 1.00，和卡片放大同一段 0.30 秒。
+        [[LCOSCore sharedInstance] setDesktopPageScale:1.0 animated:YES duration:0.30];
         // 任务从后台回到前台，桌面必须像"从桌面启动应用"一样退场。否则
         // isLauncherVisible 一直停在 YES：应用收不到手指，右滑还会被判成"桌面进后台"。
         [[LCOSCore sharedInstance] hideLauncherForLaunchHandoff];
@@ -493,6 +507,8 @@
 
 - (void)hideBackground {
     if (!self.isBackgroundVisible || self.hidingBackground) return;
+    // 退出后台回桌面：桌面页 0.90 → 1.00，和背景模糊淡出同一条 0.30 秒曲线。
+    [[LCOSCore sharedInstance] setDesktopPageScale:1.0 animated:YES duration:0.30];
     LCOSBackgroundView *switcher = self.switcher;
     if (switcher && !switcher.exiting) {
         // 统一退场：卡片和背景先淡出 0.3 秒再收尾，不再是"啪"一下换成桌面。
@@ -512,6 +528,8 @@
 - (void)finishHideBackground {
     if (!self.isBackgroundVisible) return;
     LCOSBackgroundView *switcher = self.switcher;
+    // 收尾兜底：桌面落回 100%，避免任何中断把它停在 90%。
+    [[LCOSCore sharedInstance] setDesktopPageScale:1.0 animated:NO duration:0];
     self.isBackgroundVisible = NO;
     [switcher restoreTaskGeometry];
     [switcher removeFromSuperview];

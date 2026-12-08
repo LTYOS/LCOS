@@ -147,6 +147,9 @@ static const CGFloat kLCOSCompactMiddleX = 13.0;
 /// 后台期间被临时关掉交互的任务窗口；退出后台时逐个恢复。
 @property (nonatomic, strong) NSMutableArray<UIWindow *> *blockedWindows;
 @property (nonatomic, strong) NSMutableArray<NSNumber *> *blockedWindowValues;
+/// 宿主把触摸转发给客应用的那层容器（任务视图的父视图）：和窗口一起关。
+@property (nonatomic, strong) NSMutableArray<UIView *> *blockedContainers;
+@property (nonatomic, strong) NSMutableArray<NSNumber *> *blockedContainerValues;
 @property (nonatomic, strong) UILabel *emptyLabel;
 @property (nonatomic, weak) LCOSCardPlacement *draggedPlacement;
 @property (nonatomic, assign) CGPoint draggedBaseCenter;
@@ -363,13 +366,23 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
     [self restoreBlockedWindows];
     self.blockedWindows = [NSMutableArray array];
     self.blockedWindowValues = [NSMutableArray array];
+    self.blockedContainers = [NSMutableArray array];
+    self.blockedContainerValues = [NSMutableArray array];
     self.touchCurtains = [NSMutableArray array];
     [self refreshWindowBlockingForTasks:tasks];
-    // 场景窗口全量清单：下次若再出现"卡片还能操作"，一眼就能看出触摸可能落在哪一层。
+    // 全部已连接场景的窗口清单：下次若再出现"卡片还能操作"，一眼就能看出触摸可能落在哪一层。
     NSMutableString *list = [NSMutableString string];
-    for (UIWindow *window in self.window.windowScene.windows) {
-        [list appendFormat:@"%@:%.0f:%d:%.2f ", NSStringFromClass(window.class),
-            window.windowLevel, window.userInteractionEnabled ? 1 : 0, window.alpha];
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class]) continue;
+        for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+            [list appendFormat:@"%@:%.0f:%d:%.2f ", NSStringFromClass(window.class),
+                window.windowLevel, window.userInteractionEnabled ? 1 : 0, window.alpha];
+        }
+    }
+    NSMutableString *containerList = [NSMutableString string];
+    for (UIView *container in self.blockedContainers) {
+        [containerList appendFormat:@"%@:%d ", NSStringFromClass(container.class),
+            container.userInteractionEnabled ? 1 : 0];
     }
     NSMutableString *curtainList = [NSMutableString string];
     for (LCOSBackgroundCurtain *curtain in self.touchCurtains) {
@@ -377,33 +390,38 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
             NSStringFromCGRect(curtain.frame)];
     }
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"BG gate windows=%lu curtain=%lu frames=[%@] scene=[%@]",
-        (unsigned long)self.blockedWindows.count, (unsigned long)self.touchCurtains.count,
-        curtainList, list]];
-    // 后台期间每 0.25 秒巡检一次：宿主随时可能把应用层挂回来、或换一个窗口挂任务，
+        @"BG gate windows=%lu containers=[%@] curtain=%lu frames=[%@] scene=[%@]",
+        (unsigned long)self.blockedWindows.count, containerList,
+        (unsigned long)self.touchCurtains.count, curtainList, list]];
+    // 后台期间每 0.12 秒巡检一次：宿主随时可能把应用层挂回来、或换一个窗口挂任务，
     // 只做一次的话，幕会被压住、新窗口也没有门，"卡片还能操作"就是这样发生的。
     [self.curtainTimer invalidate];
     __weak typeof(self) weakSelf = self;
-    self.curtainTimer = [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *timer) {
+    self.curtainTimer = [NSTimer scheduledTimerWithTimeInterval:0.12 repeats:YES block:^(NSTimer *timer) {
         LCOSBackgroundView *view = weakSelf;
         if (!view) return;
         [view refreshWindowBlockingForTasks:view.taskViews];
     }];
 }
 
-// 门禁巡检：关窗口交互 + 每个含任务的窗口各一块幕。幂等，可以每 0.25 秒跑一次。
+// 门禁巡检：关窗口 + 宿主转发容器交互，并给每个含任务的窗口各放一块幕。幂等，可每 0.12 秒跑一次。
 - (void)refreshWindowBlockingForTasks:(NSArray<UIView *> *)tasks {
     if (!self.blockedWindows) self.blockedWindows = [NSMutableArray array];
     if (!self.blockedWindowValues) self.blockedWindowValues = [NSMutableArray array];
+    if (!self.blockedContainers) self.blockedContainers = [NSMutableArray array];
+    if (!self.blockedContainerValues) self.blockedContainerValues = [NSMutableArray array];
     if (!self.touchCurtains) self.touchCurtains = [NSMutableArray array];
     NSMutableArray<UIWindow *> *candidates = [NSMutableArray array];
-    UIWindowScene *scene = self.window.windowScene;
-    if (scene) [candidates addObjectsFromArray:scene.windows];
+    // 所有已连接场景的窗口，不只当前 scene：客应用的输入转发层可能挂在别的场景里。
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class]) continue;
+        [candidates addObjectsFromArray:((UIWindowScene *)scene).windows];
+    }
     for (UIView *task in tasks) {
         UIWindow *window = task.window;
         if (window && ![candidates containsObject:window]) [candidates addObject:window];
     }
-    NSUInteger before = self.blockedWindows.count;
+    NSUInteger beforeWindows = self.blockedWindows.count;
     for (UIWindow *window in candidates) {
         if (!window || window == self.window) continue;
         if ([NSStringFromClass(window.class) containsString:@"LCOSEdgeWindow"]) continue;
@@ -415,6 +433,19 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
             [self.blockedWindowValues addObject:@(window.userInteractionEnabled)];
         }
         if (window.userInteractionEnabled) window.userInteractionEnabled = NO;
+    }
+    // 宿主转发层：任务视图的父视图（VirtualWindowsHostView 一类）。它才是把手指
+    // 送进客进程的那一层，窗口被宿主重新抬起时它也要保持关闭。
+    NSUInteger beforeContainers = self.blockedContainers.count;
+    for (UIView *task in tasks) {
+        UIView *container = task.superview;
+        if (!container || container == self.window) continue;
+        if ([tasks containsObject:container]) continue;
+        if (![self.blockedContainers containsObject:container]) {
+            [self.blockedContainers addObject:container];
+            [self.blockedContainerValues addObject:@(container.userInteractionEnabled)];
+        }
+        if (container.userInteractionEnabled) container.userInteractionEnabled = NO;
     }
     // 第二道门：每个含任务的窗口各放一块全屏触摸幕。
     // 以前只盖第一张卡所在的窗口：宿主把任务挂到另一个窗口时，那个窗口没有任何门。
@@ -452,13 +483,22 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
             [curtain removeFromSuperview];
             [root addSubview:curtain];
         }
-        [root bringSubviewToFront:curtain];
+        if (root.subviews.lastObject != curtain) {
+            [root bringSubviewToFront:curtain];
+            // 宿主往幕上面又插了视图——这就是"卡片还能操作"的物理条件。
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"BG curtain refront window=%@ above=%@",
+                NSStringFromClass(window.class),
+                NSStringFromClass(root.subviews.lastObject.class)]];
+        }
     }
-    if (before > 0 && self.blockedWindows.count > before) {
+    if (self.blockedWindows.count > beforeWindows || self.blockedContainers.count > beforeContainers) {
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"BG gate reblock windows=%lu (+%lu)",
+            @"BG gate reblock windows=%lu (+%lu) containers=%lu (+%lu)",
             (unsigned long)self.blockedWindows.count,
-            (unsigned long)(self.blockedWindows.count - before)]];
+            (unsigned long)(self.blockedWindows.count - beforeWindows),
+            (unsigned long)self.blockedContainers.count,
+            (unsigned long)(self.blockedContainers.count - beforeContainers)]];
     }
 }
 
@@ -476,6 +516,13 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
     self.curtainTimer = nil;
     for (LCOSBackgroundCurtain *curtain in self.touchCurtains) [curtain removeFromSuperview];
     [self.touchCurtains removeAllObjects];
+    for (NSUInteger index = 0; index < self.blockedContainers.count; index++) {
+        UIView *container = self.blockedContainers[index];
+        NSNumber *value = index < self.blockedContainerValues.count ? self.blockedContainerValues[index] : nil;
+        if (container) container.userInteractionEnabled = value ? value.boolValue : YES;
+    }
+    [self.blockedContainers removeAllObjects];
+    [self.blockedContainerValues removeAllObjects];
     for (NSUInteger index = 0; index < self.blockedWindows.count; index++) {
         UIWindow *window = self.blockedWindows[index];
         NSNumber *value = index < self.blockedWindowValues.count ? self.blockedWindowValues[index] : nil;
@@ -990,7 +1037,7 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
     CGFloat targetRadius = [self cardRadiusForScale:scale];
     __weak typeof(self) weakSelf = self;
     // 纯 ease-out：没有弹簧就没有回弹，落位干净。0.68 秒：比 0.80 快一点，仍是从容吸附。
-    [UIView animateWithDuration:0.68 delay:0
+    [UIView animateWithDuration:0.60 delay:0
          options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
                       animations:^{
         task.transform = CGAffineTransformMakeScale(scale, scale);
@@ -1028,8 +1075,8 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
         CGFloat startX = finalCenter.x - (width * 0.55 + 80.0 * (CGFloat)fabs((double)delta));
         card.center = CGPointMake(startX, finalCenter.y);
         placement.baseCenter = finalCenter;
-        // 进场：越上层越先到、整体仍是慢速吸附，但比 1.0.148 的 0.75/speed 快一点。
-        NSTimeInterval duration = MIN(0.90, 0.64 / MAX(0.2, speed));
+        // 进场：越上层越先到、整体仍是吸附，但在 1.0.149 基础上再快一点点。
+        NSTimeInterval duration = MIN(0.80, 0.55 / MAX(0.2, speed));
         // 标签和卡片同步滑入：两者在同一个宿主坐标里，位移完全相同。
         LCOSCardBadge *label = placement.label;
         CGPoint labelFinal = label ? label.center : CGPointZero;
@@ -1065,12 +1112,19 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
         NSTimeInterval duration = MIN(0.45, 0.34 / MAX(0.2, speed));
         longest = MAX(longest, duration);
         CGPoint center = card.center;
+        LCOSCardBadge *label = placement.label;
+        CGPoint labelCenter = label.center;
+        // 标签和卡片走同一段位移、同一条曲线：以前只把标签 alpha 打到 0，
+        // 卡片滑走、标签原地淡掉，看着就是"标签没跟着退场"。
         [UIView animateWithDuration:duration delay:0
              options:UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionBeginFromCurrentState
                           animations:^{
             card.center = CGPointMake(center.x - (width + 260.0), center.y);
             card.alpha = 0;
-            placement.label.alpha = 0;
+            if (label) {
+                label.center = CGPointMake(labelCenter.x - (width + 260.0), labelCenter.y);
+                label.alpha = 0;
+            }
         } completion:nil];
     }
     [LCOSBackgroundView setBackdropAlpha:0 inHost:self.taskHost duration:0.30];
