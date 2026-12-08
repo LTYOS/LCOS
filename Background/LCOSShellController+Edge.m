@@ -132,7 +132,7 @@
         if (self.emptyDesktopSwipe) {
             // 只缩放桌面页：和进后台同一个进度，但不装背景层、不进后台。
             CGFloat travel = MAX(0, -translation.x);
-            CGFloat progress = MIN(1.0, travel / MAX(40.0, self.overlay.bounds.size.width * 0.21));
+            CGFloat progress = MIN(1.0, travel / MAX(20.0, self.overlay.bounds.size.width * 0.105));
             [[LCOSCore sharedInstance] setDesktopPageScale:(1.0 - 0.15 * progress) animated:NO duration:0];
             return;
         }
@@ -159,8 +159,8 @@
         self.travel = MAX(0, -translation.x);
         if (self.openingSwitcher) {
             // 桌面起手：背景随距离淡入，松手后卡片进场；取消时 resetTransition 会把这一层移除。
-            // 到全模糊的距离只需半屏的 21%（440 宽约 92pt），上一版 42% 要滑很长一段。
-            CGFloat progress = MIN(1.0, self.travel / MAX(40.0, self.overlay.bounds.size.width * 0.21));
+            // 到全模糊的距离只需屏宽的 10.5%（440 宽约 46pt），比上一版再短一半。
+            CGFloat progress = MIN(1.0, self.travel / MAX(20.0, self.overlay.bounds.size.width * 0.105));
             if (self.edgeBackdropHost) {
                 [LCOSBackgroundView setBackdropAlpha:progress inHost:self.edgeBackdropHost duration:0];
             }

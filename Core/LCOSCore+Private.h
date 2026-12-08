@@ -61,6 +61,10 @@ typedef NS_ENUM(NSInteger, LCOSNavigationMode) {
 @property (nonatomic, assign) CGRect pendingLaunchIconFrame;
 @property (nonatomic, copy) NSString *pendingLaunchIconBundleIdentifier;
 @property (nonatomic, assign) NSTimeInterval pendingLaunchIconStamp;
+/// 同一次点击里渲染的图标图片：冷启动时任务窗口还没有画面，用它做"从图标放大"的占位。
+@property (nonatomic, strong) UIImage *pendingLaunchIconImage;
+@property (nonatomic, copy) NSString *pendingLaunchIconImageBundleIdentifier;
+@property (nonatomic, assign) NSTimeInterval pendingLaunchIconImageStamp;
 @property (nonatomic, assign) CGPoint dockGestureStart;
 @property (nonatomic, strong) LCOSNavigationBar *navigationBar;
 @property (nonatomic, strong) LCOSBackgroundView *backgroundView;

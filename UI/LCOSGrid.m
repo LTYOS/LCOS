@@ -229,6 +229,20 @@
     return [self iconFrameForAppModel:appModel page:pageView inView:view];
 }
 
+- (UIView *)iconViewForAppModel:(LCOSAppModel *)appModel {
+    if (!appModel) return nil;
+    for (UIView *page in self.pages) {
+        for (UIView *subview in page.subviews) {
+            if (![subview isKindOfClass:LCOSAppIconView.class]) continue;
+            LCOSAppIconView *icon = (LCOSAppIconView *)subview;
+            if (icon.appModel == appModel) return icon;
+            if (icon.appModel.bundleIdentifier.length &&
+                [icon.appModel.bundleIdentifier isEqualToString:appModel.bundleIdentifier]) return icon;
+        }
+    }
+    return nil;
+}
+
 - (void)scrollToPage:(NSInteger)page animated:(BOOL)animated {
     if (page < 0 || page >= self.pages.count) return;
     self.currentPage = page;

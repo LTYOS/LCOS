@@ -118,8 +118,8 @@
     // 从桌面图标放大：点图标时记下了图标矩形（窗口坐标）。取得到就从图标位置和大小
     // 长到全屏，放大期间外面是"桌面页 90% + 模糊"；取不到退回原来的 0.92 中心缩放。
     CGRect launchIconInHost = CGRectZero;
+    LCOSAppModel *launchModel = appearing ? [self.tasks appModelForTask:task] : nil;
     if (appearing) {
-        LCOSAppModel *launchModel = [self.tasks appModelForTask:task];
         CGRect iconInWindow = [[LCOSCore sharedInstance] consumeLaunchIconFrameForBundleIdentifier:launchModel.bundleIdentifier];
         UIView *taskWindow = task.window;
         if (!CGRectIsEmpty(iconInWindow) && taskWindow) {
@@ -130,7 +130,8 @@
         ? 0.0 : launchIconInHost.size.width / task.bounds.size.width;
     BOOL iconZoom = appearing && iconScale >= 0.05 && iconScale <= 0.6;
     if (appearing) {
-        if (deferred) [coordinator clearDeferredAppearanceForView:task];
+        // 图标占位这条路自己负责露出，deferred 的 0.8 秒兜底留在原地当保险。
+        if (deferred && !iconZoom) [coordinator clearDeferredAppearanceForView:task];
         task.layer.masksToBounds = YES;
         CGPoint fullCenter = task.center;
         if (iconZoom) {
@@ -139,17 +140,45 @@
             [LCOSBackgroundView installBackdropInHost:host];
             [LCOSBackgroundView setBackdropAlpha:1 inHost:host duration:0];
             [[LCOSCore sharedInstance] setDesktopPageScale:0.90 animated:YES duration:0.28];
-            task.alpha = 1;
-            task.transform = CGAffineTransformMakeScale(iconScale, iconScale);
-            task.center = CGPointMake(CGRectGetMidX(launchIconInHost), CGRectGetMidY(launchIconInHost));
-            task.layer.cornerRadius = MAX(6.0, launchIconInHost.size.width * 0.2237);
+            // 任务先不露脸：冷启动时它还是一张空窗，直接缩放它只能看到桌面。
+            // 真正放大的是图标图片，落到全屏后任务才接上。
+            self.presentingIconZoom = YES;
+            task.alpha = 0;
+            task.transform = CGAffineTransformIdentity;
+            task.center = fullCenter;
+            task.layer.cornerRadius = 0;
+            UIImage *launchIconImage = [[LCOSCore sharedInstance] consumeLaunchIconImageForBundleIdentifier:launchModel.bundleIdentifier];
+            UIView *ghost = [[UIView alloc] initWithFrame:launchIconInHost];
+            ghost.userInteractionEnabled = NO;
+            ghost.backgroundColor = launchIconImage ? UIColor.clearColor : UIColor.secondarySystemBackgroundColor;
+            ghost.layer.cornerRadius = MAX(6.0, launchIconInHost.size.width * 0.2237);
+            ghost.layer.cornerCurve = kCACornerCurveContinuous;
+            ghost.layer.masksToBounds = YES;
+            if (launchIconImage) {
+                UIImageView *imageView = [[UIImageView alloc] initWithImage:launchIconImage];
+                imageView.frame = ghost.bounds;
+                imageView.contentMode = UIViewContentModeScaleAspectFill;
+                imageView.clipsToBounds = YES;
+                imageView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+                [ghost addSubview:imageView];
+            }
+            [host addSubview:ghost];
+            CGRect ghostTarget = host.bounds;
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                @"LCOS Desktop: app launch from icon=%@ scale=%.3f", NSStringFromCGRect(launchIconInHost), iconScale]];
-            [UIView animateWithDuration:0.28 delay:0 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState animations:^{
-                task.transform = CGAffineTransformIdentity;
-                task.center = fullCenter;
-                task.layer.cornerRadius = 0;
+                @"LCOS Desktop: app launch from icon=%@ scale=%.3f placeholder=%d",
+                NSStringFromCGRect(launchIconInHost), iconScale, launchIconImage ? 1 : 0]];
+            [UIView animateWithDuration:0.30 delay:0 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState animations:^{
+                ghost.frame = ghostTarget;
+                ghost.layer.cornerRadius = 0;
             } completion:^(BOOL finished) {
+                // 占位到位：任务接上，图片再淡掉半拍，避免硬切。
+                self.presentingIconZoom = NO;
+                task.alpha = 1;
+                [UIView animateWithDuration:0.12 delay:0 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState animations:^{
+                    ghost.alpha = 0;
+                } completion:^(BOOL done) {
+                    [ghost removeFromSuperview];
+                }];
                 [LCOSBackgroundView removeBackdropFromHost:host];
                 if (!finished) return;
                 task.userInteractionEnabled = YES;
@@ -223,7 +252,8 @@
             [[LCOSTaskRegistry shared] prepareAppIndex];
         });
         // 后台已经接管、或正在从卡片回应用：这里只读状态，绝不把交互改回来。
-        if (self.isBackgroundVisible || self.returningFromSwitcher) return;
+        // 图标占位还在放大时也不能把任务提前露出来。
+        if (self.isBackgroundVisible || self.returningFromSwitcher || self.presentingIconZoom) return;
         BOOL repaired = NO;
         if (live.hidden) { live.hidden = NO; repaired = YES; }
         if (live.alpha < 0.001) { live.alpha = 1; repaired = YES; }
@@ -507,6 +537,8 @@
     // 当前应用保持手势里的尺寸，交给 animateEntry 弹簧回卡片位。
     self.switcher.entryTask = presentedTask;
     [self.switcher setLiveTaskViews:tasks];
+    // 索引已在上面同步建好：能拿到的名称/图标这一刻就补齐，不等 0.35 秒那次。
+    [self.switcher refreshCardBadges];
     UIView *host = self.fromLCOS ? self.launcherView : presentedTask.superview;
     [self.switcher setNeedsLayout];
     [self.switcher layoutIfNeeded];
