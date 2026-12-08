@@ -27,6 +27,10 @@ typedef NSDictionary<NSString *, id> *LCOSCardInfo;
 - (CGFloat)cardScaleForTask:(UIView *)task;
 /// 退出后台：卡片按各自速度从屏幕左侧滑出，背景淡化，完成后回调。
 - (void)animateExitToLeftWithCompletion:(void (^)(void))completion;
+/// 退出后台的统一收尾：卡片与背景一起淡出（不再瞬间消失），完成后回调。
+- (void)fadeOutBackgroundWithCompletion:(void (^)(void))completion;
+/// 正在退场：收尾只做一次，避免重复淡出。
+@property (nonatomic, assign, readonly) BOOL exiting;
 /// 后台页被展示的时刻（CACurrentMediaTime）。刚展示的一小段里拒绝输入：
 /// 那时落在页面上的只可能是"打开后台的那根手指"的尾巴。
 @property (nonatomic, assign) NSTimeInterval presentedAt;

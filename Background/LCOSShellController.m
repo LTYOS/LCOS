@@ -469,6 +469,24 @@
 }
 
 - (void)hideBackground {
+    if (!self.isBackgroundVisible || self.hidingBackground) return;
+    LCOSBackgroundView *switcher = self.switcher;
+    if (switcher && !switcher.exiting) {
+        // 统一退场：卡片和背景先淡出 0.3 秒再收尾，不再是"啪"一下换成桌面。
+        self.hidingBackground = YES;
+        __weak typeof(self) weakSelf = self;
+        [switcher fadeOutBackgroundWithCompletion:^{
+            LCOSShellController *strongSelf = weakSelf;
+            if (!strongSelf) return;
+            strongSelf.hidingBackground = NO;
+            [strongSelf finishHideBackground];
+        }];
+        return;
+    }
+    [self finishHideBackground];
+}
+
+- (void)finishHideBackground {
     if (!self.isBackgroundVisible) return;
     LCOSBackgroundView *switcher = self.switcher;
     self.isBackgroundVisible = NO;

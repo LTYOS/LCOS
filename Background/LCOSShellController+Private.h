@@ -11,6 +11,10 @@
 @property (nonatomic, assign) BOOL fromLCOS;
 @property (nonatomic, assign) BOOL hasActiveTask;
 @property (nonatomic, assign) BOOL isBackgroundVisible;
+/// 淡出结束后真正的收尾（内部使用）。
+- (void)finishHideBackground;
+/// 正在淡出收尾：重复调用 hideBackground 不再叠加一次动画。
+@property (nonatomic, assign) BOOL hidingBackground;
 @property (nonatomic, weak) UIWindow *overlay;
 @property (nonatomic, weak) UIView *launcherView;
 @property (nonatomic, weak) UIView *navigationZone;
