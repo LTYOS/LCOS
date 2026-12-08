@@ -1,6 +1,7 @@
 #import "LCOSCore+Private.h"
 #import "LCOSLogManager.h"
 #import <objc/message.h>
+#import <objc/runtime.h>
 
 // Transparent regions pass touches to the native host. Only an active shell's
 // background or actual navigation zone may consume touches.
@@ -251,6 +252,61 @@
 - (UIView *)navigationTouchZone {
     // 单一触摸面改为挂在内容窗口上的窗口级手势，overlay 不再交出任何触摸区。
     return nil;
+}
+
+@end
+
+#pragma mark - 窗口级门禁
+
+// 后台页在台上时置位：任何非 LCOS 窗口的 hitTest 直接返回 nil。
+BOOL LCOSBackgroundGateActive = NO;
+
+static UIView *(*LCOSWindowHitTestOriginal)(id, SEL, CGPoint, UIEvent *) = NULL;
+
+static UIView *LCOSWindowHitTestGate(id self, SEL _cmd, CGPoint point, UIEvent *event) {
+    if (LCOSBackgroundGateActive && [self isKindOfClass:UIWindow.class]) {
+        UIWindow *window = (UIWindow *)self;
+        NSString *name = NSStringFromClass(window.class);
+        BOOL ownsScreen = [name hasPrefix:@"LCOS"];
+        BOOL systemLayer = window.windowLevel >= UIWindowLevelAlert - 0.5;
+        if (!ownsScreen && !systemLayer) {
+            static NSUInteger LCOSWindowGateLogs = 0;
+            if (LCOSWindowGateLogs < 200) {
+                LCOSWindowGateLogs += 1;
+                [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                    @"BG win hit win=%@ level=%.0f point=%.0f,%.0f -> nil",
+                    name, window.windowLevel, point.x, point.y]];
+            }
+            return nil;
+        }
+    }
+    return LCOSWindowHitTestOriginal(self, _cmd, point, event);
+}
+
+@interface LCOSWindowGateLoader : NSObject
+@end
+
+@implementation LCOSWindowGateLoader
+
++ (void)load {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        SEL selector = @selector(hitTest:withEvent:);
+        Method inherited = class_getInstanceMethod(UIWindow.class, selector);
+        if (!inherited) return;
+        // UIWindow 自己不一定实现 hitTest:。直接 setImplementation 会改到 UIView，
+        // 变成每个视图都进这个函数。先用 addMethod 给 UIWindow 单独加一层；只有它
+        // 本来就有自己的实现时才替换。
+        const char *types = method_getTypeEncoding(inherited);
+        IMP current = method_getImplementation(inherited);
+        if (class_addMethod(UIWindow.class, selector, (IMP)LCOSWindowHitTestGate, types)) {
+            LCOSWindowHitTestOriginal = (void *)current;
+        } else {
+            Method own = class_getInstanceMethod(UIWindow.class, selector);
+            LCOSWindowHitTestOriginal = (void *)method_getImplementation(own);
+            method_setImplementation(own, (IMP)LCOSWindowHitTestGate);
+        }
+    });
 }
 
 @end

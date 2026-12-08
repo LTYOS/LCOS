@@ -47,6 +47,10 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)recordLaunchIconFrame:(CGRect)frame forBundleIdentifier:(NSString *)bundleIdentifier;
 /// 取走并清掉记录的图标矩形；bundle 不匹配或超过 6 秒返回 CGRectZero。
 - (CGRect)consumeLaunchIconFrameForBundleIdentifier:(NSString *)bundleIdentifier;
+/// 同一个图标再记一张渲染图：冷启动任务窗口没有画面时，用它做放大占位。
+- (void)recordLaunchIconImage:(nullable UIImage *)image forBundleIdentifier:(NSString *)bundleIdentifier;
+/// 取走并清掉记录的图标图片；bundle 不匹配或超过 6 秒返回 nil。
+- (nullable UIImage *)consumeLaunchIconImageForBundleIdentifier:(NSString *)bundleIdentifier;
 /// 系统层级契约：LiveContainer → 桌面 → 后台 → 应用 → 导航与手势区。任何挂载后都走这里。
 - (void)layoutSystemLayers;
 - (void)toggleLauncher;
