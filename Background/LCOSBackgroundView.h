@@ -40,6 +40,7 @@ typedef NSDictionary<NSString *, id> *LCOSCardInfo;
 /// 后台背景：任务宿主里的 SystemThinMaterialDark + 轻压暗。起手就装，
 /// 进后台复用同一层，取消或回桌面时移除。
 + (void)installBackdropInHost:(UIView *)host;
++ (void)setBackdropAlpha:(CGFloat)alpha inHost:(UIView *)host duration:(NSTimeInterval)duration;
 + (void)removeBackdropFromHost:(UIView *)host;
 /// 卡片就是真实任务视图：按卡片矩形做 transform，不截图、不隐藏。
 - (void)setLiveTaskViews:(NSArray<UIView *> *)taskViews;

@@ -164,6 +164,8 @@ static const CGFloat kLCOSCompactMiddleX = 13.0;
 /// 拖动期间锁定的翻页目标：方向反转也不再中途换目标，免得卡片来回横跳。
 @property (nonatomic, assign) NSInteger deckLockedTarget;
 @property (nonatomic, assign) BOOL deckLockValid;
+/// 左滑吸附时刚淡出 1 号位的那张：留在原地保持透明，动画结束再静默挪出屏幕。
+@property (nonatomic, weak) UIView *settleDepartingTask;
 - (UIView *)commonHostForTasks:(NSArray<UIView *> *)tasks;
 - (void)installBackdropForTasks:(NSArray<UIView *> *)tasks;
 - (LCOSCardBadge *)badgeForTask:(UIView *)task;
@@ -171,10 +173,10 @@ static const CGFloat kLCOSCompactMiddleX = 13.0;
 - (CGFloat)cardLeftForDelta:(NSInteger)delta focus:(NSUInteger)focus count:(NSUInteger)count;
 - (CGFloat)cardLeftForDelta:(NSInteger)delta;
 - (CGFloat)cardHeightDeltaForDelta:(NSInteger)delta;
-- (CGFloat)cardAlphaForX:(CGFloat)x;
+- (CGFloat)heightDeltaForDeltaClamped:(NSInteger)delta;
+- (CGFloat)slotAlphaForDelta:(NSInteger)delta;
 - (CGFloat)speedFactorForDelta:(NSInteger)delta;
 - (NSInteger)deckFocusTarget;
-- (CGFloat)leftForDelta:(NSInteger)delta index:(NSUInteger)index;
 - (void)animateCardsInFromLeftExcluding:(UIView *)exclude;
 - (void)animateExitToLeftWithCompletion:(void (^)(void))completion;
 - (void)clearAncestorRoundingForTasks:(NSArray<UIView *> *)tasks;
@@ -260,26 +262,27 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
 
 + (void)installBackdropInHost:(UIView *)host {
     if (!host) return;
-    NSArray<UIView *> *views = objc_getAssociatedObject(host, kLCOSBackdropKey);
-    if (![views isKindOfClass:NSArray.class] || views.count != 2) {
-        UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialDark]];
-        blur.userInteractionEnabled = NO;
-        blur.accessibilityElementsHidden = YES;
-        UIView *dim = [[UIView alloc] init];
-        dim.backgroundColor = [UIColor colorWithWhite:0 alpha:0.06];
-        dim.userInteractionEnabled = NO;
-        views = @[blur, dim];
-        objc_setAssociatedObject(host, kLCOSBackdropKey, views, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    // 每次都新建：复用上次的视图会把"上一次残留的透明度"带回来，
+    // 表现就是"第一次滑动能看到后台背景、第二次不会"。先彻底移除旧的一层。
+    NSArray<UIView *> *old = objc_getAssociatedObject(host, kLCOSBackdropKey);
+    if ([old isKindOfClass:NSArray.class]) {
+        for (UIView *view in old) [view removeFromSuperview];
     }
-    UIView *blur = views.firstObject;
-    UIView *dim = views.lastObject;
+    UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialDark]];
+    blur.userInteractionEnabled = NO;
+    blur.accessibilityElementsHidden = YES;
+    UIView *dim = [[UIView alloc] init];
+    dim.backgroundColor = [UIColor colorWithWhite:0 alpha:0.06];
+    dim.userInteractionEnabled = NO;
+    NSArray<UIView *> *views = @[blur, dim];
+    objc_setAssociatedObject(host, kLCOSBackdropKey, views, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     for (UIView *view in views) {
         view.frame = host.bounds;
         view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         view.alpha = 1.0;
     }
-    if (blur.superview != host) [host insertSubview:blur atIndex:0];
-    if (dim.superview != host) [host insertSubview:dim aboveSubview:blur];
+    [host insertSubview:blur atIndex:0];
+    [host insertSubview:dim aboveSubview:blur];
 }
 
 // 退场时背景跟卡片一起淡化。
@@ -566,15 +569,16 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
     return kLCOSSizeDeltas[delta + 2];
 }
 
-// 透明度按卡片当前 x 求值：1 号位 80%，2 号位起 100%，中间线性过渡，
-// 所以 2 号滑到 1 号位时会平滑变淡，不会跳。
-- (CGFloat)cardAlphaForX:(CGFloat)x {
-    CGFloat x1 = [self cardLeftForDelta:-2];
-    CGFloat x2 = [self cardLeftForDelta:-1];
-    if (x2 - x1 < 1.0) return (x <= x1) ? 0.8 : 1.0;
-    CGFloat t = (x - x1) / (x2 - x1);
-    t = MAX(0.0, MIN(1.0, t));
-    return 0.8 + 0.2 * t;
+// 高度的槽位增量：1 号位最小、4 号位最大；更远的卡按最近槽位取，避免几何断档。
+- (CGFloat)heightDeltaForDeltaClamped:(NSInteger)delta {
+    NSInteger d = MAX(-2, MIN(1, delta));
+    return kLCOSSizeDeltas[d + 2];
+}
+
+// 槽位透明度：1 号位 80%，2 号位起 100%。
+- (CGFloat)slotAlphaForDelta:(NSInteger)delta {
+    CGFloat slot = (CGFloat)(delta + 2);
+    return 0.8 + 0.2 * MAX(0.0, MIN(1.0, slot));
 }
 
 // 一页的拖动距离 = 0.9 张卡宽（440 屏约 270pt）。上一版用两个焦点槽位之差（80pt）
@@ -590,25 +594,21 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
     return MAX(-1.0, MIN(1.0, self.deckShiftX / distance));
 }
 
-// 透明度按"槽位进度"求值：1 号位 80%、2 号位起 100%，中间随移动线性过渡。
-// 1 号位是淡入淡出位：左滑原地淡出、右滑原地淡入，绝不跳变。
+// 透明度：位置、尺寸、透明度都由同一个翻页进度驱动。
+// 1 号位是纯淡入淡出位——右滑那张只在 1 号位淡入、左滑那张只在 1 号位淡出，位置都不动。
 - (CGFloat)alphaForDelta:(NSInteger)delta rect:(CGRect)rect {
-    CGFloat play = [self deckPlayProgress];
+    NSInteger index = (NSInteger)self.focusIndex + delta;
+    if (index < 0 || index >= (NSInteger)self.placements.count) return 0.0;
+    CGFloat p = fabs([self deckPlayProgress]);
     NSInteger target = [self deckFocusTarget];
-    NSInteger targetDelta = delta - (target - (NSInteger)self.focusIndex);
-    CGFloat slotA = (CGFloat)(delta + 2);
-    CGFloat slotB = (CGFloat)(targetDelta + 2);
-    CGFloat slot = slotA + (slotB - slotA) * fabs(play);
-    CGFloat base = 0.8 + 0.2 * MAX(0.0, MIN(1.0, slot));
-    if (play > 0.0 && delta <= -2) {
-        // 左滑：1 号位那张钉着不动，随进度淡出。
-        return base * MAX(0.0, 1.0 - play);
-    }
-    if (play < 0.0 && targetDelta == -2 && delta <= -3) {
-        // 右滑：要进 1 号位的那张钉着不动，随进度在原地淡入到 80%。
-        return base * MIN(1.0, -play);
-    }
-    return base;
+    BOOL dragging = fabs(self.deckShiftX) >= 0.5 && target != (NSInteger)self.focusIndex;
+    NSInteger dB = index - target;
+    if (dragging && delta <= -3 && dB == -2) return 0.8 * p;          // 右滑：原地淡入
+    if (dragging && delta <= -2 && dB <= -3) return 0.8 * (1.0 - p);   // 左滑：原地淡出
+    if (delta <= -3 || dB <= -3) return 0.0;
+    CGFloat aA = [self slotAlphaForDelta:delta];
+    CGFloat aB = [self slotAlphaForDelta:dB];
+    return dragging ? (aA + (aB - aA) * p) : aA;
 }
 
 // 每张卡的速度系数：越上层越快，越下层越慢（手风琴、进场、退场共用）。
@@ -633,46 +633,55 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
     return target;
 }
 
-// 拖动时的横向位置：在两套布局之间插值（A=当前焦点，B=目标焦点）。
-// 每张卡到 B 的距离不同，同一个进度下自然是手风琴：上层走得快、下层走得慢。
-- (CGFloat)leftForDelta:(NSInteger)delta index:(NSUInteger)index {
-    CGFloat a = [self cardLeftForDelta:delta];
-    if (fabs(self.deckShiftX) < 0.5) return a;
-    NSInteger target = [self deckFocusTarget];
-    if (target == (NSInteger)self.focusIndex) {
-        // 已经翻到最左或最右：没有下一页可去，只做橡皮筋拉伸。
-        CGFloat weight = 0.56;
-        if (delta <= -1) weight = 0.34;
-        else if (delta >= 1) weight = 0.44;
-        return a + self.deckShiftX * weight;
-    }
-    CGFloat progress = [self deckPlayProgress];
-    NSInteger targetDelta = (NSInteger)index - target;
-    // 1 号位是淡入淡出位：左右两个方向都不让卡片从屏外滑进、滑出这个位置。
-    // 左滑时它留在原地淡出，右滑时它留在原地淡入（透明度在 alphaForDelta 里算）。
-    if (targetDelta == -2) {
-        return [self cardLeftForDelta:-2 focus:(NSUInteger)target count:self.placements.count];
-    }
-    if (targetDelta <= -3) return a;   // 更老的卡留在屏外，不参与这次翻页
-    CGFloat b = [self cardLeftForDelta:targetDelta focus:(NSUInteger)target count:self.placements.count];
-    return a + (b - a) * progress;
-}
-
-// 卡片高度 = 基准高度 ×（任务自身宽高比 / 屏幕宽高比）：4 张时位置与宽度不变，
-// 任务窗口不是全屏几何时卡片也不会比画面高出一截或短一截。
+// 卡片矩形：拖动时按"当前槽位 → 目标槽位"插值，位置和尺寸一起平滑过渡。
+// 1 号位只做淡入淡出：进入和离开那一张都钉在 1 号位、尺寸也固定成 1 号位。
 - (CGRect)cardRectForDelta:(NSInteger)delta index:(NSUInteger)index task:(UIView *)task {
     CGFloat width = self.bounds.size.width;
-    CGFloat baseWidth = [self cardWidth];
     CGFloat baseHeight = [self cardHeight];
-    if (width < 1 || baseHeight < 1 || baseWidth < 1) return CGRectZero;
+    if (width < 1 || baseHeight < 1) return CGRectZero;
     CGFloat screenAspect = self.bounds.size.height / MAX(1.0, width);
     CGFloat taskAspect = [self aspectForTask:task];
     CGFloat aspectFactor = taskAspect / MAX(0.01, screenAspect);
-    CGFloat height = MAX(80.0, (baseHeight + [self cardHeightDeltaForDelta:delta]) * aspectFactor);
+    NSInteger dA = (NSInteger)index - (NSInteger)self.focusIndex;
+    NSInteger target = [self deckFocusTarget];
+    NSInteger dB = (NSInteger)index - target;
+    CGFloat p = fabs([self deckPlayProgress]);
+    BOOL dragging = fabs(self.deckShiftX) >= 0.5 && target != (NSInteger)self.focusIndex;
+
+    if (self.placements.count <= 1) {
+        CGFloat height = baseHeight * aspectFactor;
+        CGFloat cardWidth = height / MAX(0.01, taskAspect);
+        return CGRectMake((width - cardWidth) / 2.0,
+                          self.bounds.size.height * kLCOSCardCenterY - height / 2.0,
+                          cardWidth, height);
+    }
+
+    CGFloat heightDelta = baseHeight + [self heightDeltaForDeltaClamped:dA];
+    CGFloat x = [self cardLeftForDelta:dA];
+    if (task == self.settleDepartingTask) {
+        heightDelta = baseHeight + [self heightDeltaForDeltaClamped:-2];
+        x = [self cardLeftForDelta:-2];
+    } else if (dragging && dA <= -3 && dB == -2) {
+        // 右滑：这张只在 1 号位淡入，不从屏外滑进来。
+        heightDelta = baseHeight + [self heightDeltaForDeltaClamped:-2];
+        x = [self cardLeftForDelta:-2];
+    } else if (dragging && dA <= -2 && dB <= -3) {
+        // 左滑：这张只在 1 号位淡出，不跟着整排滑出屏幕。
+        heightDelta = baseHeight + [self heightDeltaForDeltaClamped:-2];
+        x = [self cardLeftForDelta:-2];
+    } else if (dA <= -3 || dB <= -3) {
+        heightDelta = baseHeight;
+        x = -width;
+    } else if (dragging) {
+        CGFloat hA = baseHeight + [self heightDeltaForDeltaClamped:dA];
+        CGFloat hB = baseHeight + [self heightDeltaForDeltaClamped:dB];
+        heightDelta = hA + (hB - hA) * p;
+        CGFloat xA = [self cardLeftForDelta:dA];
+        CGFloat xB = [self cardLeftForDelta:dB focus:(NSUInteger)target count:self.placements.count];
+        x = xA + (xB - xA) * p;
+    }
+    CGFloat height = MAX(80.0, heightDelta * aspectFactor);
     CGFloat cardWidth = height / MAX(0.01, taskAspect);
-    CGFloat x;
-    if (self.placements.count <= 1) x = (width - cardWidth) / 2.0;
-    else x = [self leftForDelta:delta index:index];
     CGFloat y = self.bounds.size.height * kLCOSCardCenterY - height / 2.0;
     return CGRectMake(x, y, cardWidth, height);
 }
@@ -939,9 +948,9 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
     task.layer.zPosition = 60;
     CGFloat targetRadius = [self cardRadiusForScale:scale];
     __weak typeof(self) weakSelf = self;
-    [UIView animateWithDuration:0.75 delay:0
-         usingSpringWithDamping:1.0 initialSpringVelocity:0.0
-                         options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
+    // 纯 ease-out：没有弹簧就没有回弹，落位干净。
+    [UIView animateWithDuration:0.80 delay:0
+         options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
                       animations:^{
         task.transform = CGAffineTransformMakeScale(scale, scale);
         task.center = center;
@@ -986,8 +995,7 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
         CGFloat shift = finalCenter.x - startX;
         if (label) label.center = CGPointMake(labelFinal.x - shift, labelFinal.y);
         [UIView animateWithDuration:duration delay:0
-             usingSpringWithDamping:1.0 initialSpringVelocity:0.0
-                             options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
+             options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
                           animations:^{
             card.center = finalCenter;
             if (label) label.center = labelFinal;
@@ -1166,19 +1174,31 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"BG deck settle progress=%.2f v=%.0f focus=%ld->%ld",
         progress, velocity.x, (long)focus, (long)target]];
+    // 左滑翻页时，原来 1 号位那张要留在原地淡出，不能跟着吸附动画滑出屏幕。
+    if (advanced && target > focus && focus >= 2 && focus - 2 < (NSInteger)self.placements.count) {
+        self.settleDepartingTask = ((LCOSCardPlacement *)self.placements[(NSUInteger)(focus - 2)]).task;
+    } else {
+        self.settleDepartingTask = nil;
+    }
     self.deckDragging = NO;
     self.deckLockValid = NO;
     self.deckShiftX = 0;
     self.focusIndex = (NSUInteger)MAX(0, target);
     // 缓慢吸附：0.55 秒 ease-out，卡片、透明度、标签在同一个动画块里落位，不回弹。
+    __weak typeof(self) weakSelf = self;
     [UIView animateWithDuration:0.55 delay:0
          options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
                       animations:^{
-        [self layoutCards];
+        [weakSelf layoutCards];
     } completion:^(BOOL finished) {
+        LCOSBackgroundView *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        // 刚淡出的那张已经透明：这一步静默把它挪回屏幕外，画面上看不到移动。
+        strongSelf.settleDepartingTask = nil;
+        [UIView performWithoutAnimation:^{ [strongSelf layoutCards]; }];
         if (finished) {
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                @"LCOS Switcher: card focus=%ld count=%ld", (long)self.focusIndex, (long)count]];
+                @"LCOS Switcher: card focus=%ld count=%ld", (long)strongSelf.focusIndex, (long)count]];
         }
     }];
 }
@@ -1201,13 +1221,8 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
             @"BG drag axis=%@ t=(%.0f,%.0f)", self.deckDragging ? @"deck" : @"vertical",
             translation.x, translation.y]];
         if (self.deckDragging) {
-            // 翻页目标在起手时锁定：方向反转只调进度、不换目标，卡片不会来回横跳。
-            NSInteger focus = (NSInteger)self.focusIndex;
-            NSInteger dir = translation.x < 0 ? 1 : -1;
-            NSInteger locked = focus + dir;
-            if (locked < 0 || locked >= (NSInteger)self.placements.count) locked = focus;
-            self.deckLockedTarget = locked;
-            self.deckLockValid = YES;
+            // 目标先不锁：位移超过 24pt 再确认方向，避免手指初始抖动把整排带反方向。
+            self.deckLockValid = NO;
         } else {
             LCOSCardPlacement *placement = [self placementAtPoint:[gesture locationInView:self]];
             if (!placement) return;
@@ -1222,16 +1237,19 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
     }
     if (self.deckDragging) {
         if (gesture.state == UIGestureRecognizerStateChanged) {
-            // 反向超过 40pt 才重新锁另一侧：小抖动不改目标。
-            if (self.deckLockValid) {
-                BOOL lockedForward = self.deckLockedTarget > (NSInteger)self.focusIndex;
-                if ((translation.x > 40 && lockedForward) || (translation.x < -40 && !lockedForward)) {
-                    NSInteger focus = (NSInteger)self.focusIndex;
-                    NSInteger dir = translation.x < 0 ? 1 : -1;
-                    NSInteger locked = focus + dir;
-                    if (locked < 0 || locked >= (NSInteger)self.placements.count) locked = focus;
-                    self.deckLockedTarget = locked;
+            if (!self.deckLockValid) {
+                // 位移超过 24pt 才确认方向并开始跟手；确认前整排不动。
+                if (fabs(translation.x) < 24.0) {
+                    self.deckShiftX = 0;
+                    [self layoutCards];
+                    return;
                 }
+                NSInteger focus = (NSInteger)self.focusIndex;
+                NSInteger dir = translation.x < 0 ? 1 : -1;
+                NSInteger locked = focus + dir;
+                if (locked < 0 || locked >= (NSInteger)self.placements.count) locked = focus;
+                self.deckLockedTarget = locked;
+                self.deckLockValid = YES;
             }
             CGFloat dx = translation.x;
             BOOL canForward = (NSInteger)self.focusIndex + 1 < (NSInteger)self.placements.count;

@@ -77,11 +77,16 @@
     if ([LCOSCore sharedInstance].isBackgroundVisible) {
         UIView *switcher = self.backgroundView;
         if (switcher && !switcher.hidden && switcher.alpha > 0.01) {
-            static NSUInteger LCOSBackgroundGateLogs = 0;
-            if (LCOSBackgroundGateLogs < 30) {
-                LCOSBackgroundGateLogs += 1;
+            // 每根手指按下记一条、不设上限：上一版的上限正好在卡片区域被吃完，
+            // 结果"卡片上的触摸到底进了哪一层"没有证据。
+            BOOL began = NO;
+            for (UITouch *touch in event.allTouches) {
+                if (touch.phase == UITouchPhaseBegan) { began = YES; break; }
+            }
+            if (began) {
                 [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                    @"BG gate overlay hit x=%.0f y=%.0f -> switcher", point.x, point.y]];
+                    @"BG gate touch x=%.0f y=%.0f win=%@ level=%.0f -> switcher",
+                    point.x, point.y, NSStringFromClass(self.class), self.windowLevel]];
             }
             return switcher;
         }

@@ -13,6 +13,7 @@
 #import "LCOSCore+Private.h"
 #import "LCOSTaskRegistry.h"
 #import "LCOSLayout.h"
+#import "LCOSBackgroundView.h"
 #import <QuartzCore/QuartzCore.h>
 #import <math.h>
 
@@ -29,9 +30,14 @@
     if (self.isDesktopFrontmost && !self.hasActiveTask) {
         self.transitionActive = YES;
         self.openingSwitcher = YES;
-        if (![LCOSCore sharedInstance].edgeBarFollowActive) {
-            self.navigationBar.transform = CGAffineTransformIdentity;
-            self.navigationBar.alpha = 1;
+        self.navigationBar.transform = CGAffineTransformIdentity;
+        self.navigationBar.alpha = 1;
+        // 桌面滑动：起手就把后台背景装成透明，之后按滑动距离渐显（桌面慢慢变模糊）。
+        UIView *host = [self.tasks runningTasksFromLCOS:self.fromLCOS].firstObject.superview;
+        if (host) {
+            [LCOSBackgroundView installBackdropInHost:host];
+            [LCOSBackgroundView setBackdropAlpha:0 inHost:host duration:0];
+            self.edgeBackdropHost = host;
         }
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: edge begin (desktop to switcher)", self.name]];
         return;
@@ -50,10 +56,8 @@
         [LCOSBackgroundView installBackdropInHost:host];
         self.edgeBackdropHost = host;
     }
-    if (![LCOSCore sharedInstance].edgeBarFollowActive) {
-        self.navigationBar.transform = CGAffineTransformIdentity;
-        self.navigationBar.alpha = 1;
-    }
+    self.navigationBar.transform = CGAffineTransformIdentity;
+    self.navigationBar.alpha = 1;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: navigation began", self.name]];
 }
 
@@ -104,10 +108,8 @@
             return;
         }
         // 只亮条，不进转场：是否起手由 Changed 的距离决定。
-        if (![LCOSCore sharedInstance].edgeBarFollowActive) {
-            self.navigationBar.transform = CGAffineTransformIdentity;
-            self.navigationBar.alpha = 1;
-        }
+        self.navigationBar.transform = CGAffineTransformIdentity;
+        self.navigationBar.alpha = 1;
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: edge armed", self.name]];
         return;
     }
@@ -136,7 +138,15 @@
             return;
         }
         self.travel = MAX(0, -translation.x);
-        if (self.openingSwitcher || self.launchingBackground) return;
+        if (self.openingSwitcher) {
+            // 桌面起手：背景随距离淡入，松手后卡片进场；取消时 resetTransition 会把这一层移除。
+            CGFloat progress = MIN(1.0, self.travel / MAX(80.0, self.overlay.bounds.size.width * 0.42));
+            if (self.edgeBackdropHost) {
+                [LCOSBackgroundView setBackdropAlpha:progress inHost:self.edgeBackdropHost duration:0];
+            }
+            return;
+        }
+        if (self.launchingBackground) return;
         if (self.travel >= 8) {
             if (self.dwellTimer && hypot(point.x - self.dwellPoint.x, point.y - self.dwellPoint.y) > 6) {
                 [self cancelDwell];
@@ -236,11 +246,7 @@
     self.activeTask.layer.cornerRadius = [LCOSLayout value:@"sheetRadius"];
     self.activeTask.layer.cornerCurve = kCACornerCurveContinuous;
     self.activeTask.layer.masksToBounds = YES;
-    // 条贴着应用画面走：几何直接取应用当前在窗口里的矩形，条的中心跟它的右边缘
-    // 同一条竖线，缩放用同一个值。以前用"屏幕中心等比"近似，手指一停条就弹回右缘。
-    CGRect appRect = [self.activeTask convertRect:self.activeTask.bounds toView:self.overlay];
-    CGPoint barCenter = CGPointMake(CGRectGetMaxX(appRect) + 4.0, CGRectGetMidY(appRect));
-    [[LCOSCore sharedInstance] followEdgeBarWithScale:scale center:barCenter];
+    // 条固定在原位：不再跟随应用画面缩放或平移。
 }
 
 - (void)finishTransitionHome:(BOOL)home cancelled:(BOOL)cancelled {

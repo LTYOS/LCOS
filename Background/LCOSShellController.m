@@ -113,7 +113,8 @@
     BOOL appearing = !self.returningFromSwitcher && (deferred || (self.fromLCOS && wasOffStage));
     [task.layer removeAllAnimations];
     task.hidden = NO;
-    task.userInteractionEnabled = YES;
+    // 出场动画期间保持不可交互：回应用/打开应用时，上一张卡的手指尾巴不能落进正在放大的应用。
+    task.userInteractionEnabled = NO;
     if (appearing) {
         if (deferred) [coordinator clearDeferredAppearanceForView:task];
         task.alpha = 0;
@@ -126,11 +127,23 @@
             task.layer.cornerRadius = 0;
         } completion:^(BOOL finished) {
             if (!finished) return;
+            task.userInteractionEnabled = YES;
             task.layer.masksToBounds = NO;
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: task appearance animated", self.name]];
         }];
     } else {
+        task.userInteractionEnabled = YES;
         task.alpha = 1;
+    }
+    if (appearing) {
+        // 兜底：出场动画被打断（completion 不回调）时，0.4 秒后也要把交互还回去。
+        __weak UIView *weakAnimated = task;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.40 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            UIView *live = weakAnimated;
+            if (!live) return;
+            if (self.isBackgroundVisible) return;
+            if (!live.userInteractionEnabled) live.userInteractionEnabled = YES;
+        });
     }
     [self updateNavigation];
     // The pass-through window caches the edge zone; refresh it now that this
@@ -160,12 +173,14 @@
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.60 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             [[LCOSTaskRegistry shared] prepareAppIndex];
         });
-        // 后台已经接管：这里只读状态，绝不把交互改回来，否则卡片又能操作应用。
-        if (self.isBackgroundVisible) return;
+        // 后台已经接管、或正在从卡片回应用：这里只读状态，绝不把交互改回来。
+        if (self.isBackgroundVisible || self.returningFromSwitcher) return;
         BOOL repaired = NO;
         if (live.hidden) { live.hidden = NO; repaired = YES; }
         if (live.alpha < 0.001) { live.alpha = 1; repaired = YES; }
-        if (!live.userInteractionEnabled) { live.userInteractionEnabled = YES; repaired = YES; }
+        // 出场动画还在跑（transform 不是 1）就先别开交互，等动画完成自己会开。
+        BOOL animating = fabs(live.transform.a - 1.0) > 0.001 || fabs(live.transform.d - 1.0) > 0.001;
+        if (!live.userInteractionEnabled && !animating) { live.userInteractionEnabled = YES; repaired = YES; }
         // 父链只修宿主的多任务容器，绝不碰应用自己的视图。
         if (host && [NSStringFromClass(host.class).lowercaseString containsString:@"virtualwindowshostview"]) {
             if (host.hidden) { host.hidden = NO; repaired = YES; }
@@ -280,8 +295,6 @@
     self.travel = 0;
     [self cancelDwell];
     // 进后台时条要保持手势里的缩放，才能跟着卡片缩进卡片位；其余路径才归一。
-    // 跟手标记必须在这里清掉：下一次手势要重新从 flashEdgeBar 起手。
-    [LCOSCore sharedInstance].edgeBarFollowActive = NO;
     if (!self.isBackgroundVisible) self.navigationBar.transform = CGAffineTransformIdentity;
     // 这里不再碰 alpha：条的亮与淡只由 LCOSCore 的 flashEdgeBar / fadeEdgeBar 管。
     // 以前清零，后台点卡片回应用时条刚被 presentTask 点亮就被抹掉，要等下一次事件才出现。
@@ -431,11 +444,8 @@
     self.activeTask = nil;
     self.hasActiveTask = NO;
     [self resetTransition];
-    // 条跟着卡片缩到卡片位（应用进入时是收缩的那张卡），再淡出。
-    CGRect retractRect = [self.switcher cardRectForTask:presentedTask];
-    CGPoint retractCenter = CGPointMake(CGRectGetMidX(retractRect), CGRectGetMidY(retractRect));
-    [[LCOSCore sharedInstance] retractEdgeBarToScale:[self.switcher cardScaleForTask:presentedTask]
-                                              center:retractCenter];
+    // 条不再跟随：进后台直接淡出，回应用再淡入。
+    [[LCOSCore sharedInstance] fadeEdgeBar];
     // 这次手势已经出了结果（进了后台）。抬手时只收尾，不能再判成一次"后台右滑"。
     self.edgeGestureConsumed = YES;
     [LCOSCore.sharedInstance layoutSystemLayers];
