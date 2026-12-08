@@ -54,8 +54,16 @@
     [[LCOSLogManager sharedManager] forceLog:@"LCOS Launcher: grid allocation stage"];
     self.grid = [[LCOSGrid alloc] initWithFrame:self.pageContainer.bounds];
     self.grid.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    __weak typeof(self) weakLauncher = self;
     self.grid.onAppTapped = ^(LCOSAppModel *appModel) {
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Launcher: app tapped - %@", appModel.displayName]];
+        // 先把图标矩形记下来：任务就绪后 presentTask 用它做"从图标放大到全屏"。
+        LCOSLauncherView *launcher = weakLauncher;
+        if (launcher && launcher.view.window) {
+            CGRect iconFrame = [launcher.grid iconFrameForAppModel:appModel inView:launcher.view.window];
+            [[LCOSCore sharedInstance] recordLaunchIconFrame:iconFrame
+                                         forBundleIdentifier:appModel.bundleIdentifier];
+        }
         [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"LCOSLauncherVisible"];
         [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"LCOSLaunchFromDesktop"];
         [appModel launch];
@@ -109,6 +117,14 @@
     }
     // 布局重排后按当前缩放重新应用（缩放中旋转/改布局也不会跳）。
     [self updatePageScale:self.pageScale];
+}
+
+- (CGRect)iconFrameForAppModel:(LCOSAppModel *)appModel inView:(UIView *)view {
+    return [self.grid iconFrameForAppModel:appModel inView:view];
+}
+
+- (CGRect)iconFrameForAppModel:(LCOSAppModel *)appModel onCurrentPageInView:(UIView *)view {
+    return [self.grid iconFrameForAppModel:appModel onCurrentPageInView:view];
 }
 
 - (void)updatePageScale:(CGFloat)scale {

@@ -21,6 +21,7 @@
 @property (nonatomic, strong) NSArray<LCOSAppModel *> *allApps;
 @property (nonatomic, assign) CGSize lastLayoutSize;
 @property (nonatomic, copy) NSDictionary<NSString *, NSNumber *> *lastLayoutValues;
+- (CGRect)iconFrameForAppModel:(LCOSAppModel *)appModel page:(UIView *)pageView inView:(UIView *)view;
 @end
 
 @implementation LCOSGrid
@@ -195,6 +196,37 @@
     self.pageControl.currentPageIndicatorTintColor = UIColor.whiteColor;
     self.pageControl.pageIndicatorTintColor = [UIColor colorWithWhite:1.0 alpha:0.35];
     self.scrollView.contentSize = CGSizeMake(width * self.pages.count, height);
+}
+
+// 图标矩形：LCOSAppIconView 是 pageView 的直接子视图，appModel 就是判断依据。
+// 只做坐标换算，不缓存——翻页、改布局之后每次都能拿到当前位置。
+- (CGRect)iconFrameForAppModel:(LCOSAppModel *)appModel page:(UIView *)pageView inView:(UIView *)view {
+    if (!appModel || !pageView || !view) return CGRectZero;
+    for (UIView *subview in pageView.subviews) {
+        if (![subview isKindOfClass:LCOSAppIconView.class]) continue;
+        LCOSAppIconView *icon = (LCOSAppIconView *)subview;
+        if (icon.appModel != appModel && ![icon.appModel.bundleIdentifier isEqualToString:appModel.bundleIdentifier]) continue;
+        if (!icon.superview) return CGRectZero;
+        CGRect rect = [view convertRect:icon.frame fromView:icon.superview];
+        return CGRectIsEmpty(rect) ? CGRectZero : rect;
+    }
+    return CGRectZero;
+}
+
+- (CGRect)iconFrameForAppModel:(LCOSAppModel *)appModel inView:(UIView *)view {
+    if (!appModel || !view || self.pages.count == 0) return CGRectZero;
+    for (UIView *page in self.pages) {
+        CGRect rect = [self iconFrameForAppModel:appModel page:page inView:view];
+        if (!CGRectIsEmpty(rect)) return rect;
+    }
+    return CGRectZero;
+}
+
+- (CGRect)iconFrameForAppModel:(LCOSAppModel *)appModel onCurrentPageInView:(UIView *)view {
+    if (!appModel || !view || self.pages.count == 0) return CGRectZero;
+    NSInteger page = MAX(0, MIN((NSInteger)self.pages.count - 1, self.currentPage));
+    UIView *pageView = self.pages[(NSUInteger)page];
+    return [self iconFrameForAppModel:appModel page:pageView inView:view];
 }
 
 - (void)scrollToPage:(NSInteger)page animated:(BOOL)animated {

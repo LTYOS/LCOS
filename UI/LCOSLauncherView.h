@@ -4,6 +4,7 @@
 
 @class LCOSGrid;
 @class LCOSDock;
+@class LCOSAppModel;
 
 @interface LCOSLauncherView : UIViewController
 
@@ -17,5 +18,9 @@
 @property (nonatomic, assign, readonly) CGFloat pageScale;
 /// 设置页面缩放。内部会自己处理布局被重排时的 transform 还原与重设。
 - (void)updatePageScale:(CGFloat)scale;
+/// 应用图标在所有页里的矩形（换算到 view 坐标）；找不到返回 CGRectZero。
+- (CGRect)iconFrameForAppModel:(LCOSAppModel *)appModel inView:(UIView *)view;
+/// 应用图标在当前页的矩形（换算到 view 坐标）；当前页没有它返回 CGRectZero。
+- (CGRect)iconFrameForAppModel:(LCOSAppModel *)appModel onCurrentPageInView:(UIView *)view;
 
 @end
