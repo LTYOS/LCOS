@@ -112,10 +112,10 @@
         self.dwellReached = NO;
         self.openingSwitcher = NO;
         self.startX = point.x;
-        // 桌面且没有后台任务：iOS 的空主屏不会因为右划就打开多任务。
+        // 桌面且没有后台任务：不打开后台，但桌面页照样跟着滑动缩小（不出模糊），松手回 100%。
         if (self.isDesktopFrontmost && ![self.tasks hasRunningTasksFromLCOS:self.fromLCOS]) {
-            self.edgeRejected = YES;
-            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: edge ignored, no background task", self.name]];
+            self.emptyDesktopSwipe = YES;
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: empty desktop swipe armed", self.name]];
             return;
         }
         // 只亮条，不进转场：是否起手由 Changed 的距离决定。
@@ -128,6 +128,13 @@
     if (gesture.state == UIGestureRecognizerStateChanged) {
         if (self.edgeRejected || self.edgeGestureConsumed) return;
         CGPoint translation = [gesture translationInView:self.overlay];
+        if (self.emptyDesktopSwipe) {
+            // 只缩放桌面页：和进后台同一个进度，但不装背景层、不进后台。
+            CGFloat travel = MAX(0, -translation.x);
+            CGFloat progress = MIN(1.0, travel / MAX(40.0, self.overlay.bounds.size.width * 0.21));
+            [[LCOSCore sharedInstance] setDesktopPageScale:(1.0 - 0.15 * progress) animated:NO duration:0];
+            return;
+        }
         if (self.edgeStartedInBackground) {
             // 只记位移，不碰卡片：后台页的手势只有一个结果——回桌面。
             self.travel = MAX(0, -translation.x);
@@ -177,6 +184,12 @@
         gesture.state == UIGestureRecognizerStateFailed) {
         self.edgeGestureActive = NO;
         [self cancelDwell];
+        if (self.emptyDesktopSwipe) {
+            self.emptyDesktopSwipe = NO;
+            [[LCOSCore sharedInstance] setDesktopPageScale:1.0 animated:YES duration:0.20];
+            [self resetTransition];
+            return;
+        }
         BOOL startedInBackground = self.edgeStartedInBackground;
         BOOL consumed = self.edgeGestureConsumed;
         self.edgeStartedInBackground = NO;
@@ -302,6 +315,38 @@
     // 从当前缩放继续缩一点再淡出，不能先弹回 0.94 再淡（那会先放大一下）。
     CGFloat currentScale = self.activeTask.transform.a;
     UIView *backdropHost = self.edgeBackdropHost;
+    // 应用回桌面：它在当前页有图标就缩回图标位置，没有就维持原来的中心收缩。
+    CGRect homeIcon = CGRectZero;
+    if (self.fromLCOS && self.activeTask) {
+        LCOSAppModel *model = [self.tasks appModelForTask:self.activeTask];
+        UIView *taskWindow = self.activeTask.window;
+        if (model.bundleIdentifier.length && taskWindow && LCOSCore.sharedInstance.launcherView) {
+            CGRect iconInWindow = [LCOSCore.sharedInstance.launcherView iconFrameForAppModel:model onCurrentPageInView:taskWindow];
+            if (!CGRectIsEmpty(iconInWindow)) {
+                homeIcon = [self.activeTask.superview convertRect:iconInWindow fromView:taskWindow];
+            }
+        }
+    }
+    CGFloat homeIconScale = (CGRectIsEmpty(homeIcon) || self.activeTask.bounds.size.width < 1)
+        ? 0.0 : homeIcon.size.width / self.activeTask.bounds.size.width;
+    BOOL iconShrink = homeIconScale >= 0.05 && homeIconScale <= 0.6;
+    if (iconShrink) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOSShell: home shrink icon=%@ scale=%.3f", NSStringFromCGRect(homeIcon), homeIconScale]];
+        self.activeTask.layer.masksToBounds = YES;
+        [UIView animateWithDuration:0.24 delay:0 options:UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionBeginFromCurrentState animations:^{
+            self.activeTask.transform = CGAffineTransformMakeScale(homeIconScale, homeIconScale);
+            self.activeTask.center = CGPointMake(CGRectGetMidX(homeIcon), CGRectGetMidY(homeIcon));
+            self.activeTask.alpha = 0;
+            self.activeTask.layer.cornerRadius = MAX(6.0, homeIcon.size.width * 0.2237);
+            self.navigationBar.alpha = 0;
+            [LCOSBackgroundView setBackdropAlpha:0 inHost:backdropHost duration:0];
+        } completion:^(BOOL finished) {
+            [self clearEdgeBackdrop];
+            [self returnHome];
+        }];
+        return;
+    }
     [UIView animateWithDuration:0.24 delay:0 options:UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionBeginFromCurrentState animations:^{
         self.activeTask.transform = CGAffineTransformMakeScale(currentScale * 0.86, currentScale * 0.86);
         self.activeTask.alpha = 0;

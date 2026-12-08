@@ -11,6 +11,9 @@ typedef NSDictionary<NSString *, id> *LCOSCardInfo;
 @property (nonatomic, copy) BOOL (^onActivateTask)(UIView *taskView);
 @property (nonatomic, copy) BOOL (^onCloseTask)(UIView *taskView);
 @property (nonatomic, copy) void (^onTaskPresented)(UIView *taskView);
+/// 退场第一帧回调（带本次退场时长）：桌面页要和卡片同步开始放大，
+/// 不能等卡片飞完才动。两条退场路径（左滑、整体淡出）都会触发。
+@property (nonatomic, copy) void (^onExitBegan)(NSTimeInterval duration);
 /// 卡片上方的名称与图标，返回 @{@"name": NSString, @"icon": UIImage}；可以返回 nil。
 @property (nonatomic, copy) LCOSCardInfo (^taskInfoProvider)(UIView *taskView);
 @property (nonatomic, copy, readonly) NSArray<UIView *> *taskViews;

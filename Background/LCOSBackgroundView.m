@@ -466,7 +466,9 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
         [self.touchCurtains removeObject:curtain];
     }
     for (UIWindow *window in taskWindows) {
-        UIView *root = window.rootViewController.view ?: window;
+        // 幕直接挂在窗口上，不挂 rootViewController.view：宿主就是往 root 里插视图的，
+        // 挂在 root 里 120ms 就会被压到下面（日志 BG curtain refront 的成因）。
+        UIView *root = window;
         LCOSBackgroundCurtain *curtain = nil;
         for (LCOSBackgroundCurtain *candidate in self.touchCurtains) {
             if (candidate.superview == root || candidate.window == window) { curtain = candidate; break; }
@@ -483,13 +485,16 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
             [curtain removeFromSuperview];
             [root addSubview:curtain];
         }
-        if (root.subviews.lastObject != curtain) {
+        UIView *above = root.subviews.lastObject;
+        if (above != curtain) {
             [root bringSubviewToFront:curtain];
             // 宿主往幕上面又插了视图——这就是"卡片还能操作"的物理条件。
+            // 必须在提层之前读 above，否则永远打印成幕自己。
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                @"BG curtain refront window=%@ above=%@",
+                @"BG curtain refront window=%@ above=%@ interaction=%d",
                 NSStringFromClass(window.class),
-                NSStringFromClass(root.subviews.lastObject.class)]];
+                above ? NSStringFromClass(above.class) : @"nil",
+                above ? (above.userInteractionEnabled ? 1 : 0) : -1]];
         }
     }
     if (self.blockedWindows.count > beforeWindows || self.blockedContainers.count > beforeContainers) {
@@ -1037,7 +1042,7 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
     CGFloat targetRadius = [self cardRadiusForScale:scale];
     __weak typeof(self) weakSelf = self;
     // 纯 ease-out：没有弹簧就没有回弹，落位干净。0.68 秒：比 0.80 快一点，仍是从容吸附。
-    [UIView animateWithDuration:0.60 delay:0
+    [UIView animateWithDuration:0.52 delay:0
          options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
                       animations:^{
         task.transform = CGAffineTransformMakeScale(scale, scale);
@@ -1075,8 +1080,8 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
         CGFloat startX = finalCenter.x - (width * 0.55 + 80.0 * (CGFloat)fabs((double)delta));
         card.center = CGPointMake(startX, finalCenter.y);
         placement.baseCenter = finalCenter;
-        // 进场：越上层越先到、整体仍是吸附，但在 1.0.149 基础上再快一点点。
-        NSTimeInterval duration = MIN(0.80, 0.55 / MAX(0.2, speed));
+        // 进场：越上层越先到、整体仍是吸附，但在 1.0.150 基础上再快一点点。
+        NSTimeInterval duration = MIN(0.70, 0.48 / MAX(0.2, speed));
         // 标签和卡片同步滑入：两者在同一个宿主坐标里，位移完全相同。
         LCOSCardBadge *label = placement.label;
         CGPoint labelFinal = label ? label.center : CGPointZero;
@@ -1095,6 +1100,8 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
 - (void)animateExitToLeftWithCompletion:(void (^)(void))completion {
     CGFloat width = self.bounds.size.width;
     NSTimeInterval longest = 0.20;
+    // 第一帧就通知外面：桌面页从现在开始 90% → 100%，和卡片同步。
+    if (self.onExitBegan) self.onExitBegan(0.45);
     for (NSUInteger index = 0; index < self.placements.count; index++) {
         LCOSCardPlacement *placement = self.placements[index];
         UIView *card = placement.task;
@@ -1148,6 +1155,7 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
     }
     self.exiting = YES;
     self.presentingTask = YES;
+    if (self.onExitBegan) self.onExitBegan(0.30);
     for (LCOSCardPlacement *placement in [self.placements copy]) {
         [UIView animateWithDuration:0.30 delay:0
              options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState

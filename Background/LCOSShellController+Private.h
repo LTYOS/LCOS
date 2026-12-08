@@ -37,6 +37,8 @@
 @property (nonatomic, assign) BOOL edgeGestureActive;
 /// 桌面无后台任务时按下边缘：整次手势都不响应。
 @property (nonatomic, assign) BOOL edgeRejected;
+/// 桌面没有后台任务时的边缘滑动：只缩放桌面页、不打开后台、不出模糊。
+@property (nonatomic, assign) BOOL emptyDesktopSwipe;
 /// 转场起手时间。超过 1 秒仍没有手势在飞，说明状态卡住了。
 @property (nonatomic, assign) NSTimeInterval transitionArmedAt;
 @property (nonatomic, assign) BOOL launchingBackground;

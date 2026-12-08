@@ -115,26 +115,75 @@
     task.hidden = NO;
     // 出场动画期间保持不可交互：回应用/打开应用时，上一张卡的手指尾巴不能落进正在放大的应用。
     task.userInteractionEnabled = NO;
+    // 从桌面图标放大：点图标时记下了图标矩形（窗口坐标）。取得到就从图标位置和大小
+    // 长到全屏，放大期间外面是"桌面页 90% + 模糊"；取不到退回原来的 0.92 中心缩放。
+    CGRect launchIconInHost = CGRectZero;
+    if (appearing) {
+        LCOSAppModel *launchModel = [self.tasks appModelForTask:task];
+        CGRect iconInWindow = [[LCOSCore sharedInstance] consumeLaunchIconFrameForBundleIdentifier:launchModel.bundleIdentifier];
+        UIView *taskWindow = task.window;
+        if (!CGRectIsEmpty(iconInWindow) && taskWindow) {
+            launchIconInHost = [task.superview convertRect:iconInWindow fromView:taskWindow];
+        }
+    }
+    CGFloat iconScale = (CGRectIsEmpty(launchIconInHost) || task.bounds.size.width < 1)
+        ? 0.0 : launchIconInHost.size.width / task.bounds.size.width;
+    BOOL iconZoom = appearing && iconScale >= 0.05 && iconScale <= 0.6;
     if (appearing) {
         if (deferred) [coordinator clearDeferredAppearanceForView:task];
-        task.alpha = 0;
-        task.transform = CGAffineTransformMakeScale(0.92, 0.92);
-        task.layer.cornerRadius = 26;
         task.layer.masksToBounds = YES;
-        [UIView animateWithDuration:0.28 delay:0 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState animations:^{
+        CGPoint fullCenter = task.center;
+        if (iconZoom) {
+            UIView *host = task.superview;
+            // 放大期间外面就是后台那一层：桌面页 90% + 模糊。
+            [LCOSBackgroundView installBackdropInHost:host];
+            [LCOSBackgroundView setBackdropAlpha:1 inHost:host duration:0];
+            [[LCOSCore sharedInstance] setDesktopPageScale:0.90 animated:YES duration:0.28];
             task.alpha = 1;
-            task.transform = CGAffineTransformIdentity;
-            task.layer.cornerRadius = 0;
-        } completion:^(BOOL finished) {
-            if (!finished) return;
-            task.userInteractionEnabled = YES;
-            task.layer.masksToBounds = NO;
-            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: task appearance animated", self.name]];
-        }];
+            task.transform = CGAffineTransformMakeScale(iconScale, iconScale);
+            task.center = CGPointMake(CGRectGetMidX(launchIconInHost), CGRectGetMidY(launchIconInHost));
+            task.layer.cornerRadius = MAX(6.0, launchIconInHost.size.width * 0.2237);
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"LCOS Desktop: app launch from icon=%@ scale=%.3f", NSStringFromCGRect(launchIconInHost), iconScale]];
+            [UIView animateWithDuration:0.28 delay:0 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState animations:^{
+                task.transform = CGAffineTransformIdentity;
+                task.center = fullCenter;
+                task.layer.cornerRadius = 0;
+            } completion:^(BOOL finished) {
+                [LCOSBackgroundView removeBackdropFromHost:host];
+                if (!finished) return;
+                task.userInteractionEnabled = YES;
+                task.layer.masksToBounds = NO;
+                [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: task appearance animated", self.name]];
+            }];
+        } else {
+            // 取不到图标矩形：仍然是"打开应用 → 桌面页收 90%"，只是从中心 0.92 放大。
+            [[LCOSCore sharedInstance] setDesktopPageScale:0.90 animated:YES duration:0.28];
+            task.alpha = 0;
+            task.transform = CGAffineTransformMakeScale(0.92, 0.92);
+            task.layer.cornerRadius = 26;
+            [UIView animateWithDuration:0.28 delay:0 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState animations:^{
+                task.alpha = 1;
+                task.transform = CGAffineTransformIdentity;
+                task.layer.cornerRadius = 0;
+            } completion:^(BOOL finished) {
+                if (!finished) return;
+                task.userInteractionEnabled = YES;
+                task.layer.masksToBounds = NO;
+                [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: task appearance animated", self.name]];
+            }];
+        }
     } else {
         task.userInteractionEnabled = YES;
         task.alpha = 1;
     }
+    // 桌面不在前台时背景统一 90%：卡片回应用是 90→100 的放大过程，落位后（隐藏状态下）
+    // 回到 90%，下一次进后台一打开就是 90%。
+    __weak typeof(self) weakLauncherState = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.34 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (weakLauncherState.isBackgroundVisible) return;
+        [[LCOSCore sharedInstance] setDesktopPageScale:0.90 animated:NO duration:0];
+    });
     if (appearing) {
         // 兜底：出场动画被打断（completion 不回调）时，0.4 秒后也要把交互还回去。
         __weak UIView *weakAnimated = task;
@@ -293,6 +342,7 @@
     self.dwellReached = NO;
     self.edgeGestureActive = NO;
     self.edgeRejected = NO;
+    self.emptyDesktopSwipe = NO;
     self.transitionArmedAt = 0;
     self.travel = 0;
     [self cancelDwell];
@@ -411,6 +461,10 @@
     // The desktop is never re-parented. It stays inside its container and the
     // layer contract puts it below the switcher and the chrome.
     self.switcher.onHome = ^{ [self hideBackground]; };
+    // 退场第一帧就把桌面页放大回 100%：和卡片滑出/淡出同一条曲线，不再等退场结束。
+    self.switcher.onExitBegan = ^(NSTimeInterval duration) {
+        [[LCOSCore sharedInstance] setDesktopPageScale:1.0 animated:YES duration:duration];
+    };
     self.switcher.onActivateTask = ^BOOL(UIView *task) {
         return [[LCOSTaskRegistry shared] isTaskRunning:task];
     };
@@ -507,11 +561,10 @@
 
 - (void)hideBackground {
     if (!self.isBackgroundVisible || self.hidingBackground) return;
-    // 退出后台回桌面：桌面页 0.90 → 1.00，和背景模糊淡出同一条 0.30 秒曲线。
-    [[LCOSCore sharedInstance] setDesktopPageScale:1.0 animated:YES duration:0.30];
     LCOSBackgroundView *switcher = self.switcher;
     if (switcher && !switcher.exiting) {
         // 统一退场：卡片和背景先淡出 0.3 秒再收尾，不再是"啪"一下换成桌面。
+        // 桌面页 90% → 100% 由后台页的第一帧回调 onExitBegan 启动，和卡片同一条曲线。
         self.hidingBackground = YES;
         __weak typeof(self) weakSelf = self;
         [switcher fadeOutBackgroundWithCompletion:^{
@@ -522,6 +575,8 @@
         }];
         return;
     }
+    // 没有可退场的页面（或已经在退场）：兜底把桌面页放大回 100%。
+    [[LCOSCore sharedInstance] setDesktopPageScale:1.0 animated:YES duration:0.20];
     [self finishHideBackground];
 }
 
