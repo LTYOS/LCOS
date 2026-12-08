@@ -43,6 +43,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// 后台呈现时把桌面显示出来（仍在任务窗口之下），让背景层模糊到的就是桌面页本身。
 /// 只改视图可见性，不动 isLauncherVisible 与持久化状态。
 - (void)showDesktopBehindBackground;
+/// 桌面图标被点时记下图标矩形（窗口坐标），presentTask 用它做"从图标放大"。
+- (void)recordLaunchIconFrame:(CGRect)frame forBundleIdentifier:(NSString *)bundleIdentifier;
+/// 取走并清掉记录的图标矩形；bundle 不匹配或超过 6 秒返回 CGRectZero。
+- (CGRect)consumeLaunchIconFrameForBundleIdentifier:(NSString *)bundleIdentifier;
 /// 系统层级契约：LiveContainer → 桌面 → 后台 → 应用 → 导航与手势区。任何挂载后都走这里。
 - (void)layoutSystemLayers;
 - (void)toggleLauncher;
