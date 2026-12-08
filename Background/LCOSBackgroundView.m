@@ -5,6 +5,9 @@
 #import <objc/runtime.h>
 #import <math.h>
 
+/// 由 LCOSCore+Window 的窗口级门禁维护：后台在台上时任何非 LCOS 窗口都不接受触摸。
+extern BOOL LCOSBackgroundGateActive;
+
 CGFloat const LCOSSwitcherCardScale = 0.681;
 
 // 卡片垂直中心（占屏高）。折叠槽位都以屏宽比例定义，换机型不用改代码。
@@ -130,6 +133,41 @@ static const CGFloat kLCOSCompactMiddleX = 13.0;
 
 @end
 
+#pragma mark - 应用侧探针
+
+// 只观察、永不开始的手势：挂在任务视图和它的父容器上。
+// 后台期间如果有手指从任何路径真的到了应用这一层，它一定先在这里留一行记录；
+// 以前"应用到底有没有收到手指"只能靠猜，就是因为缺这条探针。
+@interface LCOSPassiveTouchProbe : UIGestureRecognizer
+@end
+
+@implementation LCOSPassiveTouchProbe
+
+- (instancetype)init {
+    self = [super initWithTarget:nil action:nil];
+    if (self) {
+        self.cancelsTouchesInView = NO;
+        self.delaysTouchesBegan = NO;
+        self.delaysTouchesEnded = NO;
+    }
+    return self;
+}
+
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    UITouch *touch = touches.anyObject;
+    UIWindow *window = self.view.window;
+    CGPoint point = [touch locationInView:window];
+    static NSUInteger LCOSAppTouchLogs = 0;
+    if (LCOSAppTouchLogs < 120) {
+        LCOSAppTouchLogs += 1;
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"APP touch x=%.0f y=%.0f win=%@ view=%@",
+            point.x, point.y, NSStringFromClass(window.class), NSStringFromClass(self.view.class)]];
+    }
+}
+
+@end
+
 #pragma mark -
 
 @interface LCOSBackgroundView () <UIGestureRecognizerDelegate>
@@ -160,6 +198,12 @@ static const CGFloat kLCOSCompactMiddleX = 13.0;
 @property (nonatomic, strong) NSMutableArray<LCOSBackgroundCurtain *> *touchCurtains;
 /// 后台期间定时把幕重新置顶：宿主可能把应用层重新挂到窗口最上面。
 @property (nonatomic, strong) NSTimer *curtainTimer;
+/// 应用窗口/容器/任务视图上的手势识别器：hitTest 之外唯一能把手指送进应用的路，
+/// 后台期间统一关掉，退出后台逐个恢复原值。
+@property (nonatomic, strong) NSMutableArray<UIGestureRecognizer *> *blockedRecognizers;
+@property (nonatomic, strong) NSMutableArray<NSNumber *> *blockedRecognizerValues;
+/// 应用侧探针（永不开始），只用来证明手指有没有到过应用层。
+@property (nonatomic, strong) NSMutableArray<LCOSPassiveTouchProbe *> *probeRecognizers;
 /// 退场中：卡片/背景只淡出一次。
 @property (nonatomic, assign) BOOL exiting;
 /// 拖动期间锁定的翻页目标：方向反转也不再中途换目标，免得卡片来回横跳。
@@ -182,6 +226,8 @@ static const CGFloat kLCOSCompactMiddleX = 13.0;
 - (void)restoreAncestorRounding;
 - (CGFloat)aspectForTask:(UIView *)task;
 - (void)blockTaskWindowsForTasks:(NSArray<UIView *> *)tasks;
+/// 应用侧探针：挂在任务视图和它的父容器上，只记录、不抢触摸。
+- (void)installTouchProbesForTasks:(NSArray<UIView *> *)tasks;
 - (void)restoreBlockedWindows;
 - (LCOSCardPlacement *)placementForTask:(UIView *)task;
 - (LCOSCardPlacement *)placementAtPoint:(CGPoint)point;
@@ -362,8 +408,27 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
 
 // 后台页期间把场景里所有可交互窗口（overlay、边缘窗口、系统弹窗层除外）整体关掉交互。
 // 参考项目靠独立 OverviewWindow 做到这点；客应用可能挂在任何窗口上，所以整场景扫一遍。
+- (void)installTouchProbesForTasks:(NSArray<UIView *> *)tasks {
+    if (!self.probeRecognizers) self.probeRecognizers = [NSMutableArray array];
+    for (LCOSPassiveTouchProbe *probe in self.probeRecognizers) [probe.view removeGestureRecognizer:probe];
+    [self.probeRecognizers removeAllObjects];
+    for (UIView *task in tasks) {
+        NSMutableArray<UIView *> *hosts = [NSMutableArray array];
+        if (task.superview) [hosts addObject:task.superview];
+        [hosts addObject:task];
+        for (UIView *host in hosts) {
+            LCOSPassiveTouchProbe *probe = [[LCOSPassiveTouchProbe alloc] init];
+            [host addGestureRecognizer:probe];
+            [self.probeRecognizers addObject:probe];
+        }
+    }
+}
+
 - (void)blockTaskWindowsForTasks:(NSArray<UIView *> *)tasks {
     [self restoreBlockedWindows];
+    // 窗口级门禁立即生效：从这一刻起，任何非 LCOS 窗口的 hitTest 都返回 nil，
+    // 不再依赖"这份清单有没有扫到那个窗口"。
+    LCOSBackgroundGateActive = YES;
     self.blockedWindows = [NSMutableArray array];
     self.blockedWindowValues = [NSMutableArray array];
     self.blockedContainers = [NSMutableArray array];
@@ -447,6 +512,37 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
         }
         if (container.userInteractionEnabled) container.userInteractionEnabled = NO;
     }
+    // 第三道门：手势识别器。窗口 interaction 只挡住"新的命中"，而已挂在窗口或
+    // 容器上的转发手势照样能拿到手指，把触摸送进应用进程——这是前几版所有窗口都关了、
+    // 日志却全是 -> switcher 时，应用还能动的唯一物理条件。
+    if (!self.blockedRecognizers) self.blockedRecognizers = [NSMutableArray array];
+    if (!self.blockedRecognizerValues) self.blockedRecognizerValues = [NSMutableArray array];
+    NSMutableArray<UIView *> *recognizerHosts = [NSMutableArray array];
+    [recognizerHosts addObjectsFromArray:self.blockedWindows];
+    [recognizerHosts addObjectsFromArray:self.blockedContainers];
+    [recognizerHosts addObjectsFromArray:tasks];
+    NSMutableArray<NSString *> *inventory = [NSMutableArray array];
+    NSUInteger beforeRecognizers = self.blockedRecognizers.count;
+    for (UIView *host in recognizerHosts) {
+        if (!host || host == self) continue;
+        for (UIGestureRecognizer *recognizer in host.gestureRecognizers) {
+            if ([recognizer isKindOfClass:LCOSPassiveTouchProbe.class]) continue;
+            if (![self.blockedRecognizers containsObject:recognizer]) {
+                [self.blockedRecognizers addObject:recognizer];
+                [self.blockedRecognizerValues addObject:@(recognizer.enabled)];
+                [inventory addObject:[NSString stringWithFormat:@"%@:%@", NSStringFromClass(recognizer.class),
+                    NSStringFromClass([recognizer.delegate class])]];
+            }
+            if (recognizer.enabled) recognizer.enabled = NO;
+        }
+    }
+    if (self.blockedRecognizers.count > beforeRecognizers) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"BG fwd disabled=+%lu gr=[%@] hosts=%lu",
+            (unsigned long)(self.blockedRecognizers.count - beforeRecognizers),
+            [inventory componentsJoinedByString:@" "], (unsigned long)recognizerHosts.count]];
+    }
+
     // 第二道门：每个含任务的窗口各放一块全屏触摸幕。
     // 以前只盖第一张卡所在的窗口：宿主把任务挂到另一个窗口时，那个窗口没有任何门。
     NSMutableArray<UIWindow *> *taskWindows = [NSMutableArray array];
@@ -535,6 +631,16 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
     }
     [self.blockedWindows removeAllObjects];
     [self.blockedWindowValues removeAllObjects];
+    for (NSUInteger index = 0; index < self.blockedRecognizers.count; index++) {
+        UIGestureRecognizer *recognizer = self.blockedRecognizers[index];
+        NSNumber *value = index < self.blockedRecognizerValues.count ? self.blockedRecognizerValues[index] : nil;
+        if (recognizer) recognizer.enabled = value ? value.boolValue : YES;
+    }
+    [self.blockedRecognizers removeAllObjects];
+    [self.blockedRecognizerValues removeAllObjects];
+    for (LCOSPassiveTouchProbe *probe in self.probeRecognizers) [probe.view removeGestureRecognizer:probe];
+    [self.probeRecognizers removeAllObjects];
+    LCOSBackgroundGateActive = NO;
 }
 
 #pragma mark - 卡片装配
@@ -555,6 +661,7 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
     [self installBackdropForTasks:validTasks];
     [self clearAncestorRoundingForTasks:validTasks];
     [self blockTaskWindowsForTasks:validTasks];
+    [self installTouchProbesForTasks:validTasks];
     BOOL siblingLabels = (self.taskHost != nil);
     for (UIView *task in validTasks) {
         if (task.superview != self.taskHost) { siblingLabels = NO; break; }
@@ -806,7 +913,17 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
     } else {
         label.nameLabel.alpha = nameAlpha;
     }
-    label.alpha = MAX(0.0, MIN(1.0, alpha));
+    // 标签出现/消失走淡入淡出，不再一帧硬切：进入后台时标签和卡片一起淡进来，
+    // 退场时一起淡出去。拖动中超调也是从这里接新的目标值。
+    CGFloat labelAlpha = MAX(0.0, MIN(1.0, alpha));
+    if (fabs(label.alpha - labelAlpha) > 0.02) {
+        [UIView animateWithDuration:0.18 delay:0
+            options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
+                         animations:^{ label.alpha = labelAlpha; }
+                         completion:nil];
+    } else {
+        label.alpha = labelAlpha;
+    }
 }
 
 - (void)layoutSubviews {
@@ -1041,8 +1158,8 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
     task.layer.zPosition = 60;
     CGFloat targetRadius = [self cardRadiusForScale:scale];
     __weak typeof(self) weakSelf = self;
-    // 纯 ease-out：没有弹簧就没有回弹，落位干净。0.68 秒：比 0.80 快一点，仍是从容吸附。
-    [UIView animateWithDuration:0.52 delay:0
+    // 纯 ease-out：没有弹簧就没有回弹，落位干净。0.46 秒：和整排进场同一档。
+    [UIView animateWithDuration:0.46 delay:0
          options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
                       animations:^{
         task.transform = CGAffineTransformMakeScale(scale, scale);
@@ -1080,8 +1197,8 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
         CGFloat startX = finalCenter.x - (width * 0.55 + 80.0 * (CGFloat)fabs((double)delta));
         card.center = CGPointMake(startX, finalCenter.y);
         placement.baseCenter = finalCenter;
-        // 进场：越上层越先到、整体仍是吸附，但在 1.0.150 基础上再快一点点。
-        NSTimeInterval duration = MIN(0.70, 0.48 / MAX(0.2, speed));
+        // 进场：越上层越先到、整体仍是吸附，这版再快一档（0.30–0.62 秒）。
+        NSTimeInterval duration = MIN(0.62, 0.42 / MAX(0.2, speed));
         // 标签和卡片同步滑入：两者在同一个宿主坐标里，位移完全相同。
         LCOSCardBadge *label = placement.label;
         CGPoint labelFinal = label ? label.center : CGPointZero;
@@ -1425,7 +1542,11 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
 }
 
 - (void)dealloc {
+    // 兜底：任何一条少见的收尾路径漏了 teardown，也不能把门禁留在打开状态，
+    // 否则应用会永久收不到手指。
     [self teardownPlacements];
+    LCOSBackgroundGateActive = NO;
+    [self restoreBlockedWindows];
 }
 
 @end

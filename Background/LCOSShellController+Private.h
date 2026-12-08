@@ -15,6 +15,9 @@
 - (void)finishHideBackground;
 /// 正在淡出收尾：重复调用 hideBackground 不再叠加一次动画。
 @property (nonatomic, assign) BOOL hidingBackground;
+/// 正在播"从图标放大"的占位动画：这段时间任务必须保持不可见，
+/// 0.15 秒的自愈闭包不能把 alpha 提前打开。
+@property (nonatomic, assign) BOOL presentingIconZoom;
 @property (nonatomic, weak) UIWindow *overlay;
 @property (nonatomic, weak) UIView *launcherView;
 @property (nonatomic, weak) UIView *navigationZone;
