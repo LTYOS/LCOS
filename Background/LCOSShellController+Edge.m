@@ -156,6 +156,8 @@
             if (self.edgeBackdropHost) {
                 [LCOSBackgroundView setBackdropAlpha:progress inHost:self.edgeBackdropHost duration:0];
             }
+            // 桌面页和模糊同步：100% → 85%（progress=1），松手由 showBackground 收回到 90%。
+            [[LCOSCore sharedInstance] setDesktopPageScale:(1.0 - 0.15 * progress) animated:NO duration:0];
             return;
         }
         if (self.launchingBackground) return;
@@ -262,40 +264,55 @@
 }
 
 - (void)finishTransitionHome:(BOOL)home cancelled:(BOOL)cancelled {
-    // 这次手势没有进后台：背景层先撤掉，应用回位/回桌面时外面就是原来的桌面，
-    // 不会先暗一块再消失。
-    [self clearEdgeBackdrop];
-    if (home) {
-        if (!LCOSCore.sharedInstance.desktopInHostWindow) {
-            // 退回模式：桌面藏在 overlay 里，任何淡出都会先露出 LiveContainer。
-            [self returnHome];
-            return;
-        }
-        // 结构式层级：桌面就在任务层下面，任务缩小、淡出时露出的是桌面。
-        // 从当前缩放继续缩一点再淡出，不能先弹回 0.94 再淡（那会先放大一下）。
-        CGFloat currentScale = self.activeTask.transform.a;
-        [UIView animateWithDuration:0.24 delay:0 options:UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionBeginFromCurrentState animations:^{
-            self.activeTask.transform = CGAffineTransformMakeScale(currentScale * 0.86, currentScale * 0.86);
-            self.activeTask.alpha = 0;
-            self.navigationBar.alpha = 0;
-        } completion:^(BOOL finished) { [self returnHome]; }];
+    if (!home) {
+        // 这次手势没有进后台：背景层先撤掉，应用回位时外面就是原来的桌面。
+        [self clearEdgeBackdrop];
+        CGAffineTransform original = self.taskState ? [self.taskState[@"transform"] CGAffineTransformValue] : CGAffineTransformIdentity;
+        CGFloat originalAlpha = self.taskState ? [self.taskState[@"alpha"] doubleValue] : 1;
+        CGFloat originalRadius = self.taskState ? [self.taskState[@"radius"] doubleValue] : 0;
+        [UIView animateWithDuration:0.20 animations:^{
+            self.activeTask.transform = original;
+            self.activeTask.alpha = originalAlpha;
+            self.activeTask.layer.cornerRadius = originalRadius;
+            self.navigationBar.transform = CGAffineTransformIdentity;
+        } completion:^(BOOL finished) {
+            [self cancelTransition];
+            // 手势没走成也要留下"条在这里"的提示：交给 core 的单一调度，1.5 秒后淡出，
+            // 而不是自己再排一个没人取消的定时器。
+            self.navigationBar.transform = CGAffineTransformIdentity;
+            [self flashNavigationBar];
+        }];
         return;
     }
-    CGAffineTransform original = self.taskState ? [self.taskState[@"transform"] CGAffineTransformValue] : CGAffineTransformIdentity;
-    CGFloat originalAlpha = self.taskState ? [self.taskState[@"alpha"] doubleValue] : 1;
-    CGFloat originalRadius = self.taskState ? [self.taskState[@"radius"] doubleValue] : 0;
-    [UIView animateWithDuration:0.20 animations:^{
-        self.activeTask.transform = original;
-        self.activeTask.alpha = originalAlpha;
-        self.activeTask.layer.cornerRadius = originalRadius;
-        self.navigationBar.transform = CGAffineTransformIdentity;
+    if (!LCOSCore.sharedInstance.desktopInHostWindow) {
+        // 退回模式：桌面藏在 overlay 里，任何淡出都会先露出 LiveContainer。
+        [self clearEdgeBackdrop];
+        [self returnHome];
+        return;
+    }
+    // 应用直接回桌面：桌面从 90% 长回 100%，和应用淡出、背景模糊淡出同一条 0.24 秒曲线。
+    // 桌面先显示出来（仍在任务层之下），淡出过程中才看得到它在放大。
+    // 原生界面（fromLCOS=NO）回的是 LiveContainer，不属于桌面页这一套。
+    if (self.fromLCOS) {
+        [[LCOSCore sharedInstance] showDesktopBehindBackground];
+        [[LCOSCore sharedInstance] setDesktopPageScale:0.90 animated:NO duration:0];
+        [[LCOSCore sharedInstance] setDesktopPageScale:1.0 animated:YES duration:0.24];
+    }
+    // 结构式层级：桌面就在任务层下面，任务缩小、淡出时露出的是桌面。
+    // 从当前缩放继续缩一点再淡出，不能先弹回 0.94 再淡（那会先放大一下）。
+    CGFloat currentScale = self.activeTask.transform.a;
+    UIView *backdropHost = self.edgeBackdropHost;
+    [UIView animateWithDuration:0.24 delay:0 options:UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionBeginFromCurrentState animations:^{
+        self.activeTask.transform = CGAffineTransformMakeScale(currentScale * 0.86, currentScale * 0.86);
+        self.activeTask.alpha = 0;
+        self.navigationBar.alpha = 0;
+        // 背景和应用同一段淡出，露出的是已经长回 100% 的桌面。
+        [LCOSBackgroundView setBackdropAlpha:0 inHost:backdropHost duration:0];
     } completion:^(BOOL finished) {
-        [self cancelTransition];
-        // 手势没走成也要留下"条在这里"的提示：交给 core 的单一调度，1.5 秒后淡出，
-        // 而不是自己再排一个没人取消的定时器。
-        self.navigationBar.transform = CGAffineTransformIdentity;
-        [self flashNavigationBar];
+        [self clearEdgeBackdrop];
+        [self returnHome];
     }];
+    return;
 }
 
 @end
