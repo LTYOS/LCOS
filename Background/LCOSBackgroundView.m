@@ -115,12 +115,9 @@ static const CGFloat kLCOSCompactMiddleX = 13.0;
 
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     if (event && event.type == UIEventTypeTouches) {
-        BOOL began = NO;
-        for (UITouch *touch in event.allTouches) {
-            if (touch.phase == UITouchPhaseBegan) { began = YES; break; }
-        }
+        // 不按 phase 过滤：hitTest 阶段新手指还没标记成 Began，过滤等于不记录。
         static NSUInteger LCOSCurtainLogs = 0;
-        if (began && LCOSCurtainLogs < 200) {
+        if (LCOSCurtainLogs < 400) {
             LCOSCurtainLogs += 1;
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
                 @"BG curtain touch x=%.0f y=%.0f absorbed frame=%@",
@@ -156,7 +153,8 @@ static const CGFloat kLCOSCompactMiddleX = 13.0;
 /// 收尾窗口只记一次日志，避免拖动时刷屏。
 @property (nonatomic, assign) BOOL settlingLogged;
 /// 任务窗口里的全屏触摸幕：后台期间盖住应用，任何视图标志被恢复都绕不过它。
-@property (nonatomic, strong) LCOSBackgroundCurtain *touchCurtain;
+/// 每个含任务的窗口各一块：宿主可能把任务挂到别的窗口，只盖第一张卡所在的窗口会漏。
+@property (nonatomic, strong) NSMutableArray<LCOSBackgroundCurtain *> *touchCurtains;
 /// 后台期间定时把幕重新置顶：宿主可能把应用层重新挂到窗口最上面。
 @property (nonatomic, strong) NSTimer *curtainTimer;
 /// 退场中：卡片/背景只淡出一次。
@@ -164,8 +162,6 @@ static const CGFloat kLCOSCompactMiddleX = 13.0;
 /// 拖动期间锁定的翻页目标：方向反转也不再中途换目标，免得卡片来回横跳。
 @property (nonatomic, assign) NSInteger deckLockedTarget;
 @property (nonatomic, assign) BOOL deckLockValid;
-/// 左滑吸附时刚淡出 1 号位的那张：留在原地保持透明，动画结束再静默挪出屏幕。
-@property (nonatomic, weak) UIView *settleDepartingTask;
 - (UIView *)commonHostForTasks:(NSArray<UIView *> *)tasks;
 - (void)installBackdropForTasks:(NSArray<UIView *> *)tasks;
 - (LCOSCardBadge *)badgeForTask:(UIView *)task;
@@ -203,6 +199,8 @@ static const CGFloat kLCOSCompactMiddleX = 13.0;
                           alpha:(CGFloat)alpha;
 /// 把触摸幕重新提到任务窗口最上层（后台期间每 0.25 秒一次）。
 - (void)reassertTouchCurtain;
+/// 门禁巡检：关窗口交互 + 每个含任务的窗口各一块幕（幂等）。
+- (void)refreshWindowBlockingForTasks:(NSArray<UIView *> *)tasks;
 /// 标签淡入（上下滑回位后调用）：先把 alpha 压到 0，再淡回布局算出的值。
 - (void)restoreLabelAlphaForPlacement:(LCOSCardPlacement *)placement;
 @end
@@ -365,6 +363,39 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
     [self restoreBlockedWindows];
     self.blockedWindows = [NSMutableArray array];
     self.blockedWindowValues = [NSMutableArray array];
+    self.touchCurtains = [NSMutableArray array];
+    [self refreshWindowBlockingForTasks:tasks];
+    // 场景窗口全量清单：下次若再出现"卡片还能操作"，一眼就能看出触摸可能落在哪一层。
+    NSMutableString *list = [NSMutableString string];
+    for (UIWindow *window in self.window.windowScene.windows) {
+        [list appendFormat:@"%@:%.0f:%d:%.2f ", NSStringFromClass(window.class),
+            window.windowLevel, window.userInteractionEnabled ? 1 : 0, window.alpha];
+    }
+    NSMutableString *curtainList = [NSMutableString string];
+    for (LCOSBackgroundCurtain *curtain in self.touchCurtains) {
+        [curtainList appendFormat:@"%@:%@ ", NSStringFromClass(curtain.window.class),
+            NSStringFromCGRect(curtain.frame)];
+    }
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"BG gate windows=%lu curtain=%lu frames=[%@] scene=[%@]",
+        (unsigned long)self.blockedWindows.count, (unsigned long)self.touchCurtains.count,
+        curtainList, list]];
+    // 后台期间每 0.25 秒巡检一次：宿主随时可能把应用层挂回来、或换一个窗口挂任务，
+    // 只做一次的话，幕会被压住、新窗口也没有门，"卡片还能操作"就是这样发生的。
+    [self.curtainTimer invalidate];
+    __weak typeof(self) weakSelf = self;
+    self.curtainTimer = [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *timer) {
+        LCOSBackgroundView *view = weakSelf;
+        if (!view) return;
+        [view refreshWindowBlockingForTasks:view.taskViews];
+    }];
+}
+
+// 门禁巡检：关窗口交互 + 每个含任务的窗口各一块幕。幂等，可以每 0.25 秒跑一次。
+- (void)refreshWindowBlockingForTasks:(NSArray<UIView *> *)tasks {
+    if (!self.blockedWindows) self.blockedWindows = [NSMutableArray array];
+    if (!self.blockedWindowValues) self.blockedWindowValues = [NSMutableArray array];
+    if (!self.touchCurtains) self.touchCurtains = [NSMutableArray array];
     NSMutableArray<UIWindow *> *candidates = [NSMutableArray array];
     UIWindowScene *scene = self.window.windowScene;
     if (scene) [candidates addObjectsFromArray:scene.windows];
@@ -372,71 +403,79 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
         UIWindow *window = task.window;
         if (window && ![candidates containsObject:window]) [candidates addObject:window];
     }
-    NSUInteger blocked = 0;
+    NSUInteger before = self.blockedWindows.count;
     for (UIWindow *window in candidates) {
         if (!window || window == self.window) continue;
         if ([NSStringFromClass(window.class) containsString:@"LCOSEdgeWindow"]) continue;
         if (window.windowLevel >= UIWindowLevelAlert - 0.5) continue;
-        if (window.hidden || window.alpha < 0.01) continue;
-        if ([self.blockedWindows containsObject:window]) continue;
-        [self.blockedWindows addObject:window];
-        [self.blockedWindowValues addObject:@(window.userInteractionEnabled)];
-        window.userInteractionEnabled = NO;
-        blocked += 1;
+        // 不再跳过 hidden / alpha<0.01：这类窗口随时会被宿主重新显示，
+        // 那一瞬间如果没被记进 blockedWindows，应用就重新拿到手指。
+        if (![self.blockedWindows containsObject:window]) {
+            [self.blockedWindows addObject:window];
+            [self.blockedWindowValues addObject:@(window.userInteractionEnabled)];
+        }
+        if (window.userInteractionEnabled) window.userInteractionEnabled = NO;
     }
-    // 第二道门：任务窗口最上层放一块全屏触摸幕。关窗口交互会被宿主/修复闭包改回来，
-    // 这块幕只要在，命中就永远落在它身上，应用收不到任何手指。
-    UIWindow *taskWindow = nil;
+    // 第二道门：每个含任务的窗口各放一块全屏触摸幕。
+    // 以前只盖第一张卡所在的窗口：宿主把任务挂到另一个窗口时，那个窗口没有任何门。
+    NSMutableArray<UIWindow *> *taskWindows = [NSMutableArray array];
     for (UIView *task in tasks) {
-        if (task.window) { taskWindow = task.window; break; }
+        UIWindow *window = task.window;
+        if (!window || window == self.window) continue;
+        if (window.windowLevel >= UIWindowLevelAlert - 0.5) continue;
+        if (![taskWindows containsObject:window]) [taskWindows addObject:window];
     }
-    NSInteger curtain = 0;
-    if (taskWindow && taskWindow != self.window) {
-        UIView *root = taskWindow.rootViewController.view ?: taskWindow;
-        if (!self.touchCurtain) self.touchCurtain = [[LCOSBackgroundCurtain alloc] initWithFrame:CGRectZero];
-        if (self.touchCurtain.superview != root) [self.touchCurtain removeFromSuperview];
-        self.touchCurtain.backgroundColor = UIColor.clearColor;
-        self.touchCurtain.userInteractionEnabled = YES;
-        self.touchCurtain.frame = root.bounds;
-        self.touchCurtain.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        [root addSubview:self.touchCurtain];
-        [root bringSubviewToFront:self.touchCurtain];
-        curtain = 1;
+    // 父视图没了的幕先摘掉（窗口销毁、root 换掉），下面按需重建。
+    NSMutableArray<LCOSBackgroundCurtain *> *dead = [NSMutableArray array];
+    for (LCOSBackgroundCurtain *curtain in self.touchCurtains) {
+        if (!curtain.superview || !curtain.window) [dead addObject:curtain];
     }
-    // 场景窗口全量清单：下次若再出现"卡片还能操作"，一眼就能看出触摸可能落在哪一层。
-    NSMutableString *list = [NSMutableString string];
-    for (UIWindow *window in scene.windows) {
-        [list appendFormat:@"%@:%.0f:%d:%.2f ", NSStringFromClass(window.class),
-            window.windowLevel, window.userInteractionEnabled ? 1 : 0, window.alpha];
+    for (LCOSBackgroundCurtain *curtain in dead) {
+        [curtain removeFromSuperview];
+        [self.touchCurtains removeObject:curtain];
     }
-    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"BG gate windows=%lu curtain=%ld frame=%@ host=%@ level=%.0f scene=[%@]",
-        (unsigned long)blocked, (long)curtain,
-        self.touchCurtain ? NSStringFromCGRect(self.touchCurtain.frame) : @"nil",
-        taskWindow ? NSStringFromClass(taskWindow.class) : @"nil",
-        taskWindow ? taskWindow.windowLevel : 0.0, list]];
-    // 后台期间每 0.25 秒把幕重新提到任务窗口最上层：宿主随时可能把应用层挂回来，
-    // 只插一次的话，幕会被后来的视图压住，"卡片还能操作"就是这样发生的。
-    [self.curtainTimer invalidate];
-    __weak typeof(self) weakSelf = self;
-    self.curtainTimer = [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *timer) {
-        [weakSelf reassertTouchCurtain];
-    }];
+    for (UIWindow *window in taskWindows) {
+        UIView *root = window.rootViewController.view ?: window;
+        LCOSBackgroundCurtain *curtain = nil;
+        for (LCOSBackgroundCurtain *candidate in self.touchCurtains) {
+            if (candidate.superview == root || candidate.window == window) { curtain = candidate; break; }
+        }
+        if (!curtain) {
+            curtain = [[LCOSBackgroundCurtain alloc] initWithFrame:root.bounds];
+            [self.touchCurtains addObject:curtain];
+        }
+        curtain.backgroundColor = UIColor.clearColor;
+        curtain.userInteractionEnabled = YES;
+        curtain.frame = root.bounds;
+        curtain.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        if (curtain.superview != root) {
+            [curtain removeFromSuperview];
+            [root addSubview:curtain];
+        }
+        [root bringSubviewToFront:curtain];
+    }
+    if (before > 0 && self.blockedWindows.count > before) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"BG gate reblock windows=%lu (+%lu)",
+            (unsigned long)self.blockedWindows.count,
+            (unsigned long)(self.blockedWindows.count - before)]];
+    }
 }
 
-// 把幕重新提到任务窗口最上层（幂等）：不重建、不重插，只调层级。
+// 把每块幕重新提到它所在窗口的最上层（幂等）：不重建、不重插，只调层级。
 - (void)reassertTouchCurtain {
-    LCOSBackgroundCurtain *curtain = self.touchCurtain;
-    if (!curtain || !curtain.superview) return;
-    UIView *superview = curtain.superview;
-    if (superview.subviews.lastObject != curtain) [superview bringSubviewToFront:curtain];
+    for (LCOSBackgroundCurtain *curtain in self.touchCurtains) {
+        UIView *superview = curtain.superview;
+        if (!superview) continue;
+        if (superview.subviews.lastObject != curtain) [superview bringSubviewToFront:curtain];
+    }
 }
 
 - (void)restoreBlockedWindows {
     [self.curtainTimer invalidate];
     self.curtainTimer = nil;
-    [self.touchCurtain removeFromSuperview];
-    self.touchCurtain = nil;
+    for (LCOSBackgroundCurtain *curtain in self.touchCurtains) [curtain removeFromSuperview];
+    [self.touchCurtains removeAllObjects];
     for (NSUInteger index = 0; index < self.blockedWindows.count; index++) {
         UIWindow *window = self.blockedWindows[index];
         NSNumber *value = index < self.blockedWindowValues.count ? self.blockedWindowValues[index] : nil;
@@ -603,8 +642,11 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
     NSInteger target = [self deckFocusTarget];
     BOOL dragging = fabs(self.deckShiftX) >= 0.5 && target != (NSInteger)self.focusIndex;
     NSInteger dB = index - target;
-    if (dragging && delta <= -3 && dB == -2) return 0.8 * p;          // 右滑：原地淡入
-    if (dragging && delta <= -2 && dB <= -3) return 0.8 * (1.0 - p);   // 左滑：原地淡出
+    // 只有紧挨着 1 号位的那一张参与淡入淡出：比它更深的卡一律不可见。
+    // 上一版写成 delta <= -2，结果 1 号下面所有卡都拿到 0.8*(1-p) 并钉在 1 号位，
+    // 松手后又一起滑向屏幕外——“1 号下层卡片移动出屏幕”就是这么来的。
+    if (dragging && delta <= -3 && dB == -2) return 0.8 * p;            // 右滑：下一张 1 号原地淡入
+    if (dragging && delta == -2 && dB <= -3) return 0.8 * (1.0 - p);     // 左滑：当前 1 号原地淡出
     if (delta <= -3 || dB <= -3) return 0.0;
     CGFloat aA = [self slotAlphaForDelta:delta];
     CGFloat aB = [self slotAlphaForDelta:dB];
@@ -658,20 +700,19 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
 
     CGFloat heightDelta = baseHeight + [self heightDeltaForDeltaClamped:dA];
     CGFloat x = [self cardLeftForDelta:dA];
-    if (task == self.settleDepartingTask) {
+    if (dragging && dA <= -3 && dB == -2) {
+        // 右滑：下一张 1 号只在 1 号位淡入，不从屏外滑进来。
         heightDelta = baseHeight + [self heightDeltaForDeltaClamped:-2];
         x = [self cardLeftForDelta:-2];
-    } else if (dragging && dA <= -3 && dB == -2) {
-        // 右滑：这张只在 1 号位淡入，不从屏外滑进来。
-        heightDelta = baseHeight + [self heightDeltaForDeltaClamped:-2];
-        x = [self cardLeftForDelta:-2];
-    } else if (dragging && dA <= -2 && dB <= -3) {
-        // 左滑：这张只在 1 号位淡出，不跟着整排滑出屏幕。
+    } else if (dragging && dA == -2 && dB <= -3) {
+        // 左滑：当前 1 号只在 1 号位淡出，不跟着整排滑出屏幕。
         heightDelta = baseHeight + [self heightDeltaForDeltaClamped:-2];
         x = [self cardLeftForDelta:-2];
     } else if (dA <= -3 || dB <= -3) {
-        heightDelta = baseHeight;
-        x = -width;
+        // 1 号下层、4 号上层一律在固定位置隐藏：不再返回 -width / 880，
+        // 任何吸附、退场动画都不会把这些卡带进画面。
+        heightDelta = baseHeight + [self heightDeltaForDeltaClamped:-2];
+        x = [self cardLeftForDelta:-2];
     } else if (dragging) {
         CGFloat hA = baseHeight + [self heightDeltaForDeltaClamped:dA];
         CGFloat hB = baseHeight + [self heightDeltaForDeltaClamped:dB];
@@ -948,8 +989,8 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
     task.layer.zPosition = 60;
     CGFloat targetRadius = [self cardRadiusForScale:scale];
     __weak typeof(self) weakSelf = self;
-    // 纯 ease-out：没有弹簧就没有回弹，落位干净。
-    [UIView animateWithDuration:0.80 delay:0
+    // 纯 ease-out：没有弹簧就没有回弹，落位干净。0.68 秒：比 0.80 快一点，仍是从容吸附。
+    [UIView animateWithDuration:0.68 delay:0
          options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
                       animations:^{
         task.transform = CGAffineTransformMakeScale(scale, scale);
@@ -987,8 +1028,8 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
         CGFloat startX = finalCenter.x - (width * 0.55 + 80.0 * (CGFloat)fabs((double)delta));
         card.center = CGPointMake(startX, finalCenter.y);
         placement.baseCenter = finalCenter;
-        // 进场放慢：一页的推入不再 0.3 秒弹完，越上层越先到，但整体更缓。
-        NSTimeInterval duration = MIN(1.05, 0.75 / MAX(0.2, speed));
+        // 进场：越上层越先到、整体仍是慢速吸附，但比 1.0.148 的 0.75/speed 快一点。
+        NSTimeInterval duration = MIN(0.90, 0.64 / MAX(0.2, speed));
         // 标签和卡片同步滑入：两者在同一个宿主坐标里，位移完全相同。
         LCOSCardBadge *label = placement.label;
         CGPoint labelFinal = label ? label.center : CGPointZero;
@@ -1012,6 +1053,14 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
         UIView *card = placement.task;
         if (!card || !card.superview) continue;
         NSInteger delta = (NSInteger)index - (NSInteger)self.focusIndex;
+        // 只有 1–4 号这四张左移出屏。1 号下层和 4 号上层停在各自位置直接透明：
+        // 它们本来就离屏，一旦跟着减 (width+260) 就会被拉进画面，
+        // 点空白收起后台时看到"4 号上层还有卡"就是这个原因。
+        if (delta < -2 || delta > 1) {
+            card.alpha = 0;
+            placement.label.alpha = 0;
+            continue;
+        }
         CGFloat speed = [self speedFactorForDelta:delta];
         NSTimeInterval duration = MIN(0.45, 0.34 / MAX(0.2, speed));
         longest = MAX(longest, duration);
@@ -1068,18 +1117,12 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     UIView *target = [super hitTest:point withEvent:event];
     if (event && event.type == UIEventTypeTouches) {
-        BOOL began = NO;
-        for (UITouch *touch in event.allTouches) {
-            if (touch.phase == UITouchPhaseBegan) { began = YES; break; }
-        }
-        if (began) {
-            static NSUInteger LCOSBackgroundHitLogs = 0;
-            if (LCOSBackgroundHitLogs < 200) {
-                LCOSBackgroundHitLogs += 1;
-                [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                    @"BG touch x=%.0f y=%.0f hit=%@", point.x, point.y,
-                    target ? NSStringFromClass(target.class) : @"nil"]];
-            }
+        static NSUInteger LCOSBackgroundHitLogs = 0;
+        if (LCOSBackgroundHitLogs < 400) {
+            LCOSBackgroundHitLogs += 1;
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"BG touch x=%.0f y=%.0f hit=%@", point.x, point.y,
+                target ? NSStringFromClass(target.class) : @"nil"]];
         }
     }
     return target;
@@ -1174,12 +1217,8 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"BG deck settle progress=%.2f v=%.0f focus=%ld->%ld",
         progress, velocity.x, (long)focus, (long)target]];
-    // 左滑翻页时，原来 1 号位那张要留在原地淡出，不能跟着吸附动画滑出屏幕。
-    if (advanced && target > focus && focus >= 2 && focus - 2 < (NSInteger)self.placements.count) {
-        self.settleDepartingTask = ((LCOSCardPlacement *)self.placements[(NSUInteger)(focus - 2)]).task;
-    } else {
-        self.settleDepartingTask = nil;
-    }
+    // 1 号位离开的那张本来就钉在 1 号位淡到 0，吸附结束也还在原位，
+    // 不再需要"先钉住、结束再静默挪走"的补丁。
     self.deckDragging = NO;
     self.deckLockValid = NO;
     self.deckShiftX = 0;
@@ -1193,8 +1232,7 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
     } completion:^(BOOL finished) {
         LCOSBackgroundView *strongSelf = weakSelf;
         if (!strongSelf) return;
-        // 刚淡出的那张已经透明：这一步静默把它挪回屏幕外，画面上看不到移动。
-        strongSelf.settleDepartingTask = nil;
+        // 收尾按最终布局再对一次：动画被打断时也能落到正确位置。
         [UIView performWithoutAnimation:^{ [strongSelf layoutCards]; }];
         if (finished) {
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:

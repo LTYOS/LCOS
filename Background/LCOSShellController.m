@@ -255,7 +255,9 @@
     [CATransaction commit];
     if (self.fromLCOS) [LCOSCore.sharedInstance refreshInteractionState];
     self.activeTask = returningTask;
-    self.hasActiveTask = returningTask != nil;
+    // 任务已经 hidden，不在台上。继续标成"有活动任务"会让下一次桌面滑动走进
+    // "应用进后台"分支：背景一装就是 alpha=1，表现就是第一次滑动先看到后台背景。
+    self.hasActiveTask = NO;
     if (self.fromLCOS) [[LCOSVirtualWindowCoordinator shared] leaveLCOSForeground];
     [self resetTransition];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: returned home, tasks hidden", self.name]];
@@ -300,6 +302,11 @@
     // 以前清零，后台点卡片回应用时条刚被 presentTask 点亮就被抹掉，要等下一次事件才出现。
     // 背景层只在"起手 → 进后台"这段存在：取消、回桌面、退出后台一律撤掉。
     if (!self.isBackgroundVisible) [self clearEdgeBackdrop];
+    // 起手时关掉的窗口交互：没进后台就还回去（进了后台由触摸幕接管，退出后台时统一恢复）。
+    if (!self.isBackgroundVisible && self.edgeBlockedTaskWindow) {
+        self.edgeBlockedTaskWindow.userInteractionEnabled = YES;
+        self.edgeBlockedTaskWindow = nil;
+    }
     [self updateNavigation];
 }
 
@@ -346,6 +353,12 @@
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: native Scene left to host", self.name]];
         [self resetTransition];
         return;
+    }
+    // 起手时关掉的窗口交互先还回去：后台页的 blockTaskWindowsForTasks 记录不到
+    // "进来之前是 YES"的话，收尾会把这个窗口永久留在不可交互状态。
+    if (self.edgeBlockedTaskWindow) {
+        self.edgeBlockedTaskWindow.userInteractionEnabled = YES;
+        self.edgeBlockedTaskWindow = nil;
     }
     self.isBackgroundVisible = YES;
     // 条要跟着卡片缩进卡片位再淡出：这段里边缘刷新别提前把它按成 0。
