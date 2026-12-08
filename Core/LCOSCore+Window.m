@@ -196,6 +196,42 @@
     [self updateInteractionState];
 }
 
+// 桌面页缩放：图标、页面指示器、dock 是同一个页面，绕屏幕中心等比缩放；
+// 壁纸在页面容器外，不跟着缩。拖动中不带动画（每帧直接写），收尾走 ease-out。
+- (void)setDesktopPageScale:(CGFloat)scale animated:(BOOL)animated duration:(NSTimeInterval)duration {
+    LCOSLauncherView *launcher = self.launcherView;
+    if (!launcher || !launcher.isViewLoaded) return;
+    CGFloat clamped = MAX(0.5, MIN(1.0, scale));
+    static CGFloat LCOSLastLoggedPageScale = -1;
+    if (!animated || fabs(clamped - LCOSLastLoggedPageScale) > 0.02) {
+        LCOSLastLoggedPageScale = clamped;
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Desktop: page scale=%.3f animated=%d", clamped, animated ? 1 : 0]];
+    }
+    if (animated && duration > 0.001) {
+        [UIView animateWithDuration:duration delay:0
+             options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
+                          animations:^{ [launcher updatePageScale:clamped]; }
+                          completion:nil];
+    } else {
+        [launcher updatePageScale:clamped];
+    }
+}
+
+// 后台背景 = 桌面页本身的模糊。应用在前台时桌面是 hidden 的，进后台必须把它显示回来，
+// 否则背景层模糊到的是一层空窗口，看上去就是一块深色材质。
+- (void)showDesktopBehindBackground {
+    UIView *desktop = self.launcherView.view;
+    if (!desktop) return;
+    BOOL wasHidden = desktop.hidden;
+    desktop.hidden = NO;
+    desktop.alpha = 1.0;
+    [self reassertDesktopLayerOrder];
+    if (wasHidden) {
+        [[LCOSLogManager sharedManager] forceLog:@"LCOS Desktop: shown behind background"];
+    }
+}
+
 - (void)showBackground {
     if (self.isLauncherVisible) [self.lcosShell showBackground];
     else [self.nativeShell showBackground];
