@@ -34,11 +34,6 @@ NS_ASSUME_NONNULL_BEGIN
  */
 - (CGRect)iconFrameForAppModel:(LCOSAppModel *)appModel onCurrentPageInView:(UIView *)view;
 
-/**
- 应用图标视图本身（所有页里找）。用于点图标时渲染一张图片，
- 冷启动期间做"从图标放大"的占位。找不到返回 nil。
- */
-- (nullable UIView *)iconViewForAppModel:(LCOSAppModel *)appModel;
 
 @end
 

@@ -63,22 +63,6 @@
             CGRect iconFrame = [launcher.grid iconFrameForAppModel:appModel inView:launcher.view.window];
             [[LCOSCore sharedInstance] recordLaunchIconFrame:iconFrame
                                          forBundleIdentifier:appModel.bundleIdentifier];
-            // 冷启动时任务窗口还没有画面，缩的是一张空窗。先把图标渲染成一张图，
-            // presentTask 用它做占位，从图标位置长到全屏——用户看到的是图标在放大。
-            UIView *iconView = [launcher.grid iconViewForAppModel:appModel];
-            UIImage *iconImage = nil;
-            if (iconView && iconView.bounds.size.width > 1 && iconView.bounds.size.height > 1) {
-                UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat defaultFormat];
-                format.opaque = NO;
-                UIGraphicsImageRenderer *renderer =
-                    [[UIGraphicsImageRenderer alloc] initWithSize:iconView.bounds.size format:format];
-                iconImage = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
-                    BOOL drawn = [iconView drawViewHierarchyInRect:iconView.bounds afterScreenUpdates:NO];
-                    if (!drawn) [iconView.layer renderInContext:context.CGContext];
-                }];
-            }
-            [[LCOSCore sharedInstance] recordLaunchIconImage:iconImage
-                                         forBundleIdentifier:appModel.bundleIdentifier];
         }
         [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"LCOSLauncherVisible"];
         [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"LCOSLaunchFromDesktop"];
