@@ -15,9 +15,6 @@
 - (void)finishHideBackground;
 /// 正在淡出收尾：重复调用 hideBackground 不再叠加一次动画。
 @property (nonatomic, assign) BOOL hidingBackground;
-/// 正在播"从图标放大"的占位动画：这段时间任务必须保持不可见，
-/// 0.15 秒的自愈闭包不能把 alpha 提前打开。
-@property (nonatomic, assign) BOOL presentingIconZoom;
 @property (nonatomic, weak) UIWindow *overlay;
 @property (nonatomic, weak) UIView *launcherView;
 @property (nonatomic, weak) UIView *navigationZone;
@@ -51,6 +48,8 @@
 /// 这次手势已经出了结果（例如中途进入后台）。抬手时只做收尾，不再判第二次。
 @property (nonatomic, assign) BOOL edgeGestureConsumed;
 @property (nonatomic, assign) BOOL openingSwitcher;
+/// 应用跟手缩放的进度：0 = 全屏，1 = 卡片位，1.5 = 卡片大小的 0.25 倍。
+- (CGFloat)interactiveProgress;
 @property (nonatomic, assign) BOOL dwellReached;
 @property (nonatomic, assign) BOOL lastTaskIsBackground;
 @property (nonatomic, assign) CGFloat startX;

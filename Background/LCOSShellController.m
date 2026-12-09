@@ -128,63 +128,52 @@
     }
     CGFloat iconScale = (CGRectIsEmpty(launchIconInHost) || task.bounds.size.width < 1)
         ? 0.0 : launchIconInHost.size.width / task.bounds.size.width;
-    BOOL iconZoom = appearing && iconScale >= 0.05 && iconScale <= 0.6;
+    BOOL iconZoom = appearing && self.fromLCOS && iconScale >= 0.05 && iconScale <= 0.6;
     if (appearing) {
-        // 图标占位这条路自己负责露出，deferred 的 0.8 秒兜底留在原地当保险。
+        // 图标放大这条路自己负责露出，deferred 的 0.8 秒兜底留在原地当保险。
         if (deferred && !iconZoom) [coordinator clearDeferredAppearanceForView:task];
         task.layer.masksToBounds = YES;
         CGPoint fullCenter = task.center;
         if (iconZoom) {
+            // 先把桌面放到任务层之下：不这么做，放大整段都播在桌面底下，
+            // 用户只在动画结束时看到闪一下（1.0.152 日志就是这个顺序）。
+            [[LCOSCore sharedInstance] hideLauncherForLaunchHandoff];
             UIView *host = task.superview;
             // 放大期间外面就是后台那一层：桌面页 90% + 模糊。
             [LCOSBackgroundView installBackdropInHost:host];
             [LCOSBackgroundView setBackdropAlpha:1 inHost:host duration:0];
-            [[LCOSCore sharedInstance] setDesktopPageScale:0.90 animated:YES duration:0.28];
-            // 任务先不露脸：冷启动时它还是一张空窗，直接缩放它只能看到桌面。
-            // 真正放大的是图标图片，落到全屏后任务才接上。
-            self.presentingIconZoom = YES;
+            [[LCOSCore sharedInstance] setDesktopPageScale:0.90 animated:YES duration:0.26];
+            if (deferred) [coordinator clearDeferredAppearanceForView:task];
+            // 应用内容本身从图标位置长出来：和"应用缩回图标"是同一段动画的逆向。
+            task.hidden = NO;
             task.alpha = 0;
-            task.transform = CGAffineTransformIdentity;
-            task.center = fullCenter;
-            task.layer.cornerRadius = 0;
-            UIImage *launchIconImage = [[LCOSCore sharedInstance] consumeLaunchIconImageForBundleIdentifier:launchModel.bundleIdentifier];
-            UIView *ghost = [[UIView alloc] initWithFrame:launchIconInHost];
-            ghost.userInteractionEnabled = NO;
-            ghost.backgroundColor = launchIconImage ? UIColor.clearColor : UIColor.secondarySystemBackgroundColor;
-            ghost.layer.cornerRadius = MAX(6.0, launchIconInHost.size.width * 0.2237);
-            ghost.layer.cornerCurve = kCACornerCurveContinuous;
-            ghost.layer.masksToBounds = YES;
-            if (launchIconImage) {
-                UIImageView *imageView = [[UIImageView alloc] initWithImage:launchIconImage];
-                imageView.frame = ghost.bounds;
-                imageView.contentMode = UIViewContentModeScaleAspectFill;
-                imageView.clipsToBounds = YES;
-                imageView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-                [ghost addSubview:imageView];
-            }
-            [host addSubview:ghost];
-            CGRect ghostTarget = host.bounds;
+            task.transform = CGAffineTransformMakeScale(iconScale, iconScale);
+            task.center = CGPointMake(CGRectGetMidX(launchIconInHost), CGRectGetMidY(launchIconInHost));
+            task.layer.cornerRadius = MAX(6.0, launchIconInHost.size.width * 0.2237);
+            task.layer.cornerCurve = kCACornerCurveContinuous;
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                @"LCOS Desktop: app launch from icon=%@ scale=%.3f placeholder=%d",
-                NSStringFromCGRect(launchIconInHost), iconScale, launchIconImage ? 1 : 0]];
-            [UIView animateWithDuration:0.30 delay:0 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState animations:^{
-                ghost.frame = ghostTarget;
-                ghost.layer.cornerRadius = 0;
-            } completion:^(BOOL finished) {
-                // 占位到位：任务接上，图片再淡掉半拍，避免硬切。
-                self.presentingIconZoom = NO;
-                task.alpha = 1;
-                [UIView animateWithDuration:0.12 delay:0 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState animations:^{
-                    ghost.alpha = 0;
-                } completion:^(BOOL done) {
-                    [ghost removeFromSuperview];
+                @"LCOS Desktop: app launch from icon=%@ scale=%.3f handoff=%d",
+                NSStringFromCGRect(launchIconInHost), iconScale, deferred ? 1 : 0]];
+            void (^startZoom)(void) = ^{
+                [UIView animateWithDuration:0.26 delay:0 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState animations:^{
+                    task.alpha = 1;
+                    task.transform = CGAffineTransformIdentity;
+                    task.center = fullCenter;
+                    task.layer.cornerRadius = 0;
+                } completion:^(BOOL finished) {
+                    [LCOSBackgroundView removeBackdropFromHost:host];
+                    if (!finished) return;
+                    task.userInteractionEnabled = YES;
+                    task.layer.masksToBounds = NO;
+                    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: task appearance animated", self.name]];
                 }];
-                [LCOSBackgroundView removeBackdropFromHost:host];
-                if (!finished) return;
-                task.userInteractionEnabled = YES;
-                task.layer.masksToBounds = NO;
-                [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: task appearance animated", self.name]];
-            }];
+            };
+            if (deferred) {
+                // 冷启动首帧还没落地：下一轮再起动画，别让空窗抢在放大前面。
+                dispatch_async(dispatch_get_main_queue(), startZoom);
+            } else {
+                startZoom();
+            }
         } else {
             // 取不到图标矩形：仍然是"打开应用 → 桌面页收 90%"，只是从中心 0.92 放大。
             [[LCOSCore sharedInstance] setDesktopPageScale:0.90 animated:YES duration:0.28];
@@ -252,8 +241,7 @@
             [[LCOSTaskRegistry shared] prepareAppIndex];
         });
         // 后台已经接管、或正在从卡片回应用：这里只读状态，绝不把交互改回来。
-        // 图标占位还在放大时也不能把任务提前露出来。
-        if (self.isBackgroundVisible || self.returningFromSwitcher || self.presentingIconZoom) return;
+        if (self.isBackgroundVisible || self.returningFromSwitcher) return;
         BOOL repaired = NO;
         if (live.hidden) { live.hidden = NO; repaired = YES; }
         if (live.alpha < 0.001) { live.alpha = 1; repaired = YES; }

@@ -2,6 +2,7 @@
 #import "LCOSLogManager.h"
 #import <objc/message.h>
 #import <objc/runtime.h>
+#import <CoreFoundation/CoreFoundation.h>
 
 // Transparent regions pass touches to the native host. Only an active shell's
 // background or actual navigation zone may consume touches.
@@ -258,29 +259,119 @@
 
 #pragma mark - 窗口级门禁
 
-// 后台页在台上时置位：任何非 LCOS 窗口的 hitTest 直接返回 nil。
+// 同进程门禁：后台页在台上时置位，任何非 LCOS 窗口的 hitTest / sendEvent 直接丢弃。
 BOOL LCOSBackgroundGateActive = NO;
 
+// 跨进程门禁：宿主进后台时每 0.5 秒发一次 Darwin 心跳，客进程收到后把自己的窗口也关上。
+// 客应用跑在独立进程里，宿主再怎么关窗口、盖幕都够不到那一层，门必须设在客进程窗口上。
+static BOOL LCOSRemoteGateActive = NO;
+static CFAbsoluteTime LCOSRemoteGateStamp = 0;
+
+static NSString *const LCOSGateOnNotification = @"com.ltyos.lcos.background.gate.on";
+static NSString *const LCOSGateOffNotification = @"com.ltyos.lcos.background.gate.off";
+
+static BOOL LCOSGateActive(void) {
+    return LCOSBackgroundGateActive || LCOSRemoteGateActive;
+}
+
+static BOOL LCOSWindowOwnsScreen(UIWindow *window) {
+    if ([NSStringFromClass(window.class) hasPrefix:@"LCOS"]) return YES;
+    return window.windowLevel >= UIWindowLevelAlert - 0.5;
+}
+
+static NSTimer *LCOSGateHeartbeatTimer = nil;
+static CFAbsoluteTime LCOSGateHeartbeatEndStamp = 0;
+
+static void LCOSPostGateNotification(NSString *name) {
+    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+                                         (__bridge CFNotificationName)name, NULL, NULL, true);
+}
+
+static void LCOSGateNotificationCallback(CFNotificationCenterRef center, void *observer,
+                                         CFNotificationName name, const void *object,
+                                         CFDictionaryRef userInfo) {
+    NSString *notification = (__bridge NSString *)name;
+    if ([notification isEqualToString:LCOSGateOnNotification]) {
+        // 宿主自己发的会绕回来：心跳计时器还在跑、或刚刚结束（1 秒内）都不是
+        // "远端要求"，否则会把刚打开的应用多锁两秒。
+        if (LCOSGateHeartbeatTimer) return;
+        if (LCOSGateHeartbeatEndStamp > 0 &&
+            CFAbsoluteTimeGetCurrent() - LCOSGateHeartbeatEndStamp < 1.0) return;
+        LCOSRemoteGateStamp = CFAbsoluteTimeGetCurrent();
+        if (!LCOSRemoteGateActive) {
+            LCOSRemoteGateActive = YES;
+            [[LCOSLogManager sharedManager] forceLog:@"Gate relay: remote gate on"];
+        }
+    } else if ([notification isEqualToString:LCOSGateOffNotification]) {
+        LCOSRemoteGateStamp = 0;
+        if (LCOSRemoteGateActive) {
+            LCOSRemoteGateActive = NO;
+            [[LCOSLogManager sharedManager] forceLog:@"Gate relay: remote gate off"];
+        }
+    }
+}
+
+void LCOSBackgroundGateHeartbeatBegin(void) {
+    LCOSRemoteGateActive = NO;
+    LCOSRemoteGateStamp = 0;
+    LCOSPostGateNotification(LCOSGateOnNotification);
+    if (LCOSGateHeartbeatTimer) return;
+    LCOSGateHeartbeatTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *timer) {
+        LCOSPostGateNotification(LCOSGateOnNotification);
+    }];
+    [[LCOSLogManager sharedManager] forceLog:@"Gate relay: host heartbeat begin"];
+}
+
+void LCOSBackgroundGateHeartbeatEnd(void) {
+    [LCOSGateHeartbeatTimer invalidate];
+    LCOSGateHeartbeatTimer = nil;
+    LCOSGateHeartbeatEndStamp = CFAbsoluteTimeGetCurrent();
+    LCOSRemoteGateActive = NO;
+    LCOSRemoteGateStamp = 0;
+    LCOSPostGateNotification(LCOSGateOffNotification);
+    [[LCOSLogManager sharedManager] forceLog:@"Gate relay: host heartbeat end"];
+}
+
 static UIView *(*LCOSWindowHitTestOriginal)(id, SEL, CGPoint, UIEvent *) = NULL;
+static void (*LCOSWindowSendEventOriginal)(id, SEL, UIEvent *) = NULL;
 
 static UIView *LCOSWindowHitTestGate(id self, SEL _cmd, CGPoint point, UIEvent *event) {
-    if (LCOSBackgroundGateActive && [self isKindOfClass:UIWindow.class]) {
+    if (LCOSGateActive() && [self isKindOfClass:UIWindow.class]) {
         UIWindow *window = (UIWindow *)self;
-        NSString *name = NSStringFromClass(window.class);
-        BOOL ownsScreen = [name hasPrefix:@"LCOS"];
-        BOOL systemLayer = window.windowLevel >= UIWindowLevelAlert - 0.5;
-        if (!ownsScreen && !systemLayer) {
+        if (!LCOSWindowOwnsScreen(window)) {
             static NSUInteger LCOSWindowGateLogs = 0;
-            if (LCOSWindowGateLogs < 200) {
+            if (LCOSWindowGateLogs < 120) {
                 LCOSWindowGateLogs += 1;
                 [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                    @"BG win hit win=%@ level=%.0f point=%.0f,%.0f -> nil",
-                    name, window.windowLevel, point.x, point.y]];
+                    @"Gate: hit blocked win=%@ level=%.0f point=%.0f,%.0f",
+                    NSStringFromClass(window.class), window.windowLevel, point.x, point.y]];
             }
             return nil;
         }
     }
     return LCOSWindowHitTestOriginal(self, _cmd, point, event);
+}
+
+static void LCOSWindowSendEventGate(id self, SEL _cmd, UIEvent *event) {
+    // hitTest 只挡"新的命中"。已经投递中的手指、以及宿主/客进程合成的触摸走的是
+    // sendEvent，不在这里丢，窗口关了也照样能操作应用——这是最后一道进程内关口。
+    if (LCOSGateActive() && [self isKindOfClass:UIWindow.class] && event &&
+        event.type == UIEventTypeTouches) {
+        UIWindow *window = (UIWindow *)self;
+        if (!LCOSWindowOwnsScreen(window)) {
+            static NSUInteger LCOSWindowSendLogs = 0;
+            if (LCOSWindowSendLogs < 200) {
+                LCOSWindowSendLogs += 1;
+                UITouch *touch = event.allTouches.anyObject;
+                [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                    @"Gate: touch dropped win=%@ phase=%ld touches=%lu",
+                    NSStringFromClass(window.class), (long)touch.phase,
+                    (unsigned long)event.allTouches.count]];
+            }
+            return;
+        }
+    }
+    LCOSWindowSendEventOriginal(self, _cmd, event);
 }
 
 @interface LCOSWindowGateLoader : NSObject
@@ -291,20 +382,53 @@ static UIView *LCOSWindowHitTestGate(id self, SEL _cmd, CGPoint point, UIEvent *
 + (void)load {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        SEL selector = @selector(hitTest:withEvent:);
-        Method inherited = class_getInstanceMethod(UIWindow.class, selector);
-        if (!inherited) return;
-        // UIWindow 自己不一定实现 hitTest:。直接 setImplementation 会改到 UIView，
-        // 变成每个视图都进这个函数。先用 addMethod 给 UIWindow 单独加一层；只有它
-        // 本来就有自己的实现时才替换。
-        const char *types = method_getTypeEncoding(inherited);
-        IMP current = method_getImplementation(inherited);
-        if (class_addMethod(UIWindow.class, selector, (IMP)LCOSWindowHitTestGate, types)) {
-            LCOSWindowHitTestOriginal = (void *)current;
-        } else {
-            Method own = class_getInstanceMethod(UIWindow.class, selector);
-            LCOSWindowHitTestOriginal = (void *)method_getImplementation(own);
-            method_setImplementation(own, (IMP)LCOSWindowHitTestGate);
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL,
+                                        LCOSGateNotificationCallback,
+                                        (__bridge CFStringRef)LCOSGateOnNotification, NULL,
+                                        CFNotificationSuspensionBehaviorDeliverImmediately);
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL,
+                                        LCOSGateNotificationCallback,
+                                        (__bridge CFStringRef)LCOSGateOffNotification, NULL,
+                                        CFNotificationSuspensionBehaviorDeliverImmediately);
+        // 宿主心跳断了（崩溃、被杀）也不能把客应用锁死：2 秒收不到就自己解除。
+        dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+        dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                                  (uint64_t)(0.5 * NSEC_PER_SEC), (uint64_t)(0.1 * NSEC_PER_SEC));
+        dispatch_source_set_event_handler(timer, ^{
+            if (LCOSRemoteGateActive && LCOSRemoteGateStamp > 0 &&
+                CFAbsoluteTimeGetCurrent() - LCOSRemoteGateStamp > 2.0) {
+                LCOSRemoteGateActive = NO;
+                LCOSRemoteGateStamp = 0;
+                [[LCOSLogManager sharedManager] forceLog:@"Gate relay: remote gate expired"];
+            }
+        });
+        dispatch_resume(timer);
+
+        SEL hitTestSelector = @selector(hitTest:withEvent:);
+        Method hitTestMethod = class_getInstanceMethod(UIWindow.class, hitTestSelector);
+        if (hitTestMethod) {
+            const char *types = method_getTypeEncoding(hitTestMethod);
+            IMP current = method_getImplementation(hitTestMethod);
+            if (class_addMethod(UIWindow.class, hitTestSelector, (IMP)LCOSWindowHitTestGate, types)) {
+                LCOSWindowHitTestOriginal = (void *)current;
+            } else {
+                Method own = class_getInstanceMethod(UIWindow.class, hitTestSelector);
+                LCOSWindowHitTestOriginal = (void *)method_getImplementation(own);
+                method_setImplementation(own, (IMP)LCOSWindowHitTestGate);
+            }
+        }
+        SEL sendEventSelector = @selector(sendEvent:);
+        Method sendEventMethod = class_getInstanceMethod(UIWindow.class, sendEventSelector);
+        if (sendEventMethod) {
+            const char *types = method_getTypeEncoding(sendEventMethod);
+            IMP current = method_getImplementation(sendEventMethod);
+            if (class_addMethod(UIWindow.class, sendEventSelector, (IMP)LCOSWindowSendEventGate, types)) {
+                LCOSWindowSendEventOriginal = (void *)current;
+            } else {
+                Method own = class_getInstanceMethod(UIWindow.class, sendEventSelector);
+                LCOSWindowSendEventOriginal = (void *)method_getImplementation(own);
+                method_setImplementation(own, (IMP)LCOSWindowSendEventGate);
+            }
         }
     });
 }
