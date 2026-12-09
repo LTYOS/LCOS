@@ -106,25 +106,6 @@ static void lcos_makeKeyAndVisible(id self, SEL _cmd) {
     return frame;
 }
 
-- (void)recordLaunchIconImage:(UIImage *)image forBundleIdentifier:(NSString *)bundleIdentifier {
-    self.pendingLaunchIconImage = image;
-    self.pendingLaunchIconImageBundleIdentifier = image ? bundleIdentifier : nil;
-    self.pendingLaunchIconImageStamp = image ? CFAbsoluteTimeGetCurrent() : 0;
-}
-
-- (UIImage *)consumeLaunchIconImageForBundleIdentifier:(NSString *)bundleIdentifier {
-    UIImage *image = self.pendingLaunchIconImage;
-    NSString *recorded = self.pendingLaunchIconImageBundleIdentifier;
-    NSTimeInterval stamp = self.pendingLaunchIconImageStamp;
-    self.pendingLaunchIconImage = nil;
-    self.pendingLaunchIconImageBundleIdentifier = nil;
-    self.pendingLaunchIconImageStamp = 0;
-    if (!image || bundleIdentifier.length == 0 || recorded.length == 0) return nil;
-    if (![recorded isEqualToString:bundleIdentifier]) return nil;
-    if (CFAbsoluteTimeGetCurrent() - stamp > 6.0) return nil;
-    return image;
-}
-
 // 宿主窗口在 tweak 加载之前就已经 makeKeyAndVisible，swizzle 收不到它。桌面创建时
 // 拿不到窗口，就只能先显示在 overlay 里，等第一次启动派发时再搬进宿主窗口——那一次
 // 换父正是"第一次打开应用闪一下"的来源。这里在初始化阶段主动扫描，并短时重试。

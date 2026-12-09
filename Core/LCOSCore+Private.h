@@ -24,6 +24,10 @@ typedef NS_ENUM(NSInteger, LCOSNavigationMode) {
     LCOSNavigationModeBackground,      // 后台页面：无条、触摸面禁用
 };
 
+/// 跨进程门禁心跳：后台呈现时开始、退场时结束。客进程据此关掉自己的窗口。
+FOUNDATION_EXPORT void LCOSBackgroundGateHeartbeatBegin(void);
+FOUNDATION_EXPORT void LCOSBackgroundGateHeartbeatEnd(void);
+
 @interface LCOSCore ()
 /// 单一导航条：桌面、LiveContainer 界面、应用内共用同一个实例。
 - (LCOSNavigationBar *)edgeBar;
@@ -61,10 +65,6 @@ typedef NS_ENUM(NSInteger, LCOSNavigationMode) {
 @property (nonatomic, assign) CGRect pendingLaunchIconFrame;
 @property (nonatomic, copy) NSString *pendingLaunchIconBundleIdentifier;
 @property (nonatomic, assign) NSTimeInterval pendingLaunchIconStamp;
-/// 同一次点击里渲染的图标图片：冷启动时任务窗口还没有画面，用它做"从图标放大"的占位。
-@property (nonatomic, strong) UIImage *pendingLaunchIconImage;
-@property (nonatomic, copy) NSString *pendingLaunchIconImageBundleIdentifier;
-@property (nonatomic, assign) NSTimeInterval pendingLaunchIconImageStamp;
 @property (nonatomic, assign) CGPoint dockGestureStart;
 @property (nonatomic, strong) LCOSNavigationBar *navigationBar;
 @property (nonatomic, strong) LCOSBackgroundView *backgroundView;
