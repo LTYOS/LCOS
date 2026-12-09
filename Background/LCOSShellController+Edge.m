@@ -169,13 +169,8 @@
             return;
         }
         if (self.launchingBackground) return;
-        if (self.travel >= 8) {
-            if (self.dwellTimer && hypot(point.x - self.dwellPoint.x, point.y - self.dwellPoint.y) > 6) {
-                [self cancelDwell];
-                self.lastTaskIsBackground = NO;
-            }
-            [self scheduleDwellAtPoint:point];
-        } else { [self cancelDwell]; self.dwellReached = NO; }
+        // 不再靠"按住不动 0.55 秒"进后台：进不进后台只看松手时缩到哪一档，
+        // 中途也没有"后台在手指还按着时被打开"这条尾巴。
         [self updateInteractiveProgress];
         return;
     }
@@ -240,11 +235,27 @@
             }
             return;
         }
-        BOOL dwell = self.dwellReached;
         self.dwellReached = NO;
         CGFloat velocity = [gesture velocityInView:self.overlay].x;
-        BOOL home = gesture.state == UIGestureRecognizerStateEnded && !self.launchingBackground && !dwell &&
-            ((self.travel > 24 && velocity < -120) || self.travel > 64);
+        BOOL ended = gesture.state == UIGestureRecognizerStateEnded;
+        // 松手结果只看缩放到哪一档（p＝0 全屏，1＝卡片位）：
+        //   p < 0.5           → 回应用（几乎没缩）
+        //   0.5 ≤ p ≤ 1.5     → 进后台，抬手立即进
+        //   p > 1.5           → 回桌面（已经缩过卡片位一大截）
+        // 快速左滑仍然直接回桌面，和以前一致。
+        CGFloat progress = [self interactiveProgress];
+        BOOL fast = self.travel > 24 && velocity < -120;
+        BOOL home = ended && !self.launchingBackground && (fast || progress > 1.5);
+        BOOL toBackground = ended && !self.launchingBackground && !home &&
+            progress >= 0.5 && progress <= 1.5;
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"%@: edge release travel=%.0f progress=%.2f v=%.0f -> %@",
+            self.name, self.travel, progress, velocity,
+            toBackground ? @"background" : (home ? @"home" : @"app")]];
+        if (toBackground) {
+            [self showBackground];
+            return;
+        }
         if (self.isBackgroundVisible) { [self resetTransition]; return; }
         if (self.standardGuest && home) {
             [LCOSCore.sharedInstance returnToLiveContainer];
@@ -256,6 +267,12 @@
     }
 }
 
+- (CGFloat)interactiveProgress {
+    // 一个"卡片距离"：440 宽约 132pt。全屏 → 卡片位就是 p=1。
+    CGFloat distance = MAX(60.0, self.overlay.bounds.size.width * 0.30);
+    return MAX(0.0, self.travel / distance);
+}
+
 - (void)updateInteractiveProgress {
     if (!self.taskState || !self.activeTask) return;
     // 后台已经展示：卡片是截图，任何尾巴事件都不许再改活视图的尺寸和圆角。
@@ -263,10 +280,15 @@
     self.lastTaskIsBackground = self.dwellTimer != nil || self.dwellReached;
     // 跟手缩放：进度只由位移决定。以前 dwell 一到就整段 return，视图会先弹回
     // 1.0 再进后台，看起来像"按了没反应，然后突然跳一下"。
-    CGFloat progress = MIN(1, MAX(0, self.travel / MAX(80, self.overlay.bounds.size.width * 0.42)));
-    // 越拖越小：最远缩到默认后台卡片的 1/4（0.25 × 0.681 ≈ 0.17）。
-    CGFloat minScale = LCOSSwitcherCardScale * 0.25;
-    CGFloat scale = 1 - (1 - minScale) * progress;
+    CGFloat progress = [self interactiveProgress];
+    // p=1 正好缩到卡片位；继续往下拖到 p=1.5 时缩到卡片大小的 0.25 倍。
+    CGFloat cardScale = LCOSSwitcherCardScale;
+    CGFloat scale = 1.0;
+    if (progress <= 1.0) {
+        scale = 1.0 - (1.0 - cardScale) * progress;
+    } else {
+        scale = MAX(0.25, cardScale + (0.25 - cardScale) * MIN(1.0, (progress - 1.0) / 0.5));
+    }
     self.activeTask.transform = CGAffineTransformMakeScale(scale, scale);
     self.activeTask.alpha = 1;
     // 四个角先固定成后台卡片的弧度，再跟着缩放一起变小：

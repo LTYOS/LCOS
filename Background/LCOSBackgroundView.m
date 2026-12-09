@@ -7,6 +7,9 @@
 
 /// 由 LCOSCore+Window 的窗口级门禁维护：后台在台上时任何非 LCOS 窗口都不接受触摸。
 extern BOOL LCOSBackgroundGateActive;
+/// 跨进程门禁心跳：客应用在别的进程里，宿主进后台时通知它关掉自己的窗口。
+FOUNDATION_EXPORT void LCOSBackgroundGateHeartbeatBegin(void);
+FOUNDATION_EXPORT void LCOSBackgroundGateHeartbeatEnd(void);
 
 CGFloat const LCOSSwitcherCardScale = 0.681;
 
@@ -429,6 +432,8 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
     // 窗口级门禁立即生效：从这一刻起，任何非 LCOS 窗口的 hitTest 都返回 nil，
     // 不再依赖"这份清单有没有扫到那个窗口"。
     LCOSBackgroundGateActive = YES;
+    // 客应用在别的进程里：宿主开始发心跳，那边收到后把自己的窗口也关上。
+    LCOSBackgroundGateHeartbeatBegin();
     self.blockedWindows = [NSMutableArray array];
     self.blockedWindowValues = [NSMutableArray array];
     self.blockedContainers = [NSMutableArray array];
@@ -641,6 +646,7 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
     for (LCOSPassiveTouchProbe *probe in self.probeRecognizers) [probe.view removeGestureRecognizer:probe];
     [self.probeRecognizers removeAllObjects];
     LCOSBackgroundGateActive = NO;
+    LCOSBackgroundGateHeartbeatEnd();
 }
 
 #pragma mark - 卡片装配
@@ -1158,8 +1164,8 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
     task.layer.zPosition = 60;
     CGFloat targetRadius = [self cardRadiusForScale:scale];
     __weak typeof(self) weakSelf = self;
-    // 纯 ease-out：没有弹簧就没有回弹，落位干净。0.46 秒：和整排进场同一档。
-    [UIView animateWithDuration:0.46 delay:0
+    // 纯 ease-out：没有弹簧就没有回弹，落位干净。0.40 秒：和整排进场同一档。
+    [UIView animateWithDuration:0.40 delay:0
          options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
                       animations:^{
         task.transform = CGAffineTransformMakeScale(scale, scale);
@@ -1197,8 +1203,8 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
         CGFloat startX = finalCenter.x - (width * 0.55 + 80.0 * (CGFloat)fabs((double)delta));
         card.center = CGPointMake(startX, finalCenter.y);
         placement.baseCenter = finalCenter;
-        // 进场：越上层越先到、整体仍是吸附，这版再快一档（0.30–0.62 秒）。
-        NSTimeInterval duration = MIN(0.62, 0.42 / MAX(0.2, speed));
+        // 进场：越上层越先到、整体仍是吸附，这版再快一档（0.26–0.56 秒）。
+        NSTimeInterval duration = MIN(0.56, 0.36 / MAX(0.2, speed));
         // 标签和卡片同步滑入：两者在同一个宿主坐标里，位移完全相同。
         LCOSCardBadge *label = placement.label;
         CGPoint labelFinal = label ? label.center : CGPointZero;
