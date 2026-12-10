@@ -217,6 +217,8 @@ static const CGFloat kLCOSCompactMiddleX = 13.0;
 @property (nonatomic, assign) NSInteger deckLockedTarget;
 /// 跨进程触摸桥的一次触摸状态。
 @property (nonatomic, assign) BOOL relayActive;
+/// 起手时冻结的卡片矩形：拖动中卡片自己会动，实时矩形会让同一根手指的坐标基准漂移。
+@property (nonatomic, assign) CGRect relayCardRect;
 @property (nonatomic, assign) CGPoint relayStart;
 @property (nonatomic, assign) CGPoint relayLast;
 @property (nonatomic, assign) CFTimeInterval relayStartTime;
@@ -250,6 +252,7 @@ static const CGFloat kLCOSCompactMiddleX = 13.0;
 - (void)applyCardRect:(CGRect)rect delta:(NSInteger)delta toPlacement:(LCOSCardPlacement *)placement;
 - (void)teardownPlacements;
 - (void)restoreOtherCardsForActivation:(LCOSCardPlacement *)focus;
+- (void)animateOtherCardsOutForActivation:(LCOSCardPlacement *)focus;
 - (void)settleDeckWithTranslation:(CGPoint)translation velocity:(CGPoint)velocity;
 /// 一页的拖动距离：按卡宽归一，而不是按两个槽位之差（那只有 80pt，一碰就翻页）。
 - (CGFloat)deckPageDistance;
@@ -1026,7 +1029,9 @@ static uint32_t LCOSBridgeHashString(NSString *text) {
     if (!task.superview || CGRectIsEmpty(rect)) return;
     CGSize source = task.bounds.size;
     if (source.width < 1 || source.height < 1) return;
-    CGFloat scale = rect.size.width / source.width;
+    // 按填充缩放：只按宽度等比时，任务几何和卡片位宽高比不一致，画面会比卡片位矮一截
+    // （"卡片有时候变短"）。取两个方向的较大比例，超出的部分由 masksToBounds 裁掉。
+    CGFloat scale = MAX(rect.size.width / source.width, rect.size.height / source.height);
     CGPoint screenCenter = CGPointMake(CGRectGetMidX(rect), CGRectGetMidY(rect));
     CGPoint center = [self convertPoint:screenCenter toView:task.superview];
     CGFloat radius = [self cardRadiusForScale:scale];
@@ -1145,8 +1150,18 @@ static uint32_t LCOSBridgeHashString(NSString *text) {
     [tasks removeObjectIdenticalTo:task];
     self.taskViews = [tasks copy];
     if (self.entryTask == task) self.entryTask = nil;
-    // 焦点收敛：只有删掉的是焦点左边的卡才前移一格，再夹到有效范围。
-    NSInteger newFocus = (NSInteger)oldFocus - ((NSInteger)index < (NSInteger)oldFocus ? 1 : 0);
+    // 补位规则（右锚）：
+    //   删焦点的左边 → 焦点前移一格，焦点那张不变；
+    //   删焦点右边紧挨着那张（4 号）→ 焦点前进到最右，进入收缩态；
+    //   删更右边（屏外）→ 不动。
+    NSInteger newFocus = (NSInteger)oldFocus;
+    if ((NSInteger)index < (NSInteger)oldFocus) {
+        newFocus = (NSInteger)oldFocus - 1;
+    } else if ((NSInteger)index == (NSInteger)oldFocus + 1) {
+        newFocus = (NSInteger)self.placements.count - 1;
+    } else if ((NSInteger)index == (NSInteger)oldFocus) {
+        newFocus = (NSInteger)oldFocus - 1;
+    }
     if (self.placements.count == 0) {
         newFocus = 0;
     } else {
@@ -1391,7 +1406,7 @@ static uint32_t LCOSBridgeHashString(NSString *text) {
     UIView *task = placement.task;
     if (!self.onActivateTask || !self.onActivateTask(task)) return;
     [self prepareForTaskActivation];
-    [self restoreOtherCardsForActivation:placement];
+    [self animateOtherCardsOutForActivation:placement];
     // 这一张的标签在卡片放大时留在原地会浮在半空，一并收掉。
     [UIView animateWithDuration:0.15 animations:^{ placement.label.alpha = 0; }];
     CGPoint center = [self convertPoint:CGPointMake(CGRectGetMidX(self.bounds), CGRectGetMidY(self.bounds)) toView:task.superview];
@@ -1413,6 +1428,31 @@ static uint32_t LCOSBridgeHashString(NSString *text) {
     }];
 }
 
+// 点卡片回应用：焦点卡放大到全屏的同时，其余卡片一起放大并向两侧滑出屏幕。
+// 点 3 号时 1、2 号左移，4 号右移；越远的卡移动距离越大，看起来是整排被"推开"。
+- (void)animateOtherCardsOutForActivation:(LCOSCardPlacement *)focus {
+    NSInteger focusIndex = (NSInteger)[self.placements indexOfObject:focus];
+    for (LCOSCardPlacement *other in self.placements) {
+        if (other == focus || !other.task.superview) continue;
+        NSInteger index = (NSInteger)[self.placements indexOfObject:other];
+        NSInteger delta = index - focusIndex;
+        CGFloat source = MAX(1.0, other.task.bounds.size.width);
+        CGFloat current = other.cardRect.size.width > 1 ? other.cardRect.size.width / source : LCOSSwitcherCardScale;
+        CGFloat grown = current * 1.45;
+        CGFloat direction = delta < 0 ? -1.0 : 1.0;
+        CGFloat travel = other.task.superview.bounds.size.width * (1.05 + 0.10 * fabs((double)delta));
+        CGPoint target = CGPointMake(other.task.center.x + direction * travel, other.task.center.y);
+        other.label.alpha = 0;
+        [UIView animateWithDuration:0.30 delay:0
+             options:UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionBeginFromCurrentState
+                          animations:^{
+            other.task.transform = CGAffineTransformMakeScale(grown, grown);
+            other.task.center = target;
+            other.task.alpha = 0;
+        } completion:nil];
+    }
+}
+
 - (void)restoreOtherCardsForActivation:(LCOSCardPlacement *)focus {
     [UIView animateWithDuration:0.18 animations:^{
         for (LCOSCardPlacement *other in self.placements) {
@@ -1431,10 +1471,13 @@ static uint32_t LCOSBridgeHashString(NSString *text) {
     // 用拖动期间锁定的目标，而不是"松手那一瞬间的位移方向"。
     NSInteger target = [self deckFocusTarget];
     CGFloat progress = [self deckPlayProgress];
+    // 速度只在已经明确拖动一段距离后参与判定：触摸桥的速度天生不如系统手势准，
+    // 之前一条假速度就能让整排翻过去，下一帧又翻回来。
     BOOL advanced = (target != focus) &&
         (fabs(progress) >= 0.30 ||
-         (target > focus && velocity.x <= -1200) ||
-         (target < focus && velocity.x >= 1200));
+         (fabs(progress) >= 0.12 &&
+          ((target > focus && velocity.x <= -1200) ||
+           (target < focus && velocity.x >= 1200))));
     if (!advanced) target = focus;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"BG deck settle progress=%.2f v=%.0f focus=%ld->%ld",
@@ -1590,13 +1633,16 @@ static uint32_t LCOSBridgeHashString(NSString *text) {
             @"BG relay touch hash=%u card=%d u=%.2f v=%.2f", hash, placement ? 1 : 0, u, v]];
     }
     if (!placement || CGRectIsEmpty(placement.cardRect)) return;
+    if (phase == 0) self.relayCardRect = CGRectZero;
     CGRect rect = placement.cardRect;
+    if (!CGRectIsEmpty(self.relayCardRect)) rect = self.relayCardRect;
     CGPoint point = CGPointMake(rect.origin.x + MAX(0.0, MIN(1.0, u)) * rect.size.width,
                                 rect.origin.y + MAX(0.0, MIN(1.0, v)) * rect.size.height);
     CFTimeInterval now = CACurrentMediaTime();
     if (phase == 0) {
         if ([self rejectsSettlingInput]) { self.relayActive = NO; return; }
         self.relayActive = YES;
+        self.relayCardRect = rect;
         self.relayStart = point;
         self.relayLast = point;
         self.relayStartTime = now;
@@ -1606,8 +1652,12 @@ static uint32_t LCOSBridgeHashString(NSString *text) {
     }
     if (!self.relayActive) return;
     CGPoint translation = CGPointMake(point.x - self.relayStart.x, point.y - self.relayStart.y);
-    CFTimeInterval delta = MAX(0.001, now - self.relayLastTime);
+    // 回传是批量到达的，相邻两点可能同一轮：时间窗给下限，速度再夹到 ±6000，
+    // 否则会出现 1.8 万 pt/s 的假速度，把整排一下子翻过去又翻回来。
+    CFTimeInterval delta = MAX(0.008, now - self.relayLastTime);
     CGPoint velocity = CGPointMake((point.x - self.relayLast.x) / delta, (point.y - self.relayLast.y) / delta);
+    velocity.x = MAX(-6000.0, MIN(6000.0, velocity.x));
+    velocity.y = MAX(-6000.0, MIN(6000.0, velocity.y));
     if (phase == 1) {
         self.relayLast = point;
         self.relayLastTime = now;
@@ -1615,6 +1665,7 @@ static uint32_t LCOSBridgeHashString(NSString *text) {
         return;
     }
     self.relayActive = NO;
+    if (phase != 2) self.relayCardRect = CGRectZero;
     if (phase == 3) {
         [self handleDragState:UIGestureRecognizerStateCancelled translation:translation velocity:CGPointZero location:point];
         return;

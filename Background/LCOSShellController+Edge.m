@@ -244,13 +244,22 @@
         //   p > 1.5           → 回桌面（已经缩过卡片位一大截）
         // 快速左滑仍然直接回桌面，和以前一致。
         CGFloat progress = [self interactiveProgress];
+        // 松手只看"应用当前缩放到多大"（与 updateInteractiveProgress 同一条曲线）：
+        // 卡片位 = LCOSSwitcherCardScale。收到卡片的一半以内 → 回应用；
+        // 卡片位上下各半个档 → 进后台；缩过卡片位再半个档 → 回桌面。
+        CGFloat cardScale = LCOSSwitcherCardScale;
+        CGFloat appliedScale = (progress <= 1.0)
+            ? 1.0 - (1.0 - cardScale) * progress
+            : MAX(0.25, cardScale + (0.25 - cardScale) * MIN(1.0, (progress - 1.0) / 0.5));
+        CGFloat band = (1.0 - cardScale) * 0.5;
+        BOOL backToApp = appliedScale > 1.0 - band;
+        BOOL backHomeScale = appliedScale < cardScale - band;
         BOOL fast = self.travel > 24 && velocity < -120;
-        BOOL home = ended && !self.launchingBackground && (fast || progress > 1.5);
-        BOOL toBackground = ended && !self.launchingBackground && !home &&
-            progress >= 0.2 && progress <= 1.5;
+        BOOL home = ended && !self.launchingBackground && (fast || backHomeScale);
+        BOOL toBackground = ended && !self.launchingBackground && !home && !backToApp;
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"%@: edge release travel=%.0f progress=%.2f v=%.0f -> %@",
-            self.name, self.travel, progress, velocity,
+            @"%@: edge release travel=%.0f progress=%.2f scale=%.3f v=%.0f -> %@",
+            self.name, self.travel, progress, appliedScale, velocity,
             toBackground ? @"background" : (home ? @"home" : @"app")]];
         if (toBackground) {
             [self showBackground];

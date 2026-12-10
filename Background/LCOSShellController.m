@@ -10,6 +10,7 @@
 #import "LCOSVirtualWindowCoordinator.h"
 #import "LCOSEdgeZone.h"
 #import "LCOSCore+Private.h"
+#import "LCOSLauncherView.h"
 #import <QuartzCore/QuartzCore.h>
 
 
@@ -122,6 +123,14 @@
     if (appearing) {
         CGRect iconInWindow = [[LCOSCore sharedInstance] consumeLaunchIconFrameForBundleIdentifier:launchModel.bundleIdentifier];
         UIView *taskWindow = task.window;
+        // 点图标那一刻桌面可能还没上屏/没排版，记录会落空——第一次打开应用就是这样
+        // 没有缩放的。这里当场再向桌面要一次图标矩形。
+        if (CGRectIsEmpty(iconInWindow) && launchModel && taskWindow) {
+            LCOSLauncherView *launcher = [LCOSCore sharedInstance].launcherView;
+            if (launcher && launcher.isViewLoaded) {
+                iconInWindow = [launcher iconFrameForAppModel:launchModel inView:taskWindow];
+            }
+        }
         if (!CGRectIsEmpty(iconInWindow) && taskWindow) {
             launchIconInHost = [task.superview convertRect:iconInWindow fromView:taskWindow];
         }
