@@ -111,7 +111,12 @@
     BOOL deferred = [coordinator isAppearanceDeferredForView:task];
     // 原生列表启动的窗口由宿主自己的 animateViewAppearance 负责出场，不要抢。
     // 从后台卡片回来的任务几何已经在 showBackground 前恢复，不再播"冷启动放大"。
-    BOOL appearing = !self.returningFromSwitcher && (deferred || (self.fromLCOS && wasOffStage));
+    // 从桌面图标启动一律走出场动画：回桌面后任务只是几何被复位，hidden/alpha 仍是 1，
+    // 原来的 wasOffStage 判据在这条路径上永远为 NO，所以"再点同一个应用没有缩放"。
+    BOOL appearing = !self.returningFromSwitcher && (deferred || self.fromLCOS);
+    if (appearing && !deferred && !wasOffStage) {
+        [[LCOSLogManager sharedManager] forceLog:@"LCOS Desktop: icon zoom via desktop relaunch"];
+    }
     [task.layer removeAllAnimations];
     task.hidden = NO;
     // 出场动画期间保持不可交互：回应用/打开应用时，上一张卡的手指尾巴不能落进正在放大的应用。
@@ -180,6 +185,11 @@
                 } completion:^(BOOL finished) {
                     coordinator.appearanceZoomActive = NO;
                     [LCOSBackgroundView removeBackdropFromHost:host];
+                    // 放大期间协调器跳过了结构式全屏的 frame/圆角写入，这里补一次：
+                    // 不补的话窗口停在放大前的中间尺寸，界面会显得被放大了一点点。
+                    task.transform = CGAffineTransformIdentity;
+                    if (task.superview) task.frame = task.superview.bounds;
+                    task.layer.cornerRadius = 0;
                     if (!finished) return;
                     task.userInteractionEnabled = YES;
                     task.layer.masksToBounds = NO;

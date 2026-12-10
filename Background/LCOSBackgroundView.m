@@ -215,6 +215,9 @@ static const CGFloat kLCOSCompactMiddleX = 13.0;
 @property (nonatomic, assign) BOOL exiting;
 /// 拖动期间锁定的翻页目标：方向反转也不再中途换目标，免得卡片来回横跳。
 @property (nonatomic, assign) NSInteger deckLockedTarget;
+/// 是否处于收缩态（桌面进入、或删掉 4 号之后）。不再由焦点位置推断：
+/// 从应用进入、以及删掉非 4 号卡之后，3 张卡就是普通态的 2、3、4 位。
+@property (nonatomic, assign) BOOL compactMode;
 /// 跨进程触摸桥的一次触摸状态。
 @property (nonatomic, assign) BOOL relayActive;
 /// 起手时冻结的卡片矩形：拖动中卡片自己会动，实时矩形会让同一根手指的坐标基准漂移。
@@ -699,6 +702,8 @@ static uint32_t LCOSBridgeHashString(NSString *text) {
     // 桌面进入直接就是收拢态（焦点是最后一张：1 号贴左缘、2 号露 13pt、焦点居中）。
     if (self.taskViews.count <= 1) self.focusIndex = 0;
     else self.focusIndex = self.desktopEntry ? self.taskViews.count - 1 : self.taskViews.count - 2;
+    // 只有桌面进入才是收缩态；从应用进入一律普通态，删卡后由 removeTaskFromCards 决定。
+    self.compactMode = self.desktopEntry;
     [self installBackdropForTasks:validTasks];
     [self clearAncestorRoundingForTasks:validTasks];
     [self blockTaskWindowsForTasks:validTasks];
@@ -786,9 +791,14 @@ static uint32_t LCOSBridgeHashString(NSString *text) {
     if (delta >= 2) return width * 2.0;
     // 焦点右边已经没有卡：收拢态。1 号贴着左缘不动，2 号左移到平时 1 号露出的一半，
     // 焦点卡居中。左滑到最上面那张时就是这个形态。
-    BOOL compact = (NSInteger)focus + 1 >= (NSInteger)count;
+    BOOL compact = self.compactMode;
     if (compact) {
         if (delta <= -3) return -width;
+        // 2 张姿态：3 号居中、4 号在左侧一个卡距（与三张时间距一致）。
+        if (count == 2) {
+            CGFloat center = (width - [self cardWidth]) / 2.0;
+            return (delta <= -1) ? center - [self cardWidth] * 0.68 : center;
+        }
         if (delta == -2) return 0;
         if (delta == -1) return kLCOSCompactMiddleX;
         return (width - [self cardWidth]) / 2.0;
@@ -925,6 +935,10 @@ static uint32_t LCOSBridgeHashString(NSString *text) {
     CGFloat height = MAX(80.0, heightDelta * aspectFactor);
     CGFloat cardWidth = height / MAX(0.01, taskAspect);
     CGFloat y = self.bounds.size.height * kLCOSCardCenterY - height / 2.0;
+    // 端点橡皮筋：翻到头以后（目标就是当前焦点）整排仍跟手移动，松手弹回。
+    if (self.deckDragging && target == (NSInteger)self.focusIndex && fabs(self.deckShiftX) >= 1.0) {
+        x += self.deckShiftX * 0.55;
+    }
     return CGRectMake(x, y, cardWidth, height);
 }
 
@@ -1159,6 +1173,8 @@ static uint32_t LCOSBridgeHashString(NSString *text) {
         newFocus = (NSInteger)oldFocus - 1;
     } else if ((NSInteger)index == (NSInteger)oldFocus + 1) {
         newFocus = (NSInteger)self.placements.count - 1;
+        // 删掉 4 号才进收缩态；删其他卡保持普通态，由左侧卡片右移补位。
+        self.compactMode = YES;
     } else if ((NSInteger)index == (NSInteger)oldFocus) {
         newFocus = (NSInteger)oldFocus - 1;
     }
@@ -1364,7 +1380,7 @@ static uint32_t LCOSBridgeHashString(NSString *text) {
 
 - (BOOL)rejectsSettlingInput {
     if (self.presentedAt <= 0) return NO;
-    if (CACurrentMediaTime() - self.presentedAt >= 0.3) return NO;
+    if (CACurrentMediaTime() - self.presentedAt >= 0.12) return NO;
     if (!self.settlingLogged) {
         self.settlingLogged = YES;
         [[LCOSLogManager sharedManager] forceLog:@"LCOS Background: input ignored (settling)"];
@@ -1488,9 +1504,11 @@ static uint32_t LCOSBridgeHashString(NSString *text) {
     self.deckLockValid = NO;
     self.deckShiftX = 0;
     self.focusIndex = (NSUInteger)MAX(0, target);
-    // 缓慢吸附：0.55 秒 ease-out，卡片、透明度、标签在同一个动画块里落位，不回弹。
+    // 吸附：快滑 0.18 秒、普通 0.34 秒；先快后慢带一点阻尼，不是匀速也不是弹簧回弹。
+    BOOL fastFlip = fabs(velocity.x) >= 1200 && fabs(progress) >= 0.12;
+    NSTimeInterval duration = fastFlip ? 0.18 : 0.34;
     __weak typeof(self) weakSelf = self;
-    [UIView animateWithDuration:0.55 delay:0
+    [UIView animateWithDuration:duration delay:0
          options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
                       animations:^{
         [weakSelf layoutCards];
@@ -1565,7 +1583,7 @@ static uint32_t LCOSBridgeHashString(NSString *text) {
             BOOL canForward = (NSInteger)self.focusIndex + 1 < (NSInteger)self.placements.count;
             BOOL canBack = self.focusIndex > 0;
             if ((dx < 0 && !canForward) || (dx > 0 && !canBack)) {
-                dx = dx / (1.0 + fabs(dx) / 160.0);
+                dx = dx / (1.0 + fabs(dx) / 420.0);
             }
             self.deckShiftX = dx;
             [self layoutCards];

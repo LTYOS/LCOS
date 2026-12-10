@@ -659,6 +659,22 @@ static void LCOSAppSceneVCAppDidExit(id self, SEL _cmd, id scene) {
         // coming back from the background), so apply now and once more after the
         // host finishes its own activation pass for this task.
         [self applyStructuralFullscreenToWindow:controller allowLayout:YES];
+        // 宿主自己重排时会把 Dock 又放回来：每次激活（含前置已有任务）都重申，
+        // 并在 0.15/0.6 秒各复查一次，不再只在新窗口创建时压一次。
+        [self setHostChromeSuppressed:YES controller:controller];
+        __weak LCOSVirtualWindowCoordinator *weakDockSelf = self;
+        __weak UIViewController *weakDockController = controller;
+        for (NSNumber *delay in @[@0.15, @0.6]) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                LCOSVirtualWindowCoordinator *strongSelf = weakDockSelf;
+                UIViewController *strongController = weakDockController;
+                if (!strongSelf || !strongController) return;
+                [strongSelf setHostChromeSuppressed:YES controller:strongController];
+                [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                    @"LCOS Window: chrome re-asserted after %.2fs dock=%d",
+                    delay.doubleValue, strongSelf.isHostDockCollapsed ? 1 : 0]];
+            });
+        }
         __weak LCOSVirtualWindowCoordinator *weakSelf = self;
         dispatch_async(dispatch_get_main_queue(), ^{
             LCOSVirtualWindowCoordinator *coordinator = weakSelf;

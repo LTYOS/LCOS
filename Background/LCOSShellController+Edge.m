@@ -311,8 +311,9 @@
 
 - (void)finishTransitionHome:(BOOL)home cancelled:(BOOL)cancelled {
     if (!home) {
-        // 这次手势没有进后台：背景层先撤掉，应用回位时外面就是原来的桌面。
-        [self clearEdgeBackdrop];
+        // 这次手势没有进后台：背景层先留着，等应用铺满屏幕再撤。
+        // 先撤的话，卡片缩回全屏这一路上四周露出来的是壁纸，不是统一的后台背景。
+        UIView *heldBackdropHost = self.edgeBackdropHost;
         CGAffineTransform original = self.taskState ? [self.taskState[@"transform"] CGAffineTransformValue] : CGAffineTransformIdentity;
         CGFloat originalAlpha = self.taskState ? [self.taskState[@"alpha"] doubleValue] : 1;
         CGFloat originalRadius = self.taskState ? [self.taskState[@"radius"] doubleValue] : 0;
@@ -322,6 +323,11 @@
             self.activeTask.layer.cornerRadius = originalRadius;
             self.navigationBar.transform = CGAffineTransformIdentity;
         } completion:^(BOOL finished) {
+            // 应用已经铺满：背景用 0.12 秒淡出，再真正清掉。
+            [LCOSBackgroundView setBackdropAlpha:0 inHost:heldBackdropHost duration:0.12];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.16 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [self clearEdgeBackdrop];
+            });
             [self cancelTransition];
             // 手势没走成也要留下"条在这里"的提示：交给 core 的单一调度，1.5 秒后淡出，
             // 而不是自己再排一个没人取消的定时器。
