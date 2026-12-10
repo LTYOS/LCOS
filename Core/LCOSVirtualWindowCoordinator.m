@@ -228,6 +228,10 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
     if (![self isHostMultitaskWindow:window]) return NO;
     UIViewController *controller = (UIViewController *)window;
     if (!controller.isViewLoaded) return NO;
+    // 出场放大期间整段跳过：这一路会 [UIView setAnimationsEnabled:NO]、重装约束并强制布局，
+    // 只跳过"写 frame"两行挡不住它，正在跑的放大动画会被当场结束（1.0.156 的
+    // "看不到缩放 / 落位抖一下"都是这个原因）。几何由 shell 在起播前自己落定。
+    if (self.appearanceZoomActive) return [self.configuredWindows containsObject:controller];
     if (self.applyingFullscreen) return [self.configuredWindows containsObject:controller];
     self.applyingFullscreen = YES;
     BOOL animationsWereEnabled = UIView.areAnimationsEnabled;
