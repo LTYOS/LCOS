@@ -10,6 +10,9 @@
 @interface LCOSVirtualWindowCoordinator : NSObject
 + (instancetype)shared;
 - (BOOL)activateTask:(UIView *)view controller:(UIViewController *)controller fromLCOS:(BOOL)fromLCOS;
+/// 任务正在播"从图标放大"的出场动画：期间不要写 frame / 圆角，
+/// 否则 transform 会被掰回全屏，用户只看到最后一帧闪一下。
+@property (nonatomic, assign) BOOL appearanceZoomActive;
 /// 折叠/恢复宿主 Dock。只用于 guest 安全区，窗口栏已由结构式全屏接管。
 - (void)setHostChromeSuppressed:(BOOL)suppressed controller:(UIViewController *)controller;
 /// 派发前折叠宿主 Dock，并等到 isCollapsed 真正翻转。

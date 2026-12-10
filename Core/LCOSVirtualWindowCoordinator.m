@@ -262,13 +262,16 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
         // 宿主自己正在做"从图标放大到全屏"的弹簧动画时不要写 frame：把动画中途
         // 掰到全屏，看起来就是整屏闪一下。尺寸交给宿主的最大化布局与约束。
         BOOL animating = view.layer.animationKeys.count > 0;
-        if (!animating && bounds.size.width > 0 && bounds.size.height > 0 &&
+        if (!self.appearanceZoomActive && !animating && bounds.size.width > 0 && bounds.size.height > 0 &&
             !CGRectEqualToRect(view.frame, bounds)) {
             view.frame = bounds;
         }
     }
     view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    view.layer.cornerRadius = 0;
+    // 放大动画期间不能碰圆角：动画自己在改 cornerRadius，这一写就把它推回 0。
+    if (!self.appearanceZoomActive) {
+        view.layer.cornerRadius = 0;
+    }
     view.layer.borderWidth = 0;
 
     // 2. Declare the window maximized in the host's own terms, so its layout,
@@ -350,6 +353,8 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
 // 0.8 秒后自行露出，绝不让一个应用永久停留在不可见状态。
 - (void)revealDeferredAppearanceForView:(UIView *)view animated:(BOOL)animated {
     if (!view || ![self.deferredAppearanceTasks containsObject:view]) return;
+    // shell 正在播图标放大：兜底也不许把 transform 提前掰回 identity。
+    if (self.appearanceZoomActive) return;
     [self.deferredAppearanceTasks removeObject:view];
     void (^apply)(void) = ^{
         view.alpha = 1;
