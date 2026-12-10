@@ -143,7 +143,17 @@
     CGFloat iconScale = (CGRectIsEmpty(launchIconInHost) || task.bounds.size.width < 1)
         ? 0.0 : launchIconInHost.size.width / task.bounds.size.width;
     BOOL iconZoom = appearing && self.fromLCOS && iconScale >= 0.05 && iconScale <= 0.6;
-    // 放大动画期间，协调器的结构式全屏不许写 frame / 圆角（activateTask 同步+异步各跑一次）。
+    // 先落定、再放大：把窗口几何无动画地写成全屏，然后才设图标起始态。
+    // 上一版是先设 transform 再让协调器补全屏，中间那次结构式全屏会把 frame 掰回
+    // 窗口化尺寸（日志 frame=404.8 / bounds=440），放大整段被吃掉，落位还抖一下。
+    if (iconZoom && task.superview) {
+        [UIView performWithoutAnimation:^{
+            task.transform = CGAffineTransformIdentity;
+            task.frame = task.superview.bounds;
+            task.layer.cornerRadius = 0;
+        }];
+    }
+    // 放大动画期间，协调器的结构式全屏整段跳过（见 applyStructuralFullscreenToWindow:）。
     coordinator.appearanceZoomActive = iconZoom;
     if (iconZoom) {
         __weak LCOSVirtualWindowCoordinator *weakCoordinator = coordinator;
@@ -185,11 +195,15 @@
                 } completion:^(BOOL finished) {
                     coordinator.appearanceZoomActive = NO;
                     [LCOSBackgroundView removeBackdropFromHost:host];
-                    // 放大期间协调器跳过了结构式全屏的 frame/圆角写入，这里补一次：
-                    // 不补的话窗口停在放大前的中间尺寸，界面会显得被放大了一点点。
-                    task.transform = CGAffineTransformIdentity;
-                    if (task.superview) task.frame = task.superview.bounds;
-                    task.layer.cornerRadius = 0;
+                    // 收尾补一次几何复位：放大的起点是我们自己写过的全屏 frame，这里只在
+                    // 真的不相等时写，避免"动画结束硬掰一次"造成的可见跳动。
+                    [UIView performWithoutAnimation:^{
+                        task.transform = CGAffineTransformIdentity;
+                        if (task.superview && !CGRectEqualToRect(task.frame, task.superview.bounds)) {
+                            task.frame = task.superview.bounds;
+                        }
+                        task.layer.cornerRadius = 0;
+                    }];
                     if (!finished) return;
                     task.userInteractionEnabled = YES;
                     task.layer.masksToBounds = NO;
