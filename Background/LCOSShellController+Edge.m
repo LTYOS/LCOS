@@ -239,15 +239,15 @@
         CGFloat velocity = [gesture velocityInView:self.overlay].x;
         BOOL ended = gesture.state == UIGestureRecognizerStateEnded;
         // 松手结果只看缩放到哪一档（p＝0 全屏，1＝卡片位）：
-        //   p < 0.5           → 回应用（几乎没缩）
-        //   0.5 ≤ p ≤ 1.5     → 进后台，抬手立即进
+        //   p < 0.2           → 回应用（几乎没缩，约 26pt）
+        //   0.2 ≤ p ≤ 1.5     → 进后台，抬手立即进
         //   p > 1.5           → 回桌面（已经缩过卡片位一大截）
         // 快速左滑仍然直接回桌面，和以前一致。
         CGFloat progress = [self interactiveProgress];
         BOOL fast = self.travel > 24 && velocity < -120;
         BOOL home = ended && !self.launchingBackground && (fast || progress > 1.5);
         BOOL toBackground = ended && !self.launchingBackground && !home &&
-            progress >= 0.5 && progress <= 1.5;
+            progress >= 0.2 && progress <= 1.5;
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
             @"%@: edge release travel=%.0f progress=%.2f v=%.0f -> %@",
             self.name, self.travel, progress, velocity,
@@ -268,8 +268,9 @@
 }
 
 - (CGFloat)interactiveProgress {
-    // 一个"卡片距离"：440 宽约 132pt。全屏 → 卡片位就是 p=1。
-    CGFloat distance = MAX(60.0, self.overlay.bounds.size.width * 0.30);
+    // 一个"卡片距离"：440 宽约 106pt。全屏 → 卡片位就是 p=1。
+    // 1.0.154：距离从 0.30 收到 0.24，前段更快跟手；26pt 左右就开始明显缩放。
+    CGFloat distance = MAX(48.0, self.overlay.bounds.size.width * 0.24);
     return MAX(0.0, self.travel / distance);
 }
 
