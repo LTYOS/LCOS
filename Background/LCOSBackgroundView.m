@@ -1,6 +1,8 @@
 #import "LCOSBackgroundView.h"
 #import "LCOSLogManager.h"
 #import "LCOSLayout.h"
+#import "LCOSTaskRegistry.h"
+#import "LCOSAppModel.h"
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 #import <math.h>
@@ -104,6 +106,8 @@ static const CGFloat kLCOSCompactMiddleX = 13.0;
 @property (nonatomic, assign) CGFloat wasZ;
 /// 上一次布局时的相对序号：只在焦点真正变化时播名字淡入淡出。
 @property (nonatomic, assign) NSInteger lastDelta;
+/// 这张卡对应应用的哈希：客进程回传触摸时用它认出是哪一张。
+@property (nonatomic, assign) uint32_t appHash;
 @end
 
 @implementation LCOSCardPlacement
@@ -211,6 +215,12 @@ static const CGFloat kLCOSCompactMiddleX = 13.0;
 @property (nonatomic, assign) BOOL exiting;
 /// 拖动期间锁定的翻页目标：方向反转也不再中途换目标，免得卡片来回横跳。
 @property (nonatomic, assign) NSInteger deckLockedTarget;
+/// 跨进程触摸桥的一次触摸状态。
+@property (nonatomic, assign) BOOL relayActive;
+@property (nonatomic, assign) CGPoint relayStart;
+@property (nonatomic, assign) CGPoint relayLast;
+@property (nonatomic, assign) CFTimeInterval relayStartTime;
+@property (nonatomic, assign) CFTimeInterval relayLastTime;
 @property (nonatomic, assign) BOOL deckLockValid;
 - (UIView *)commonHostForTasks:(NSArray<UIView *> *)tasks;
 - (void)installBackdropForTasks:(NSArray<UIView *> *)tasks;
@@ -228,6 +238,9 @@ static const CGFloat kLCOSCompactMiddleX = 13.0;
 - (void)clearAncestorRoundingForTasks:(NSArray<UIView *> *)tasks;
 - (void)restoreAncestorRounding;
 - (CGFloat)aspectForTask:(UIView *)task;
+- (uint32_t)appHashForTask:(UIView *)task;
+- (void)handleDragState:(UIGestureRecognizerState)state translation:(CGPoint)translation velocity:(CGPoint)velocity location:(CGPoint)location;
+- (void)handleTapAtPoint:(CGPoint)point;
 - (void)blockTaskWindowsForTasks:(NSArray<UIView *> *)tasks;
 /// 应用侧探针：挂在任务视图和它的父容器上，只记录、不抢触摸。
 - (void)installTouchProbesForTasks:(NSArray<UIView *> *)tasks;
@@ -400,13 +413,32 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
     [self.clearedRadiusValues removeAllObjects];
 }
 
-// 卡片高度按任务自己的宽高比算：LiveContainer 的任务窗口有 404.8×879.5 这类
-// 非全屏几何，用屏幕比例算会把卡片裁短一截。
+// 卡片统一按后台页的宽高比算。任务窗口的几何并不统一（全屏 440×956、窗口化
+// 404.8×879.5 甚至更小），按各自 bounds 算会让同一排卡片高矮不一，看起来就是
+// "卡片偶尔变短"。任务画面仍按它自己的 bounds 换算 transform，不会被裁。
 - (CGFloat)aspectForTask:(UIView *)task {
-    CGSize size = task.bounds.size;
-    if (size.width > 1 && size.height > 1) return size.height / size.width;
+    (void)task;
     CGFloat width = self.bounds.size.width;
-    return self.bounds.size.height / MAX(1.0, width);
+    if (width < 1) return 0.0;
+    return self.bounds.size.height / width;
+}
+
+// 应用的哈希（FNV-1a 32），和客进程那条回传路径用同一个算法。
+static uint32_t LCOSBridgeHashString(NSString *text) {
+    if (!text.length) return 0;
+    uint32_t hash = 2166136261u;
+    const char *bytes = text.UTF8String;
+    for (size_t index = 0; bytes && bytes[index]; index++) {
+        hash ^= (uint32_t)(unsigned char)bytes[index];
+        hash *= 16777619u;
+    }
+    return hash;
+}
+
+- (uint32_t)appHashForTask:(UIView *)task {
+    LCOSAppModel *app = nil;
+    @try { app = [[LCOSTaskRegistry shared] appModelForTask:task]; } @catch (NSException *exception) { app = nil; }
+    return LCOSBridgeHashString(app.bundleIdentifier);
 }
 
 // 后台页期间把场景里所有可交互窗口（overlay、边缘窗口、系统弹窗层除外）整体关掉交互。
@@ -675,6 +707,7 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
     for (UIView *task in validTasks) {
         LCOSCardPlacement *placement = [[LCOSCardPlacement alloc] init];
         placement.task = task;
+        placement.appHash = [self appHashForTask:task];
         placement.wasHidden = task.hidden;
         placement.wasAlpha = task.alpha;
         placement.wasInteractive = task.userInteractionEnabled;
@@ -1122,7 +1155,8 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
     self.focusIndex = (NSUInteger)newFocus;
     // 其余卡片缓慢归位，绝不整排重建——上一版重建就是"其他卡片直接闪现过去"。
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"BG remove card animated remain=%lu focus=%ld", (unsigned long)self.placements.count, (long)newFocus]];
+        @"BG remove card animated remain=%lu focus=%ld slot=%ld removed=%lu",
+        (unsigned long)self.placements.count, (long)newFocus, (long)newFocus + 1, (unsigned long)index]];
     __weak typeof(self) weakSelf = self;
     [UIView animateWithDuration:0.45 delay:0
          options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
@@ -1336,9 +1370,12 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
 }
 
 - (void)handleTap:(UITapGestureRecognizer *)gesture {
-    if ([self rejectsSettlingInput]) return;
     if (gesture.state != UIGestureRecognizerStateEnded) return;
-    CGPoint tapPoint = [gesture locationInView:self];
+    [self handleTapAtPoint:[gesture locationInView:self]];
+}
+
+- (void)handleTapAtPoint:(CGPoint)tapPoint {
+    if ([self rejectsSettlingInput]) return;
     LCOSCardPlacement *placement = [self placementAtPoint:tapPoint];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"BG tap x=%.0f y=%.0f card=%d", tapPoint.x, tapPoint.y, placement ? 1 : 0]];
@@ -1427,9 +1464,19 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
 }
 
 - (void)handlePan:(UIPanGestureRecognizer *)gesture {
+    // 手势与跨进程回传共用同一套状态机：空白处手指走这里，卡片上的手指走 relay。
+    [self handleDragState:gesture.state
+             translation:[gesture translationInView:self]
+                velocity:[gesture velocityInView:self]
+                location:[gesture locationInView:self]];
+}
+
+- (void)handleDragState:(UIGestureRecognizerState)state
+            translation:(CGPoint)translation
+               velocity:(CGPoint)velocity
+               location:(CGPoint)location {
     if ([self rejectsSettlingInput]) return;
-    CGPoint translation = [gesture translationInView:self];
-    if (gesture.state == UIGestureRecognizerStateBegan) {
+    if (state == UIGestureRecognizerStateBegan) {
         self.dragAxisUndecided = YES;
         self.deckDragging = NO;
         self.deckLockValid = NO;
@@ -1444,14 +1491,12 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
             @"BG drag axis=%@ t=(%.0f,%.0f)", self.deckDragging ? @"deck" : @"vertical",
             translation.x, translation.y]];
         if (self.deckDragging) {
-            // 目标先不锁：位移超过 24pt 再确认方向，避免手指初始抖动把整排带反方向。
             self.deckLockValid = NO;
         } else {
-            LCOSCardPlacement *placement = [self placementAtPoint:[gesture locationInView:self]];
+            LCOSCardPlacement *placement = [self placementAtPoint:location];
             if (!placement) return;
             self.draggedPlacement = placement;
             self.draggedBaseCenter = placement.baseCenter;
-            // 拎起卡片：这一张的图标与名称淡出（不硬切），卡片上下滑动不会压在画面里。
             [UIView animateWithDuration:0.18 delay:0
                  options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
                               animations:^{ placement.label.alpha = 0; }
@@ -1459,9 +1504,8 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
         }
     }
     if (self.deckDragging) {
-        if (gesture.state == UIGestureRecognizerStateChanged) {
+        if (state == UIGestureRecognizerStateChanged) {
             if (!self.deckLockValid) {
-                // 位移超过 24pt 才确认方向并开始跟手；确认前整排不动。
                 if (fabs(translation.x) < 24.0) {
                     self.deckShiftX = 0;
                     [self layoutCards];
@@ -1477,27 +1521,25 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
             CGFloat dx = translation.x;
             BOOL canForward = (NSInteger)self.focusIndex + 1 < (NSInteger)self.placements.count;
             BOOL canBack = self.focusIndex > 0;
-            // 橡皮筋：翻到头以后继续拉，阻力随距离增大，不会翻页。
             if ((dx < 0 && !canForward) || (dx > 0 && !canBack)) {
                 dx = dx / (1.0 + fabs(dx) / 160.0);
             }
             self.deckShiftX = dx;
             [self layoutCards];
         } else {
-            [self settleDeckWithTranslation:translation velocity:[gesture velocityInView:self]];
+            [self settleDeckWithTranslation:translation velocity:velocity];
         }
         return;
     }
     LCOSCardPlacement *placement = self.draggedPlacement;
     if (!placement || !placement.task.superview) return;
     UIView *task = placement.task;
-    if (gesture.state == UIGestureRecognizerStateChanged) {
-        // 竖直方向跟手上下移动（上移可退出，下移只是拉动）。
+    if (state == UIGestureRecognizerStateChanged) {
         task.center = CGPointMake(self.draggedBaseCenter.x, self.draggedBaseCenter.y + translation.y);
-    } else if (gesture.state == UIGestureRecognizerStateEnded || gesture.state == UIGestureRecognizerStateCancelled) {
+    } else if (state == UIGestureRecognizerStateEnded || state == UIGestureRecognizerStateCancelled) {
         self.draggedPlacement = nil;
-        CGFloat velocityY = [gesture velocityInView:self].y;
-        BOOL remove = gesture.state == UIGestureRecognizerStateEnded &&
+        CGFloat velocityY = velocity.y;
+        BOOL remove = state == UIGestureRecognizerStateEnded &&
             (translation.y < -100 || velocityY < -800);
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
             @"BG card drag y=%.0f v=%.0f remove=%d", translation.y, velocityY, remove ? 1 : 0]];
@@ -1514,7 +1556,6 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
             }];
             return;
         }
-        // 没到退出条件：带阻尼弹簧回原位（往上往下都一样），标签跟着淡回。
         CGFloat springVelocity = MAX(-3.0, MIN(3.0, -velocityY / 1000.0));
         [UIView animateWithDuration:0.45 delay:0
              usingSpringWithDamping:0.82 initialSpringVelocity:springVelocity
@@ -1526,6 +1567,68 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
             [self restoreLabelAlphaForPlacement:placement];
         }];
     }
+}
+
+#pragma mark - 跨进程触摸桥（卡片上的手指）
+
+// 卡片上的手指落在客应用自己的窗口里，宿主视图接不到（1.0.153 日志：
+// 空白处 -> LCOSPassThroughWindow，卡片区 -> 客进程 UIWindow）。
+// 客进程把它接住后按阶段回传，这里换算成后台页坐标，喂给和空白处同一套状态机。
+- (LCOSCardPlacement *)placementForHash:(uint32_t)hash {
+    if (hash == 0) return nil;
+    for (LCOSCardPlacement *placement in self.placements) {
+        if (placement.appHash == hash) return placement;
+    }
+    return nil;
+}
+
+- (void)relayTouchPhase:(NSInteger)phase hash:(uint32_t)hash u:(CGFloat)u v:(CGFloat)v {
+    if (!self.window) return;
+    LCOSCardPlacement *placement = [self placementForHash:hash];
+    if (phase == 0) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"BG relay touch hash=%u card=%d u=%.2f v=%.2f", hash, placement ? 1 : 0, u, v]];
+    }
+    if (!placement || CGRectIsEmpty(placement.cardRect)) return;
+    CGRect rect = placement.cardRect;
+    CGPoint point = CGPointMake(rect.origin.x + MAX(0.0, MIN(1.0, u)) * rect.size.width,
+                                rect.origin.y + MAX(0.0, MIN(1.0, v)) * rect.size.height);
+    CFTimeInterval now = CACurrentMediaTime();
+    if (phase == 0) {
+        if ([self rejectsSettlingInput]) { self.relayActive = NO; return; }
+        self.relayActive = YES;
+        self.relayStart = point;
+        self.relayLast = point;
+        self.relayStartTime = now;
+        self.relayLastTime = now;
+        [self handleDragState:UIGestureRecognizerStateBegan translation:CGPointZero velocity:CGPointZero location:point];
+        return;
+    }
+    if (!self.relayActive) return;
+    CGPoint translation = CGPointMake(point.x - self.relayStart.x, point.y - self.relayStart.y);
+    CFTimeInterval delta = MAX(0.001, now - self.relayLastTime);
+    CGPoint velocity = CGPointMake((point.x - self.relayLast.x) / delta, (point.y - self.relayLast.y) / delta);
+    if (phase == 1) {
+        self.relayLast = point;
+        self.relayLastTime = now;
+        [self handleDragState:UIGestureRecognizerStateChanged translation:translation velocity:velocity location:point];
+        return;
+    }
+    self.relayActive = NO;
+    if (phase == 3) {
+        [self handleDragState:UIGestureRecognizerStateCancelled translation:translation velocity:CGPointZero location:point];
+        return;
+    }
+    // 位移很小、时间很短：按点击处理（点卡片回到该应用）。
+    if (hypot(translation.x, translation.y) < 8.0 && (now - self.relayStartTime) < 0.5) {
+        self.dragAxisUndecided = NO;
+        self.deckDragging = NO;
+        self.deckLockValid = NO;
+        self.draggedPlacement = nil;
+        [self handleTapAtPoint:self.relayStart];
+        return;
+    }
+    [self handleDragState:UIGestureRecognizerStateEnded translation:translation velocity:velocity location:point];
 }
 
 - (void)restoreLabelAlphaForPlacement:(LCOSCardPlacement *)placement {

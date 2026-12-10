@@ -1,5 +1,6 @@
 #pragma once
 #import <UIKit/UIKit.h>
+#import <stdint.h>
 
 /// 后台卡片的基础缩放比例（焦点卡）。4 张卡时其余卡片以它为准递进大小。
 extern CGFloat const LCOSSwitcherCardScale;
@@ -57,4 +58,8 @@ typedef NSDictionary<NSString *, id> *LCOSCardInfo;
 - (void)animateEntryForTask:(UIView *)taskView fromRect:(CGRect)rect cornerRadius:(CGFloat)radius;
 /// 桌面进入后台：整排卡片从屏幕左侧滑入。
 - (void)animateDeckEntryFromLeft;
+/// 跨进程触摸桥：客进程把落在卡片上的手指回传过来。
+/// phase：0 began / 1 moved / 2 ended / 3 cancelled；u、v 是客应用窗口内的归一化坐标，
+/// hash 用来认出这是哪一张卡。卡片区域与后台空白处走同一套手势。
+- (void)relayTouchPhase:(NSInteger)phase hash:(uint32_t)hash u:(CGFloat)u v:(CGFloat)v;
 @end

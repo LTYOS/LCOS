@@ -129,6 +129,14 @@
     CGFloat iconScale = (CGRectIsEmpty(launchIconInHost) || task.bounds.size.width < 1)
         ? 0.0 : launchIconInHost.size.width / task.bounds.size.width;
     BOOL iconZoom = appearing && self.fromLCOS && iconScale >= 0.05 && iconScale <= 0.6;
+    // 放大动画期间，协调器的结构式全屏不许写 frame / 圆角（activateTask 同步+异步各跑一次）。
+    coordinator.appearanceZoomActive = iconZoom;
+    if (iconZoom) {
+        __weak LCOSVirtualWindowCoordinator *weakCoordinator = coordinator;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            weakCoordinator.appearanceZoomActive = NO;
+        });
+    }
     if (appearing) {
         // 图标放大这条路自己负责露出，deferred 的 0.8 秒兜底留在原地当保险。
         if (deferred && !iconZoom) [coordinator clearDeferredAppearanceForView:task];
@@ -161,6 +169,7 @@
                     task.center = fullCenter;
                     task.layer.cornerRadius = 0;
                 } completion:^(BOOL finished) {
+                    coordinator.appearanceZoomActive = NO;
                     [LCOSBackgroundView removeBackdropFromHost:host];
                     if (!finished) return;
                     task.userInteractionEnabled = YES;
