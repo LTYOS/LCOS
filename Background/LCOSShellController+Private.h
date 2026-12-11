@@ -66,6 +66,11 @@
 @property (nonatomic, weak) UIView *appearanceTask;
 @property (nonatomic, weak) UIView *appearanceBackdropHost;
 @property (nonatomic, assign) CFTimeInterval appearanceStartTime;
+/// 上一帧的时刻。主线程被冷启动的工作占满时，用它算出卡顿时长并把起始时刻顺延，
+/// 动画整段挪后播放，而不是第一帧就算到终点。
+@property (nonatomic, assign) CFTimeInterval appearanceLastTick;
+/// 真正画过的帧数（判据日志用：0 表示一帧都没播）。
+@property (nonatomic, assign) NSUInteger appearanceTickCount;
 @property (nonatomic, assign) CGPoint appearanceFromCenter;
 @property (nonatomic, assign) CGPoint appearanceToCenter;
 @property (nonatomic, assign) CGFloat appearanceFromScale;
