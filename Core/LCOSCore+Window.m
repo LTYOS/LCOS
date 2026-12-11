@@ -437,12 +437,14 @@ static uint32_t LCOSGuestBridgeHashString(NSString *text) {
     return hash;
 }
 
-static void LCOSGuestBridgeAppend(NSString *phase, CGPoint unit) {
+// 行格式：阶段 哈希 u v 时间。时间取客进程自己的触摸采样时刻（与宿主同一套 uptime 时钟），
+// 宿主用它算速度；以前没有这一列，宿主只能拿收包时间，批量回传时全是假速度。
+static void LCOSGuestBridgeAppend(NSString *phase, CGPoint unit, CFTimeInterval time) {
     NSString *path = LCOSGuestTouchBridgePath();
     if (!path.length) return;
     uint32_t hash = LCOSGuestBridgeHashString(NSBundle.mainBundle.bundleIdentifier ?: @"");
     if (hash == 0) return;
-    NSString *line = [NSString stringWithFormat:@"%@ %u %.3f %.3f\n", phase, hash, unit.x, unit.y];
+    NSString *line = [NSString stringWithFormat:@"%@ %u %.4f %.4f %.4f\n", phase, hash, unit.x, unit.y, time];
     NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
     if (!data.length) return;
     int fd = open(path.fileSystemRepresentation, O_WRONLY | O_CREAT | O_APPEND, 0644);
@@ -487,7 +489,7 @@ static void LCOSGuestBridgeAppend(NSString *phase, CGPoint unit) {
     CGSize size = window.bounds.size;
     if (size.width < 1 || size.height < 1) return;
     CGPoint point = [touch locationInView:window];
-    LCOSGuestBridgeAppend(phase, CGPointMake(point.x / size.width, point.y / size.height));
+    LCOSGuestBridgeAppend(phase, CGPointMake(point.x / size.width, point.y / size.height), touch.timestamp);
 }
 
 @end
@@ -523,13 +525,13 @@ static void LCOSRemoveGuestShields(void) {
 // 宿主：读到客进程写下的触摸阶段，交给后台页的同一套手势。
 static unsigned long long LCOSBridgeReadOffset = 0;
 
-static void LCOSHostApplyRelayedTouch(NSInteger phase, uint32_t hash, CGFloat u, CGFloat v) {
+static void LCOSHostApplyRelayedTouch(NSInteger phase, uint32_t hash, CGFloat u, CGFloat v, CFTimeInterval time) {
     // 后台页实例由 core 挂在 overlay 窗口上（LCOSCore.m 统一写入），从这里取最稳。
     UIWindow *overlay = [LCOSCore sharedInstance].overlayWindow;
     if (![overlay isKindOfClass:LCOSPassThroughWindow.class]) return;
     UIView *background = ((LCOSPassThroughWindow *)overlay).backgroundView;
     if (![background isKindOfClass:LCOSBackgroundView.class] || !background.window) return;
-    [(LCOSBackgroundView *)background relayTouchPhase:phase hash:hash u:u v:v];
+    [(LCOSBackgroundView *)background relayTouchPhase:phase hash:hash u:u v:v time:time];
 }
 
 static void LCOSHostDrainGuestBridge(void) {
@@ -549,13 +551,15 @@ static void LCOSHostDrainGuestBridge(void) {
     while (fgets(buffer, sizeof(buffer), file)) {
         char phase[4] = {0};
         unsigned int hash = 0;
-        double u = 0.0, v = 0.0;
-        if (sscanf(buffer, "%3s %u %lf %lf", phase, &hash, &u, &v) != 4) continue;
+        double u = 0.0, v = 0.0, stamp = 0.0;
+        int fields = sscanf(buffer, "%3s %u %lf %lf %lf", phase, &hash, &u, &v, &stamp);
+        if (fields < 4) continue;
         NSInteger state = 3;
         if (phase[0] == 'b') state = 0;
         else if (phase[0] == 'm') state = 1;
         else if (phase[0] == 'e') state = 2;
-        LCOSHostApplyRelayedTouch(state, (uint32_t)hash, (CGFloat)u, (CGFloat)v);
+        LCOSHostApplyRelayedTouch(state, (uint32_t)hash, (CGFloat)u, (CGFloat)v,
+                                  fields >= 5 ? (CFTimeInterval)stamp : 0.0);
     }
     LCOSBridgeReadOffset = (unsigned long long)ftello(file);
     fclose(file);
