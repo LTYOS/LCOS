@@ -263,12 +263,16 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
     UIView *hosting = view.superview;
     if (hosting) {
         CGRect bounds = hosting.bounds;
-        // 宿主自己正在做"从图标放大到全屏"的弹簧动画时不要写 frame：把动画中途
+        // 宿主自己正在做"从图标放大到全屏"的弹簧动画时不要写几何：把动画中途
         // 掰到全屏，看起来就是整屏闪一下。尺寸交给宿主的最大化布局与约束。
         BOOL animating = view.layer.animationKeys.count > 0;
         if (!self.appearanceZoomActive && !animating && bounds.size.width > 0 && bounds.size.height > 0 &&
             !CGRectEqualToRect(view.frame, bounds)) {
-            view.frame = bounds;
+            // 这里以前直接写 frame。视图上只要还有一个非 identity 的 transform
+            // （桌面启动时这里有 0.92 的 deferred 缩放），UIKit 就会按缩放反算 bounds：
+            // 440 宽的窗口写一次就变成 476.8，出场缩放的起点随之偏掉
+            // （1.0.157 日志 iconScale=0.151，正确值 72/440=0.164）。先归零再落几何。
+            [self normalizeFullscreenGeometryForTaskView:view];
         }
     }
     view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -410,6 +414,8 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
     UIViewController *controller = (UIViewController *)window;
     if (![self.configuredWindows containsObject:controller]) return;
     if (self.applyingFullscreen) return;
+    // 出场放大期间不碰约束与 chrome：这一路会 installFullscreenConstraints 并触发布局。
+    if (self.appearanceZoomActive) return;
     self.applyingFullscreen = YES;
     @try {
         UIView *bar = [LCOSVirtualWindowCoordinator hostViewForKey:@"navigationBar" onController:controller];
@@ -424,6 +430,34 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
     } @finally {
         self.applyingFullscreen = NO;
     }
+}
+
+// MARK: - Geometry
+
+- (void)normalizeFullscreenGeometryForTaskView:(UIView *)view {
+    if (![view isKindOfClass:UIView.class]) return;
+    UIView *hosting = view.superview;
+    if (!hosting) return;
+    CGSize size = hosting.bounds.size;
+    if (size.width < 1 || size.height < 1) return;
+    // 顺序不能反：transform 还是非 identity 时写 frame/bounds，UIKit 会按缩放反算，
+    // 结果是 bounds 和 center 都变成"缩放前的另一个尺寸"。
+    if (!CGAffineTransformIsIdentity(view.transform)) {
+        view.transform = CGAffineTransformIdentity;
+    }
+    view.bounds = CGRectMake(0, 0, size.width, size.height);
+    view.center = CGPointMake(size.width / 2.0, size.height / 2.0);
+    view.layer.cornerRadius = 0;
+}
+
+- (BOOL)reassertFullscreenForTaskView:(UIView *)view {
+    if (![view isKindOfClass:UIView.class]) return NO;
+    UIViewController *controller = nil;
+    for (UIViewController *candidate in self.configuredWindows) {
+        if (candidate.view == view) { controller = candidate; break; }
+    }
+    if (!controller) return NO;
+    return [self applyStructuralFullscreenToWindow:controller allowLayout:YES];
 }
 
 // MARK: - Reveal gate
