@@ -6,6 +6,7 @@
 #import "LCOSLogManager.h"
 #import "LCOSCore.h"
 #import "LCOSVirtualWindowCoordinator.h"
+#import "LCOSAppearanceBridge.h"
 #import <objc/message.h>
 
 @interface LCOSLaunchCoordinator ()
@@ -187,6 +188,13 @@ static NSInteger LCOSPreviousMaximizePreference = -1;
         LCOSPendingVirtualApp = app;
         LCOSPendingVirtualUUID = uuid;
         LCOSPendingVirtualGeneration++;
+        // 这次出场只认"这次启动写下的首帧戳"。上一个应用可能 3 秒内刚写过一条，
+        // 不清掉的话宿主会把它的戳当成本次的——直接起播一张白纸，就是白卡/整屏闪白。
+        NSString *stampPath = LCOSAppearanceFirstFramePath();
+        BOOL stampCleared = stampPath.length
+            && [[NSFileManager defaultManager] removeItemAtPath:stampPath error:NULL];
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Launch: appearance stamp reset=%d", stampCleared ? 1 : 0]];
         [self preserveHostMaximizePreference];
         [self armVirtualLaunchTimeout:app];
         // The host's own rule is hideWindowBar = isCollapsed && isMaximized,

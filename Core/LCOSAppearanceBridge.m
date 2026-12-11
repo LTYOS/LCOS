@@ -25,14 +25,23 @@ NSString *LCOSAppearanceFirstFramePath(void) {
 @interface LCOSGuestFirstFrameReporter : NSObject
 @property (nonatomic, strong) CADisplayLink *link;
 @property (nonatomic, assign) NSInteger frames;
+@property (nonatomic, assign) CFTimeInterval armedAt;
 @property (nonatomic, assign) BOOL reported;
+- (BOOL)rootViewIsReady;
 @end
 
 @implementation LCOSGuestFirstFrameReporter
 
 - (void)arm {
-    if (self.reported || self.link) return;
+    // 每次应用活跃都重新计时：同一个进程里第二次打开应用也必须重新报一次，
+    // 否则宿主会拿上一次的戳当成"这一次已经把画面画出来了"。
+    if (self.link) {
+        [self.link invalidate];
+        self.link = nil;
+    }
+    self.reported = NO;
     self.frames = 0;
+    self.armedAt = CACurrentMediaTime();
     CADisplayLink *link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
     [link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
     self.link = link;
@@ -40,9 +49,24 @@ NSString *LCOSAppearanceFirstFramePath(void) {
 
 - (void)tick:(CADisplayLink *)link {
     self.frames += 1;
-    // 第一帧的回调发生时首帧刚提交；第二帧回调时画面已经真正上屏。
-    if (self.frames < 2) return;
+    // 第 2 帧只代表"第一帧提交了"：冷启动的 UIKit / Flutter 应用那时还是白屏或
+    // launch screen，宿主照着这个戳起播就是整屏闪白。要求至少 3 帧、活跃后 0.12 秒，
+    // 并且应用自己的根视图已经建出来，再报；1.5 秒还没满足就无论怎样都报，
+    // 绝不让宿主一直等一个永远不会来的戳。
+    CFTimeInterval elapsed = CACurrentMediaTime() - self.armedAt;
+    if (self.frames < 3 || elapsed < 0.12) return;
+    if (elapsed < 1.5 && ![self rootViewIsReady]) return;
     [self finish];
+}
+
+// 应用的根控制器建出来、根视图有尺寸，才算"这个应用开始画自己的东西"。
+// 在那之前窗口里画的是系统白底或启动图，正是白卡/闪白的来源。
+- (BOOL)rootViewIsReady {
+    UIWindow *key = UIApplication.sharedApplication.keyWindow;
+    UIViewController *root = key.rootViewController;
+    if (!root || !root.isViewLoaded) return NO;
+    UIView *view = root.view;
+    return view && view.bounds.size.width > 1 && view.bounds.size.height > 1;
 }
 
 - (void)finish {
@@ -55,7 +79,9 @@ NSString *LCOSAppearanceFirstFramePath(void) {
     NSError *error = nil;
     BOOL written = [line writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&error];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Appearance: guest first frame %@", written ? @"reported" : @"write failed"]];
+        @"LCOS Appearance: guest first frame %@ frames=%ld elapsed=%.3fs",
+        written ? @"reported" : @"write failed", (long)self.frames,
+        CACurrentMediaTime() - self.armedAt]];
 }
 
 @end

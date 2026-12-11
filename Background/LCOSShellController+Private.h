@@ -72,11 +72,13 @@
 @property (nonatomic, assign) CFTimeInterval appearanceElapsed;
 /// 真正画过的帧数（判据日志用：0 表示一帧都没播）。
 @property (nonatomic, assign) NSUInteger appearanceTickCount;
-/// 窗口里已经有真实画面（从桌面重开一个还在后台的应用）：不做圆角裁切。
-@property (nonatomic, assign) BOOL appearanceLiveContent;
+/// 这一次是"等不到首帧"的兜底：从 0.92 居中快速淡入（0.18 秒），
+/// 不再把一张白纸从图标位置放大。
+@property (nonatomic, assign) BOOL appearanceFastFallback;
 @property (nonatomic, assign) CGPoint appearanceFromCenter;
 @property (nonatomic, assign) CGPoint appearanceToCenter;
 @property (nonatomic, assign) CGFloat appearanceFromScale;
+/// 起始圆角，单位是图层坐标（= 图标视觉半径 / 起始 scale）。
 @property (nonatomic, assign) CGFloat appearanceFromRadius;
 - (void)poseAppearanceForTask:(UIView *)task fromCenter:(CGPoint)center scale:(CGFloat)scale radius:(CGFloat)radius;
 - (void)awaitAppearanceFirstFrameForTask:(UIView *)task;

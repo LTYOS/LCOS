@@ -164,6 +164,21 @@
         ? 0.0 : launchIconInHost.size.width / task.bounds.size.width;
     BOOL iconZoom = appearing && self.fromLCOS && iconScale >= 0.05 && iconScale <= 0.6;
     coordinator.appearanceZoomActive = iconZoom;
+    // 起播前把结构式全屏落定一次（含强制布局）：宿主那个 44pt 窗口条、content 的
+    // transform 都在这一刻定型。之后 0.26 秒里不许任何人再动应用的约束与几何——
+    // 动画期间的结构写入会让内容在"窗口条那套"和"全屏那套"之间来回重排，
+    // 真机上看到的就是上下边被拉伸、全屏后又调一次（v1.0.160 的"两次缩放"）。
+    if (appearing) {
+        coordinator.appearanceZoomActive = NO;
+        BOOL presettled = [coordinator reassertFullscreenForTaskView:task];
+        [coordinator normalizeFullscreenGeometryForTaskView:task];
+        coordinator.appearanceZoomActive = iconZoom;
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"%@: appearance pre-settle %d zoom=%d", self.name, presettled ? 1 : 0, iconZoom ? 1 : 0]];
+        // pre-settle 里那一遍结构式全屏有机会把窗口重新登记成 deferred（宿主认为
+        // 这还是首帧前的空窗口），后面等首帧、清 deferred 都以最新状态为准。
+        deferred = [coordinator isAppearanceDeferredForView:task];
+    }
     [task.layer removeAllAnimations];
     task.hidden = NO;
     // 出场动画期间保持不可交互：回应用/打开应用时，上一张卡的手指尾巴不能落进正在放大的应用。
@@ -172,9 +187,6 @@
         // 图标放大这条路自己负责露出，deferred 的 0.8 秒兜底留在原地当保险。
         if (deferred) [coordinator clearDeferredAppearanceForView:task];
         [coordinator normalizeFullscreenGeometryForTaskView:task];
-        // 已有画面（从桌面重开一个还在后台的应用）不做圆角裁切：圆角 + 真实内容
-        // = 每帧一次离屏裁切，放大时会掉帧。空白窗口才需要圆角。
-        self.appearanceLiveContent = !deferred;
         CGPoint startCenter = CGPointZero;
         CGFloat startScale = 0.92;
         CGFloat startRadius = 26.0;
@@ -194,6 +206,8 @@
                 NSStringFromCGRect(launchIconInHost), deferred ? 1 : 0]];
         }
         // 先把起播态摆好（透明 + 图标位置），等首帧的这段时间里窗口不会露白。
+        // 兜底标记每轮清零：只有等不到首帧时才会被 -beginAppearancePresentationForTask: 打开。
+        self.appearanceFastFallback = NO;
         [self poseAppearanceForTask:task fromCenter:startCenter scale:startScale radius:startRadius];
         if (deferred) {
             // 新启动的窗口在首帧之前是一张白纸：等客进程报到首帧再起播（最多 0.6 秒）。
@@ -282,7 +296,11 @@
     self.appearanceBackdropHost = task.superview;
     self.appearanceFromCenter = center;
     self.appearanceFromScale = MAX(0.02, scale);
-    self.appearanceFromRadius = radius;
+    // 圆角必须换算到图层坐标：图层半径会跟着 transform 一起缩放，直接写图标半径
+    // 16pt，在 0.164 的起始缩放下只有 2.6pt，肉眼就是"卡片没有弧度"。
+    // 这里存"图标视觉半径 / 起始 scale"，起播时看到的就是图标那样的圆角卡片，
+    // 逐帧再收到 0（见 -appearanceTick:）。
+    self.appearanceFromRadius = radius / self.appearanceFromScale;
     self.appearanceToCenter = CGPointMake(task.superview.bounds.size.width / 2.0,
                                           task.superview.bounds.size.height / 2.0);
     // 计时不在这里开始：主线程接下来很可能被冷启动的工作占住，写死的起始时刻
@@ -295,11 +313,11 @@
     task.transform = CGAffineTransformMakeScale(self.appearanceFromScale, self.appearanceFromScale);
     task.center = center;
     task.alpha = 0.0f;
-    if (!self.appearanceLiveContent) {
-        task.layer.cornerRadius = radius;
-        task.layer.cornerCurve = kCACornerCurveContinuous;
-        task.layer.masksToBounds = YES;
-    }
+    // 第一轮新窗口、第二轮已在后台的真实画面，一律裁切到圆角卡片里：
+    // 不裁切就没有卡片边缘（v1.0.160 为了帧率把这条关了，真机上就是方角）。
+    task.layer.cornerRadius = self.appearanceFromRadius;
+    task.layer.cornerCurve = kCACornerCurveContinuous;
+    task.layer.masksToBounds = YES;
 }
 
 // 等客进程报到首帧。读到的时刻必须是这次启动前后写下的（3 秒内），
@@ -326,8 +344,9 @@
         return;
     }
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"%@: appearance content %@ after %lu polls", self.name,
-        ready ? @"ready (first-frame)" : @"timeout (no first frame)", (unsigned long)polls]];
+        @"%@: appearance content %@ after %lu polls age=%.3fs", self.name,
+        ready ? @"ready (first-frame)" : @"timeout (no first frame)",
+        (unsigned long)polls, stamp > 0 ? (now - stamp) : -1.0]];
     [self beginAppearancePresentationForTask:task contentReady:ready];
 }
 
@@ -335,6 +354,17 @@
 - (void)beginAppearancePresentationForTask:(UIView *)task contentReady:(BOOL)contentReady {
     if (!task || !task.superview) return;
     if (self.appearanceTask != task) return;
+    // 等不到首帧：绝不能把一张白纸从图标位置放大——真机上第 5 个应用看到的
+    // "图标位置白色小卡片"、第 8 个的闪白都是这么来的。改回居中 0.92、0.18 秒
+    // 淡入，屏幕上出现的是应用本身，只是没有"从图标长出来"那一段。
+    if (!contentReady) {
+        CGSize size = task.superview.bounds.size;
+        [self poseAppearanceForTask:task
+                         fromCenter:CGPointMake(size.width / 2.0, size.height / 2.0)
+                              scale:0.92
+                             radius:26.0];
+        self.appearanceFastFallback = YES;
+    }
     // 先把桌面放到任务层之下：不这么做，放大整段都播在桌面底下，
     // 用户只在动画结束时看到闪一下。
     [[LCOSCore sharedInstance] hideLauncherForLaunchHandoff];
@@ -356,15 +386,17 @@
     [link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
     self.appearanceLink = link;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"%@: appearance start from=%@ scale=%.3f radius=%.1f contentReady=%d live=%d", self.name,
+        @"%@: appearance start from=%@ scale=%.3f radius0=%.1f contentReady=%d fast=%d", self.name,
         NSStringFromCGPoint(self.appearanceFromCenter), self.appearanceFromScale,
-        self.appearanceFromRadius, contentReady ? 1 : 0, self.appearanceLiveContent ? 1 : 0]];
+        self.appearanceFromRadius, contentReady ? 1 : 0, self.appearanceFastFallback ? 1 : 0]];
 }
 
 - (void)appearanceTick:(CADisplayLink *)link {
     UIView *task = self.appearanceTask;
     if (!task || !task.superview) { [self finishAppearanceZoom]; return; }
     static const CFTimeInterval kDuration = 0.26;
+    // 等不到首帧的兜底：0.18 秒淡入，不再从图标位置放大一张白纸。
+    static const CFTimeInterval kFastDuration = 0.18;
     // 正常一帧 16.7ms；超过 100ms 就按"主线程被占住"处理，记一条判据日志。
     static const CFTimeInterval kHitch = 0.10;
     CFTimeInterval now = CACurrentMediaTime();
@@ -393,7 +425,9 @@
                 @"%@: appearance hitch %.3fs (timeline held)", self.name, gap]];
         }
     }
-    CGFloat t = (CGFloat)(self.appearanceElapsed / kDuration);
+    // 等不到首帧的兜底走短版：它只是"应用淡入"，不需要 0.26 秒的放大行程。
+    CFTimeInterval duration = self.appearanceFastFallback ? kFastDuration : kDuration;
+    CGFloat t = (CGFloat)(self.appearanceElapsed / duration);
     if (t < 0) t = 0;
     if (t > 1) t = 1;
     // ease out：起步快、落位慢，和 iOS 的图标放大一致。
@@ -404,11 +438,13 @@
                               self.appearanceFromCenter.y + (self.appearanceToCenter.y - self.appearanceFromCenter.y) * e);
     // 透明度只在后半段上来：客应用首帧还没画出来时窗口是一张白纸，
     // 提前不透明就是"整块白闪一下"。进度过 25% 才开始显形，结束时正好 1.0。
-    CGFloat alpha = (e - 0.25) / 0.75;
+    // 兜底那条已经确认没有画面了，用线性淡入，让"出来"尽量短。
+    CGFloat alpha = self.appearanceFastFallback ? e : (e - 0.25) / 0.75;
     if (alpha < 0.0) alpha = 0.0;
     if (alpha > 1.0) alpha = 1.0;
     task.alpha = alpha;
-    if (!self.appearanceLiveContent) task.layer.cornerRadius = self.appearanceFromRadius * (1.0 - e);
+    // 圆角也是图层坐标：从"图标的视觉圆角"连续收到 0，卡片一路都是有弧度的。
+    task.layer.cornerRadius = self.appearanceFromRadius * (1.0 - e);
     self.appearanceTickCount += 1;
     if (t >= 1) [self finishAppearanceZoom];
 }
@@ -430,7 +466,7 @@
     self.appearanceLastTick = 0;
     self.appearanceElapsed = 0;
     self.appearanceTickCount = 0;
-    self.appearanceLiveContent = NO;
+    self.appearanceFastFallback = NO;
     LCOSVirtualWindowCoordinator *coordinator = [LCOSVirtualWindowCoordinator shared];
     coordinator.appearanceZoomActive = NO;
     if (host) [LCOSBackgroundView removeBackdropFromHost:host];
@@ -445,6 +481,9 @@
         task.layer.masksToBounds = NO;
         task.userInteractionEnabled = YES;
     }];
+    // 动画已经停了：把结构式全屏再落定一次，这一遍写进去就是最终几何，
+    // 之后谁再重排也改不回"带窗口条"的尺寸（幂等，重复调用没有副作用）。
+    [coordinator reassertFullscreenForTaskView:task];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"%@: task appearance animated scale=%.3f frame=%@ frames=%lu duration=%.3fs", self.name,
         task.transform.a, NSStringFromCGRect(task.frame), (unsigned long)frames,
