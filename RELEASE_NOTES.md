@@ -1,10 +1,9 @@
-# LCOS 1.0.159
+# LCOS 1.0.160
 
-## 出场缩放：只修一件事——每次从图标打开应用都播同一段动画
+## 出场缩放：有画面才起播，三个差异全部收敛到"像第 2、3、4 个那样"
 
-- **进桌面第一次打开应用没有缩放**：出场动画的计时在起播那一刻就写死了（`appearanceStartTime = CACurrentMediaTime()`），而冷启动的主线程接下来会被建窗口、拉起客进程、宿主布局占住 0.3 秒以上，显示链接一帧都跑不到；等它第一次回调时进度已经到终点，动画被直接收尾，应用一步到全屏。现在计时从第一帧开始，起始态先写好、主线程空出来才开始走，整段动画一定播得完。中途再卡顿也不会一帧跳到终点：每帧最多推进 50ms，卡顿超过 100ms 记一条 `appearance hitch`，整段动画按自己的时间慢慢播完。
-- **部分应用打开时闪一下白**：透明度原来是 `1.8 倍速` 上来的，缩放才到 70% 就整块不透明，此时客应用首帧还没画出来，看到的是一张白纸放大。现在透明度只在进度过 25% 之后才上来、结束时正好 1.0。
-- **已有后台的应用重开时有缩放但抖一下、不流畅**：`presentTaskWhenReady:` 里注册和激活各调了一次 `presentTask:`，已有任务两道门都满足，同一轮里出场动画被"起播 → 立刻收尾 → 按新起点再起播"跑了两遍，`activateTask` 也跑了两遍。现在只 present 一次，并在 `presentTask:` 入口拦住"同一任务正在出场"的重复调用。
-- **重开已有应用与打开新应用的起点对齐**：桌面页收缩不再在 `presentTask` 里提前起播（冷启动时等动画真正开始时它已经缩完，图标和放大起点对不上），改为和放大在同一帧开始；桌面页也不会在动画中途被硬写成 90%。
-- **兜底**：起播后才挂 1.2 秒看门狗（显示链接被系统停掉时强制收尾），另有 4 秒绝对上限防止永久卡在不可交互。
-- **判据日志**：`appearance start` / `appearance first tick` / `appearance hitch` / `appearance dedup` / `appearance watchdog forced finish` / `task appearance animated … frames=N duration=`，下一份日志能直接区分"没起播""起播被卡""被看门狗收尾"。
+- **第一个应用没有动画**：图标矩形是按 `appModelForTask:` 的 bundle 去取的，而这个映射来自 `LCOSSwitcherAppIndex`——它是第一次启动完成之后才由 `prepareAppIndex` 建出来的。第一次打开应用时模型是 nil，`consumeLaunchIconFrameForBundleIdentifier:` 又"先清零再校验"，把刚记下的矩形一并清掉，兜底分支也要求模型非空，于是退到 0.92 中心缩放（92%→100%，肉眼等于没有动画）。现在模型缺失时退到这次启动请求自己的 `pendingVirtualApp`，消费改成"先校验后清零"，传空 bundle 也认当前记录（仍受 6 秒 TTL 约束）。
+- **部分应用闪白、部分"没有动画"**：起播时窗口里还没有画面，白纸被放大。现在客进程在应用变为活跃后挂一条显示链接，第二帧回调（首帧已经提交）时把时刻写进 App Group 的 `appearance.firstframe`；宿主起播前最多轮询 0.6 秒，有画面才起播。画得快的应用几乎立刻起播，画得慢的最坏也只是退回原来的行为，不会白闪。
+- **从后台重开时放大不流畅**：窗口里已有真实画面，圆角 + 遮罩等于每帧一次离屏裁切，再叠加 0.164→1 的重采样就掉帧。现在只有空白窗口（新启动）才做圆角，已有画面的窗口只写 transform/center/透明度。
+- **重开时"上面和下面的布局被调了一下"**：出场期间 `applyStructuralFullscreenToWindow:` 整段提前返回，连隐藏窗口条和重装约束都跳过了；宿主自己的 `updateVerticalConstraints` / `setUpAppPresenter` 在这段时间把 44pt 的条装回去，内容被挤开，动画结束再弹回来。现在只跳过几何写入与强制布局，约束与 chrome 照常执行；`assertSystemChromeForWindowIfNeeded:` 也不再整段返回。
+- **判据日志**：`appearance content ready (first-frame)` / `timeout (no first frame)` / `appearance start … contentReady=N live=N` / `guest first frame reported`，下一份日志能直接看出每次是等到了首帧还是超时起播。
