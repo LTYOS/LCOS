@@ -222,11 +222,15 @@
     // 桌面不在前台时背景统一 90%：卡片回应用是 90→100 的放大过程，落位后（隐藏状态下）
     // 回到 90%，下一次进后台一打开就是 90%。
     __weak typeof(self) weakLauncherState = self;
+    __weak UIView *weakDesktopTask = task;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.34 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (weakLauncherState.isBackgroundVisible) return;
         // 出场还在等首帧/还没播完时不许硬写 0.90：否则桌面页会在动画中途被"啪"地压下去。
         // 起播后它的收缩由第一帧那条 0.26 秒动画自己收尾，结束时正好 0.90。
         if (weakLauncherState.appearanceLink || weakLauncherState.appearanceTask) return;
+        // 刚落地那一帧也不补写：动画自己已经收到 0.90，这里再写一次等于让背景又动一下。
+        UIView *live = weakDesktopTask;
+        if (live && fabs(live.transform.a - 1.0) > 0.001) return;
         [[LCOSCore sharedInstance] setDesktopPageScale:0.90 animated:NO duration:0];
     });
     if (appearing) {
@@ -265,8 +269,8 @@
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.60 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             [[LCOSTaskRegistry shared] prepareAppIndex];
         });
-        // 后台已经接管、或正在从卡片回应用、或放大还没走完：这里只读状态，绝不改回来。
-        if (self.isBackgroundVisible || self.returningFromSwitcher || self.appearanceLink) return;
+        // 后台已经接管、或正在从卡片回应用、或放大还没走完（含还在等首帧）：这里只读状态。
+        if (self.isBackgroundVisible || self.returningFromSwitcher || self.appearanceLink || self.appearanceTask) return;
         BOOL repaired = NO;
         if (live.hidden) { live.hidden = NO; repaired = YES; }
         if (live.alpha < 0.001) { live.alpha = 1; repaired = YES; }
@@ -309,6 +313,7 @@
     self.appearanceLastTick = 0;
     self.appearanceElapsed = 0;
     self.appearanceTickCount = 0;
+    self.appearanceDetachedCount = 0;
     [task.layer removeAllAnimations];
     task.transform = CGAffineTransformMakeScale(self.appearanceFromScale, self.appearanceFromScale);
     task.center = center;
@@ -393,7 +398,19 @@
 
 - (void)appearanceTick:(CADisplayLink *)link {
     UIView *task = self.appearanceTask;
-    if (!task || !task.superview) { [self finishAppearanceZoom]; return; }
+    if (!task) { [self finishAppearanceZoom]; return; }
+    if (!task.superview) {
+        // 宿主偶尔会把任务短暂摘下再挂回去。当场收尾就等于把卡片直接跳到全屏——
+        // 上一版第 7 个应用只播了 9 帧 / 0.153 秒就是这么来的。给它 3 帧。
+        self.appearanceDetachedCount += 1;
+        if (self.appearanceDetachedCount == 1) {
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"%@: appearance detached (waiting for host)", self.name]];
+        }
+        if (self.appearanceDetachedCount > 3) [self finishAppearanceZoom];
+        return;
+    }
+    self.appearanceDetachedCount = 0;
     static const CFTimeInterval kDuration = 0.26;
     // 等不到首帧的兜底：0.18 秒淡入，不再从图标位置放大一张白纸。
     static const CFTimeInterval kFastDuration = 0.18;
@@ -444,7 +461,10 @@
     if (alpha > 1.0) alpha = 1.0;
     task.alpha = alpha;
     // 圆角也是图层坐标：从"图标的视觉圆角"连续收到 0，卡片一路都是有弧度的。
+    // masksToBounds 每帧一起写：宿主对自己的 view 也有圆角逻辑，只要有一帧把它关掉，
+    // 之后半径写得再大也不会裁（真机上就是"卡片没有弧度"）。
     task.layer.cornerRadius = self.appearanceFromRadius * (1.0 - e);
+    task.layer.masksToBounds = YES;
     self.appearanceTickCount += 1;
     if (t >= 1) [self finishAppearanceZoom];
 }
@@ -459,6 +479,10 @@
     UIView *host = self.appearanceBackdropHost;
     CFTimeInterval started = self.appearanceStartTime;
     NSUInteger frames = self.appearanceTickCount;
+    // 收尾前先把遮罩状态记下来：mask=0 说明中途被谁关掉过（要去挡），
+    // mask=1 还没弧度说明托管图层不吃祖先遮罩（要换方案）。
+    BOOL hadMask = task.layer.masksToBounds;
+    CGFloat endRadius = task.layer.cornerRadius;
     [self stopAppearanceZoom];
     self.appearanceTask = nil;
     self.appearanceBackdropHost = nil;
@@ -466,6 +490,7 @@
     self.appearanceLastTick = 0;
     self.appearanceElapsed = 0;
     self.appearanceTickCount = 0;
+    self.appearanceDetachedCount = 0;
     self.appearanceFastFallback = NO;
     LCOSVirtualWindowCoordinator *coordinator = [LCOSVirtualWindowCoordinator shared];
     coordinator.appearanceZoomActive = NO;
@@ -481,13 +506,14 @@
         task.layer.masksToBounds = NO;
         task.userInteractionEnabled = YES;
     }];
-    // 动画已经停了：把结构式全屏再落定一次，这一遍写进去就是最终几何，
-    // 之后谁再重排也改不回"带窗口条"的尺寸（幂等，重复调用没有副作用）。
-    [coordinator reassertFullscreenForTaskView:task];
+    // 落位这一帧不再做任何结构式全屏：几何已经在起播前落定（appearance pre-settle），
+    // 动画期间宿主的重排也被挡住了。这里再落一遍，就是"落地后又缩一次"的第二次运动。
+    // 真正需要重排的时机交给下一次进后台 / 回桌面（那两条路本来就会 reassert）。
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"%@: task appearance animated scale=%.3f frame=%@ frames=%lu duration=%.3fs", self.name,
+        @"%@: task appearance animated scale=%.3f frame=%@ frames=%lu duration=%.3fs mask=%d radius0=%.1f endRadius=%.1f", self.name,
         task.transform.a, NSStringFromCGRect(task.frame), (unsigned long)frames,
-        started > 0 ? (CACurrentMediaTime() - started) : 0.0]];
+        started > 0 ? (CACurrentMediaTime() - started) : 0.0,
+        hadMask ? 1 : 0, self.appearanceFromRadius, endRadius]];
 }
 
 // 真正起播之后才挂的看门狗：显示链接被系统停掉（应用被盖住、切后台）时必须在
