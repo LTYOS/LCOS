@@ -72,11 +72,17 @@
 @property (nonatomic, assign) CFTimeInterval appearanceElapsed;
 /// 真正画过的帧数（判据日志用：0 表示一帧都没播）。
 @property (nonatomic, assign) NSUInteger appearanceTickCount;
+/// 窗口里已经有真实画面（从桌面重开一个还在后台的应用）：不做圆角裁切。
+@property (nonatomic, assign) BOOL appearanceLiveContent;
 @property (nonatomic, assign) CGPoint appearanceFromCenter;
 @property (nonatomic, assign) CGPoint appearanceToCenter;
 @property (nonatomic, assign) CGFloat appearanceFromScale;
 @property (nonatomic, assign) CGFloat appearanceFromRadius;
-- (void)startAppearanceZoomForTask:(UIView *)task fromCenter:(CGPoint)center scale:(CGFloat)scale radius:(CGFloat)radius;
+- (void)poseAppearanceForTask:(UIView *)task fromCenter:(CGPoint)center scale:(CGFloat)scale radius:(CGFloat)radius;
+- (void)awaitAppearanceFirstFrameForTask:(UIView *)task;
+- (void)pollAppearanceFirstFrameForTask:(UIView *)task deadline:(CFTimeInterval)deadline polls:(NSUInteger)polls;
+- (void)beginAppearancePresentationForTask:(UIView *)task contentReady:(BOOL)contentReady;
+- (void)startAppearanceLinkForTask:(UIView *)task contentReady:(BOOL)contentReady;
 - (void)appearanceTick:(CADisplayLink *)link;
 /// 起播后挂 1.2 秒看门狗：显示链接被系统停掉时强制收尾，不留半透明半尺寸。
 - (void)armAppearanceWatchdogForTask:(UIView *)task;
