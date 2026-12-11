@@ -33,6 +33,9 @@
 - (BOOL)reallyApplyStructuralFullscreen:(UIViewController *)controller allowLayout:(BOOL)allowLayout;
 - (void)assertSystemChromeForWindowIfNeeded:(id)window;
 - (void)installFullscreenConstraintsForWindow:(UIViewController *)controller;
+/// 出场放大期间用：只重装全屏约束并同步 layout，绝不碰任务几何与圆角。
+/// 宿主自己的 setUpAppPresenter 会把 44pt 窗口条装回去，必须同一个 runloop 里覆盖掉。
+- (void)installFullscreenConstraintsDuringAppearanceForWindow:(id)window;
 - (void)revealDeferredAppearanceForView:(UIView *)view animated:(BOOL)animated;
 @end
 
@@ -411,6 +414,32 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
     [NSLayoutConstraint activateConstraints:ours];
 }
 
+// 出场放大期间专用：宿主刚把"带 44pt 窗口条"的约束装回去，这里在同一个 runloop
+// 里换回全屏那套并同步 layout。只碰约束和 layout——任务的 transform、center、
+// 圆角一律不碰（那是显示链接每帧在写的东西，碰一下就跳到全屏）。
+- (void)installFullscreenConstraintsDuringAppearanceForWindow:(id)window {
+    if (![self isHostMultitaskWindow:window]) return;
+    UIViewController *controller = (UIViewController *)window;
+    if (!controller.isViewLoaded) return;
+    if (self.applyingFullscreen) return;
+    self.applyingFullscreen = YES;
+    BOOL animationsWereEnabled = UIView.areAnimationsEnabled;
+    if (animationsWereEnabled) [UIView setAnimationsEnabled:NO];
+    @try {
+        UIView *bar = [LCOSVirtualWindowCoordinator hostViewForKey:@"navigationBar" onController:controller];
+        UIView *handle = [LCOSVirtualWindowCoordinator hostViewForKey:@"resizeHandle" onController:controller];
+        if (bar) { bar.hidden = YES; bar.alpha = 0; }
+        if (handle) { handle.hidden = YES; handle.alpha = 0; }
+        [self installFullscreenConstraintsForWindow:controller];
+        UIView *view = controller.view;
+        [view setNeedsLayout];
+        [view layoutIfNeeded];
+    } @finally {
+        if (animationsWereEnabled) [UIView setAnimationsEnabled:YES];
+        self.applyingFullscreen = NO;
+    }
+}
+
 - (void)assertSystemChromeForWindowIfNeeded:(id)window {
     if (![self isHostMultitaskWindow:window]) return;
     UIViewController *controller = (UIViewController *)window;
@@ -621,8 +650,16 @@ static void LCOSSetupDecoratedView(id self, SEL _cmd) {
 }
 
 static void LCOSUpdateVerticalConstraints(id self, SEL _cmd) {
+    LCOSVirtualWindowCoordinator *coordinator = [LCOSVirtualWindowCoordinator shared];
+    // 出场放大期间连宿主这一遍都不跑：它会把 44pt 窗口条那套约束重新装回去，
+    // 内容在 0.26 秒里被重排一次，真机上就是"像缩放了两次 / 全屏后再调一下"。
+    // 起播前已经落定过（appearance pre-settle），这 0.26 秒里谁都不许再动。
+    if (coordinator.appearanceZoomActive) {
+        [[LCOSLogManager sharedManager] forceLog:@"LCOS Window: appearance blocked host vertical constraints"];
+        return;
+    }
     if (orig_updateVerticalConstraints) orig_updateVerticalConstraints(self, _cmd);
-    [[LCOSVirtualWindowCoordinator shared] applyStructuralFullscreenToWindow:self allowLayout:NO];
+    [coordinator applyStructuralFullscreenToWindow:self allowLayout:NO];
 }
 
 static void LCOSWindowDidLayoutSubviews(id self, SEL _cmd) {
@@ -633,12 +670,22 @@ static void LCOSWindowDidLayoutSubviews(id self, SEL _cmd) {
 static void LCOSSetUpAppPresenter(id self, SEL _cmd) {
     id window = nil;
     @try { window = [self delegate]; } @catch (NSException *exception) {}
+    LCOSVirtualWindowCoordinator *coordinator = [LCOSVirtualWindowCoordinator shared];
+    BOOL zooming = coordinator.appearanceZoomActive;
     // Before: the guest view is shown by the original implementation, so the
     // fullscreen geometry has to be in place first. After: the presenter install
     // may rebuild constraints and reintroduce the window bar.
-    [[LCOSVirtualWindowCoordinator shared] applyStructuralFullscreenToWindow:window allowLayout:NO];
+    if (!zooming) [coordinator applyStructuralFullscreenToWindow:window allowLayout:NO];
     if (orig_setUpAppPresenter) orig_setUpAppPresenter(self, _cmd);
-    [[LCOSVirtualWindowCoordinator shared] applyStructuralFullscreenToWindow:window allowLayout:YES];
+    if (zooming) {
+        // 出场期间：orig 刚把宿主那套（带 44pt 条）约束装回去，必须在同一个 runloop
+        // 里把全屏约束再落一遍并同步 layout，否则内容会按"有窗口条"的尺寸排到下一帧，
+        // 看到的就是上下边被拉伸。这里只碰约束和 layout，不碰任务的 transform/圆角。
+        [[LCOSLogManager sharedManager] forceLog:@"LCOS Window: appearance blocked host presenter rebuild"];
+        [coordinator installFullscreenConstraintsDuringAppearanceForWindow:window];
+        return;
+    }
+    [coordinator applyStructuralFullscreenToWindow:window allowLayout:YES];
 }
 
 static void LCOSAppSceneVCAppDidExit(id self, SEL _cmd, id scene) {

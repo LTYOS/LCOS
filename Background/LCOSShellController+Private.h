@@ -75,6 +75,8 @@
 /// 这一次是"等不到首帧"的兜底：从 0.92 居中快速淡入（0.18 秒），
 /// 不再把一张白纸从图标位置放大。
 @property (nonatomic, assign) BOOL appearanceFastFallback;
+/// 连续几帧任务不在父视图上。宿主偶尔会短暂摘下任务，不能因此把动画当场收尾。
+@property (nonatomic, assign) NSUInteger appearanceDetachedCount;
 @property (nonatomic, assign) CGPoint appearanceFromCenter;
 @property (nonatomic, assign) CGPoint appearanceToCenter;
 @property (nonatomic, assign) CGFloat appearanceFromScale;
