@@ -98,7 +98,15 @@
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: task not ready for activation", self.name]];
         return;
     }
-    // 上一段放大如果还没走完，先落定，别让两条显示链接同时写同一块几何。
+    // 同一个任务这一轮已经在出场：不能再起一次。已有任务重开时，注册与激活两条路
+    // 各会调一次 presentTask，第二遍会把刚起播的动画强行收尾、再按新的起点从头播，
+    // 用户看到的就是"缩放抖一下 / 不流畅"。这里直接拦掉并留判据日志。
+    if (self.appearanceLink && self.appearanceTask == task) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"%@: appearance dedup (task already appearing)", self.name]];
+        return;
+    }
+    // 换了一个任务：上一段放大如果还没走完，先落定，别让两条显示链接同时写同一块几何。
     if (self.appearanceLink) [self finishAppearanceZoom];
     // 冷启动的应用在首帧之前是一张空窗口，而桌面就在它下面。从"不在台上"变成
     // 前台时用一次缩放淡入盖住那几帧：用户看到的是应用长出来，不是整屏黑一下。
@@ -165,7 +173,9 @@
         // 放大期间外面就是后台那一层：桌面页 90% + 模糊。
         [LCOSBackgroundView installBackdropInHost:host];
         [LCOSBackgroundView setBackdropAlpha:1 inHost:host duration:0];
-        [[LCOSCore sharedInstance] setDesktopPageScale:0.90 animated:YES duration:0.26];
+        // 桌面页收缩不在这一刻起播：冷启动时主线程接下来会被占住 0.3 秒以上，
+        // 这里起播的话等动画真正开始时桌面已经缩完了，图标和放大起点对不上。
+        // 统一挪到显示链接的第一帧，和放大一起开始（见 -appearanceTick:）。
         if (iconZoom) {
             CGPoint iconCenter = CGPointMake(CGRectGetMidX(launchIconInHost), CGRectGetMidY(launchIconInHost));
             CGFloat iconRadius = MAX(6.0, launchIconInHost.size.width * 0.2237);
@@ -191,13 +201,28 @@
     __weak typeof(self) weakLauncherState = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.34 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (weakLauncherState.isBackgroundVisible) return;
+        // 出场还没起播/没播完时不许硬写 0.90：否则桌面页会在动画中途被"啪"地压下去。
+        // 起播后它的收缩由第一帧那条 0.26 秒动画自己收尾，结束时正好 0.90。
+        if (weakLauncherState.appearanceLink) return;
         [[LCOSCore sharedInstance] setDesktopPageScale:0.90 animated:NO duration:0];
     });
     if (appearing) {
-        // 兜底：0.4 秒后放大必须已经落定。显示链接万一被系统停掉（应用被盖住、
-        // 进后台），这里强制收尾，绝不让任务停在半透明或半尺寸上。
+        // 兜底：只有"真正起播之后"才允许收尾。冷启动时主线程可能被占住一秒以上，
+        // 显示链接一帧都跑不到——按 0.4 秒就砍，等于把整段出场动画吃掉（"没有缩放"）。
         __weak UIView *weakAnimated = task;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.40 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (self.appearanceLink && self.appearanceStartTime > 0 &&
+                CACurrentMediaTime() - self.appearanceStartTime > 0.45) {
+                [self finishAppearanceZoom];
+            }
+            UIView *live = weakAnimated;
+            if (!live) return;
+            if (self.isBackgroundVisible) return;
+            if (!live.userInteractionEnabled && !self.appearanceLink) live.userInteractionEnabled = YES;
+        });
+        // 硬上限：显示链接被系统停掉（视图被盖住、进后台）时必须收尾，
+        // 绝不让任务停在半透明或半尺寸上；但 1.5 秒内不碰还没起播的动画。
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.50 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             if (self.appearanceLink) [self finishAppearanceZoom];
             UIView *live = weakAnimated;
             if (!live) return;
@@ -264,7 +289,11 @@
     self.appearanceFromRadius = radius;
     self.appearanceToCenter = CGPointMake(task.superview.bounds.size.width / 2.0,
                                           task.superview.bounds.size.height / 2.0);
-    self.appearanceStartTime = CACurrentMediaTime();
+    // 计时不在这里开始：主线程接下来很可能被冷启动的工作占住，写死的起始时刻
+    // 会让第一帧就算到终点。起播时刻由 -appearanceTick: 在第一帧里写。
+    self.appearanceStartTime = 0;
+    self.appearanceLastTick = 0;
+    self.appearanceTickCount = 0;
     [task.layer removeAllAnimations];
     task.transform = CGAffineTransformMakeScale(self.appearanceFromScale, self.appearanceFromScale);
     task.center = center;
@@ -275,13 +304,38 @@
     CADisplayLink *link = [CADisplayLink displayLinkWithTarget:self selector:@selector(appearanceTick:)];
     [link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
     self.appearanceLink = link;
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"%@: appearance start from=%@ scale=%.3f radius=%.1f", self.name,
+        NSStringFromCGPoint(center), self.appearanceFromScale, radius]];
 }
 
 - (void)appearanceTick:(CADisplayLink *)link {
     UIView *task = self.appearanceTask;
     if (!task || !task.superview) { [self finishAppearanceZoom]; return; }
     static const CFTimeInterval kDuration = 0.26;
-    CGFloat t = (CGFloat)((CACurrentMediaTime() - self.appearanceStartTime) / kDuration);
+    // 正常一帧 16.7ms；超过 100ms 就按"主线程被占住"处理，把时间线顺延。
+    static const CFTimeInterval kHitch = 0.10;
+    CFTimeInterval now = CACurrentMediaTime();
+    if (self.appearanceStartTime <= 0) {
+        // 第一帧：到这里主线程才空出来——冷启动建窗口、拉客进程、宿主布局都在这之前。
+        // 现在才开始计时，保证整段动画一定能被看见；桌面页收缩也放在这一帧起播，
+        // 图标和放大起点始终对齐。
+        self.appearanceStartTime = now;
+        self.appearanceLastTick = now;
+        [[LCOSCore sharedInstance] setDesktopPageScale:0.90 animated:YES duration:kDuration];
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"%@: appearance first tick", self.name]];
+    } else {
+        CFTimeInterval gap = now - self.appearanceLastTick;
+        self.appearanceLastTick = now;
+        if (gap > kHitch) {
+            // 中途被占住：把起始时刻顺延掉这段，剩余动画挪后播完，而不是一帧跳到终点。
+            self.appearanceStartTime += (gap - kHitch);
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"%@: appearance hitch %.3fs (timeline shifted)", self.name, gap]];
+        }
+    }
+    CGFloat t = (CGFloat)((now - self.appearanceStartTime) / kDuration);
     if (t < 0) t = 0;
     if (t > 1) t = 1;
     // ease out：起步快、落位慢，和 iOS 的图标放大一致。
@@ -290,9 +344,14 @@
     task.transform = CGAffineTransformMakeScale(scale, scale);
     task.center = CGPointMake(self.appearanceFromCenter.x + (self.appearanceToCenter.x - self.appearanceFromCenter.x) * e,
                               self.appearanceFromCenter.y + (self.appearanceToCenter.y - self.appearanceFromCenter.y) * e);
-    // 透明度早一点到位：内容不跟着缩到一半再突然出现。
-    task.alpha = MIN(1.0, e * 1.8);
+    // 透明度只在后半段上来：客应用首帧还没画出来时窗口是一张白纸，
+    // 提前不透明就是"整块白闪一下"。进度过 25% 才开始显形，结束时正好 1.0。
+    CGFloat alpha = (e - 0.25) / 0.75;
+    if (alpha < 0.0) alpha = 0.0;
+    if (alpha > 1.0) alpha = 1.0;
+    task.alpha = alpha;
     task.layer.cornerRadius = self.appearanceFromRadius * (1.0 - e);
+    self.appearanceTickCount += 1;
     if (t >= 1) [self finishAppearanceZoom];
 }
 
@@ -304,9 +363,14 @@
 - (void)finishAppearanceZoom {
     UIView *task = self.appearanceTask;
     UIView *host = self.appearanceBackdropHost;
+    CFTimeInterval started = self.appearanceStartTime;
+    NSUInteger frames = self.appearanceTickCount;
     [self stopAppearanceZoom];
     self.appearanceTask = nil;
     self.appearanceBackdropHost = nil;
+    self.appearanceStartTime = 0;
+    self.appearanceLastTick = 0;
+    self.appearanceTickCount = 0;
     LCOSVirtualWindowCoordinator *coordinator = [LCOSVirtualWindowCoordinator shared];
     coordinator.appearanceZoomActive = NO;
     if (host) [LCOSBackgroundView removeBackdropFromHost:host];
@@ -322,8 +386,9 @@
         task.userInteractionEnabled = YES;
     }];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"%@: task appearance animated scale=%.3f frame=%@", self.name,
-        task.transform.a, NSStringFromCGRect(task.frame)]];
+        @"%@: task appearance animated scale=%.3f frame=%@ frames=%lu duration=%.3fs", self.name,
+        task.transform.a, NSStringFromCGRect(task.frame), (unsigned long)frames,
+        started > 0 ? (CACurrentMediaTime() - started) : 0.0]];
 }
 
 - (void)prepareTaskStage {
