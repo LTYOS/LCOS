@@ -60,6 +60,20 @@
 @property (nonatomic, assign) BOOL returningFromSwitcher;
 @property (nonatomic, assign) CGPoint dwellPoint;
 @property (nonatomic, strong) NSMutableDictionary *taskState;
+/// 出场放大：显示链接逐帧写几何。协调器、宿主布局、卡片收尾都会在 0.26 秒内写同一个视图，
+/// 只有每帧自己重写目标值才不会被顶掉（UIView 动画块被打断就停在最后一帧）。
+@property (nonatomic, strong) CADisplayLink *appearanceLink;
+@property (nonatomic, weak) UIView *appearanceTask;
+@property (nonatomic, weak) UIView *appearanceBackdropHost;
+@property (nonatomic, assign) CFTimeInterval appearanceStartTime;
+@property (nonatomic, assign) CGPoint appearanceFromCenter;
+@property (nonatomic, assign) CGPoint appearanceToCenter;
+@property (nonatomic, assign) CGFloat appearanceFromScale;
+@property (nonatomic, assign) CGFloat appearanceFromRadius;
+- (void)startAppearanceZoomForTask:(UIView *)task fromCenter:(CGPoint)center scale:(CGFloat)scale radius:(CGFloat)radius;
+- (void)appearanceTick:(CADisplayLink *)link;
+- (void)stopAppearanceZoom;
+- (void)finishAppearanceZoom;
 /// "Home" 在 LCOS 里就是桌面：任务隐藏后必须重新挂回，否则落点是宿主原生界面。
 - (void)restoreLCOShome;
 /// 同上，但不立即重算穿透区域：调用方要在同一个 CATransaction 里完成翻面。
