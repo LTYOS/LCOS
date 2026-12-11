@@ -207,22 +207,11 @@
         [[LCOSCore sharedInstance] setDesktopPageScale:0.90 animated:NO duration:0];
     });
     if (appearing) {
-        // 兜底：只有"真正起播之后"才允许收尾。冷启动时主线程可能被占住一秒以上，
-        // 显示链接一帧都跑不到——按 0.4 秒就砍，等于把整段出场动画吃掉（"没有缩放"）。
+        // 绝对兜底：正常出场 0.26 秒结束；真正起播后还有第一帧挂的 watchdog（1.2 秒）。
+        // 这里只防"永远卡住"——冷启动把主线程占住时，绝不能按固定时间砍掉动画，
+        // 但也不能让任务永久停在不可交互状态。
         __weak UIView *weakAnimated = task;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.40 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            if (self.appearanceLink && self.appearanceStartTime > 0 &&
-                CACurrentMediaTime() - self.appearanceStartTime > 0.45) {
-                [self finishAppearanceZoom];
-            }
-            UIView *live = weakAnimated;
-            if (!live) return;
-            if (self.isBackgroundVisible) return;
-            if (!live.userInteractionEnabled && !self.appearanceLink) live.userInteractionEnabled = YES;
-        });
-        // 硬上限：显示链接被系统停掉（视图被盖住、进后台）时必须收尾，
-        // 绝不让任务停在半透明或半尺寸上；但 1.5 秒内不碰还没起播的动画。
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.50 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             if (self.appearanceLink) [self finishAppearanceZoom];
             UIView *live = weakAnimated;
             if (!live) return;
@@ -293,6 +282,7 @@
     // 会让第一帧就算到终点。起播时刻由 -appearanceTick: 在第一帧里写。
     self.appearanceStartTime = 0;
     self.appearanceLastTick = 0;
+    self.appearanceElapsed = 0;
     self.appearanceTickCount = 0;
     [task.layer removeAllAnimations];
     task.transform = CGAffineTransformMakeScale(self.appearanceFromScale, self.appearanceFromScale);
@@ -313,7 +303,7 @@
     UIView *task = self.appearanceTask;
     if (!task || !task.superview) { [self finishAppearanceZoom]; return; }
     static const CFTimeInterval kDuration = 0.26;
-    // 正常一帧 16.7ms；超过 100ms 就按"主线程被占住"处理，把时间线顺延。
+    // 正常一帧 16.7ms；超过 100ms 就按"主线程被占住"处理，记一条判据日志。
     static const CFTimeInterval kHitch = 0.10;
     CFTimeInterval now = CACurrentMediaTime();
     if (self.appearanceStartTime <= 0) {
@@ -322,20 +312,26 @@
         // 图标和放大起点始终对齐。
         self.appearanceStartTime = now;
         self.appearanceLastTick = now;
+        self.appearanceElapsed = 0;
         [[LCOSCore sharedInstance] setDesktopPageScale:0.90 animated:YES duration:kDuration];
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
             @"%@: appearance first tick", self.name]];
+        [self armAppearanceWatchdogForTask:task];
     } else {
         CFTimeInterval gap = now - self.appearanceLastTick;
         self.appearanceLastTick = now;
+        // 单帧最多推进 50ms：主线程被占住时动画放慢播放，而不是跳过一大段
+        // （按真实间隔直接算，卡 0.5 秒就等于一次性跳到终点）。
+        CFTimeInterval step = gap;
+        if (step > 0.05) step = 0.05;
+        if (step < 0) step = 0;
+        self.appearanceElapsed += step;
         if (gap > kHitch) {
-            // 中途被占住：把起始时刻顺延掉这段，剩余动画挪后播完，而不是一帧跳到终点。
-            self.appearanceStartTime += (gap - kHitch);
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                @"%@: appearance hitch %.3fs (timeline shifted)", self.name, gap]];
+                @"%@: appearance hitch %.3fs (timeline held)", self.name, gap]];
         }
     }
-    CGFloat t = (CGFloat)((now - self.appearanceStartTime) / kDuration);
+    CGFloat t = (CGFloat)(self.appearanceElapsed / kDuration);
     if (t < 0) t = 0;
     if (t > 1) t = 1;
     // ease out：起步快、落位慢，和 iOS 的图标放大一致。
@@ -370,6 +366,7 @@
     self.appearanceBackdropHost = nil;
     self.appearanceStartTime = 0;
     self.appearanceLastTick = 0;
+    self.appearanceElapsed = 0;
     self.appearanceTickCount = 0;
     LCOSVirtualWindowCoordinator *coordinator = [LCOSVirtualWindowCoordinator shared];
     coordinator.appearanceZoomActive = NO;
@@ -389,6 +386,24 @@
         @"%@: task appearance animated scale=%.3f frame=%@ frames=%lu duration=%.3fs", self.name,
         task.transform.a, NSStringFromCGRect(task.frame), (unsigned long)frames,
         started > 0 ? (CACurrentMediaTime() - started) : 0.0]];
+}
+
+// 真正起播之后才挂的看门狗：显示链接被系统停掉（应用被盖住、切后台）时必须在
+// 1.2 秒内收尾，绝不把任务留在半透明、半尺寸或不可交互的状态。
+- (void)armAppearanceWatchdogForTask:(UIView *)task {
+    __weak LCOSShellController *weakSelf = self;
+    __weak UIView *weakTask = task;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        LCOSShellController *strongSelf = weakSelf;
+        UIView *live = weakTask;
+        if (!strongSelf || !live) return;
+        if (!strongSelf.appearanceLink || strongSelf.appearanceTask != live) return;
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"%@: appearance watchdog forced finish", strongSelf.name]];
+        [strongSelf finishAppearanceZoom];
+        if (strongSelf.isBackgroundVisible) return;
+        if (!live.userInteractionEnabled) live.userInteractionEnabled = YES;
+    });
 }
 
 - (void)prepareTaskStage {
