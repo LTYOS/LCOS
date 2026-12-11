@@ -33,6 +33,10 @@ static NSInteger LCOSPreviousMaximizePreference = -1;
     return LCOSPendingVirtualApp != nil;
 }
 
++ (LCOSAppModel *)pendingVirtualApp {
+    return LCOSPendingVirtualApp;
+}
+
 + (NSUserDefaults *)hostAppDefaults {
     SEL defaultsSelector = NSSelectorFromString(@"lcUserDefaults");
     if (![NSUserDefaults respondsToSelector:defaultsSelector]) return [NSUserDefaults standardUserDefaults];

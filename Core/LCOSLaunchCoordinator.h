@@ -12,6 +12,9 @@ NS_ASSUME_NONNULL_BEGIN
 + (void)cancelPendingVirtualLaunch;
 /// 桌面发起的启动仍在进行中：宿主正在创建应用窗口，它首帧之前是空窗口。
 + (BOOL)pendingVirtualLaunchActive;
+/// 这次桌面启动对应的应用模型（还没被 clearPendingVirtualApp 清掉时有效）。
+/// 第一次启动时任务注册表里的应用索引可能还没建好，出场动画靠它拿图标与 bundle。
++ (nullable LCOSAppModel *)pendingVirtualApp;
 
 @end
 

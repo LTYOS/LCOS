@@ -228,22 +228,24 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
     if (![self isHostMultitaskWindow:window]) return NO;
     UIViewController *controller = (UIViewController *)window;
     if (!controller.isViewLoaded) return NO;
-    // 出场放大期间整段跳过：这一路会 [UIView setAnimationsEnabled:NO]、重装约束并强制布局，
-    // 只跳过"写 frame"两行挡不住它，正在跑的放大动画会被当场结束（1.0.156 的
-    // "看不到缩放 / 落位抖一下"都是这个原因）。几何由 shell 在起播前自己落定。
-    if (self.appearanceZoomActive) return [self.configuredWindows containsObject:controller];
     if (self.applyingFullscreen) return [self.configuredWindows containsObject:controller];
+    // 出场放大期间不再整段跳过：宿主的 updateVerticalConstraints / setUpAppPresenter
+    // 会先装回它自己的 44pt 窗口条约束，整段跳过就等于让应用内容按"有窗口条"的尺寸
+    // 重排，动画结束再弹回来——真机上就是"应用里上面和下面的布局被调了一下"。
+    // 这里只跳过几何写入（frame/bounds）和强制布局，约束与 chrome 照常执行；
+    // 几何由 shell 在起播前自己落定（见 normalizeFullscreenGeometryForTaskView:）。
+    BOOL zooming = self.appearanceZoomActive;
     self.applyingFullscreen = YES;
     BOOL animationsWereEnabled = UIView.areAnimationsEnabled;
-    if (animationsWereEnabled) [UIView setAnimationsEnabled:NO];
+    if (animationsWereEnabled && !zooming) [UIView setAnimationsEnabled:NO];
     BOOL applied = NO;
     @try {
-        applied = [self reallyApplyStructuralFullscreen:controller allowLayout:allowLayout];
+        applied = [self reallyApplyStructuralFullscreen:controller allowLayout:(allowLayout && !zooming)];
     } @catch (NSException *exception) {
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
             @"LCOS Window: structural fullscreen failed %@", exception.name]];
     } @finally {
-        if (animationsWereEnabled) [UIView setAnimationsEnabled:YES];
+        if (animationsWereEnabled && !zooming) [UIView setAnimationsEnabled:YES];
         self.applyingFullscreen = NO;
     }
     return applied;
@@ -323,7 +325,7 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
     //    先把这一层整体藏起来，等任务登记、shell 接手时再淡入——冷启动时用户
     //    看到的是桌面而不是黑屏；这也是将来"从图标放大"动画的落点。原生路径
     //    不动：宿主自己已经用 animateViewAppearance 包了出场。
-    if (first && [LCOSLaunchCoordinator pendingVirtualLaunchActive]) {
+    if (first && !self.appearanceZoomActive && [LCOSLaunchCoordinator pendingVirtualLaunchActive]) {
         [self.deferredAppearanceTasks addObject:view];
         view.alpha = 0;
         view.transform = CGAffineTransformMakeScale(0.92, 0.92);
@@ -414,8 +416,8 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
     UIViewController *controller = (UIViewController *)window;
     if (![self.configuredWindows containsObject:controller]) return;
     if (self.applyingFullscreen) return;
-    // 出场放大期间不碰约束与 chrome：这一路会 installFullscreenConstraints 并触发布局。
-    if (self.appearanceZoomActive) return;
+    // 出场放大期间照做：这一路只隐藏窗口条并重装约束，不写几何也不强制布局。
+    // 以前整段跳过，宿主会在这段时间把 44pt 的条装回去，内容上下被挤开。
     self.applyingFullscreen = YES;
     @try {
         UIView *bar = [LCOSVirtualWindowCoordinator hostViewForKey:@"navigationBar" onController:controller];
