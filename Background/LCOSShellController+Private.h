@@ -66,9 +66,10 @@
 @property (nonatomic, weak) UIView *appearanceTask;
 @property (nonatomic, weak) UIView *appearanceBackdropHost;
 @property (nonatomic, assign) CFTimeInterval appearanceStartTime;
-/// 上一帧的时刻。主线程被冷启动的工作占满时，用它算出卡顿时长并把起始时刻顺延，
-/// 动画整段挪后播放，而不是第一帧就算到终点。
+/// 上一帧的时刻。主线程被冷启动的工作占满时，用它算出卡顿时长。
 @property (nonatomic, assign) CFTimeInterval appearanceLastTick;
+/// 动画自己的累计时间（毫秒级累加，单帧封顶），卡顿时慢放而不是跳过一整段。
+@property (nonatomic, assign) CFTimeInterval appearanceElapsed;
 /// 真正画过的帧数（判据日志用：0 表示一帧都没播）。
 @property (nonatomic, assign) NSUInteger appearanceTickCount;
 @property (nonatomic, assign) CGPoint appearanceFromCenter;
@@ -77,6 +78,8 @@
 @property (nonatomic, assign) CGFloat appearanceFromRadius;
 - (void)startAppearanceZoomForTask:(UIView *)task fromCenter:(CGPoint)center scale:(CGFloat)scale radius:(CGFloat)radius;
 - (void)appearanceTick:(CADisplayLink *)link;
+/// 起播后挂 1.2 秒看门狗：显示链接被系统停掉时强制收尾，不留半透明半尺寸。
+- (void)armAppearanceWatchdogForTask:(UIView *)task;
 - (void)stopAppearanceZoom;
 - (void)finishAppearanceZoom;
 /// "Home" 在 LCOS 里就是桌面：任务隐藏后必须重新挂回，否则落点是宿主原生界面。
