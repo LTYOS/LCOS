@@ -60,6 +60,7 @@ typedef NSDictionary<NSString *, id> *LCOSCardInfo;
 - (void)animateDeckEntryFromLeft;
 /// 跨进程触摸桥：客进程把落在卡片上的手指回传过来。
 /// phase：0 began / 1 moved / 2 ended / 3 cancelled；u、v 是客应用窗口内的归一化坐标，
-/// hash 用来认出这是哪一张卡。卡片区域与后台空白处走同一套手势。
-- (void)relayTouchPhase:(NSInteger)phase hash:(uint32_t)hash u:(CGFloat)u v:(CGFloat)v;
+/// hash 用来认出这是哪一张卡，time 是客进程自己的采样时刻（求速度用，不能用宿主收包时间）。
+/// 卡片区域与后台空白处走同一套手势。
+- (void)relayTouchPhase:(NSInteger)phase hash:(uint32_t)hash u:(CGFloat)u v:(CGFloat)v time:(CFTimeInterval)time;
 @end

@@ -98,140 +98,89 @@
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: task not ready for activation", self.name]];
         return;
     }
+    // 上一段放大如果还没走完，先落定，别让两条显示链接同时写同一块几何。
+    if (self.appearanceLink) [self finishAppearanceZoom];
     // 冷启动的应用在首帧之前是一张空窗口，而桌面就在它下面。从"不在台上"变成
     // 前台时用一次缩放淡入盖住那几帧：用户看到的是应用长出来，不是整屏黑一下。
-    // 这也是将来"从桌面图标放大"动画的落点。
     BOOL wasOffStage = task.hidden || task.alpha < 0.1;
     self.activeTask = task;
     self.hasActiveTask = YES;
-    [self.tasks activateTask:task fromLCOS:self.fromLCOS];
-    [LCOSCore.sharedInstance reassertDesktopLayerOrder];
-    // activateTask 自己也可能触发结构式全屏并做首帧隐藏，所以在它之后再读。
     LCOSVirtualWindowCoordinator *coordinator = [LCOSVirtualWindowCoordinator shared];
     BOOL deferred = [coordinator isAppearanceDeferredForView:task];
     // 原生列表启动的窗口由宿主自己的 animateViewAppearance 负责出场，不要抢。
     // 从后台卡片回来的任务几何已经在 showBackground 前恢复，不再播"冷启动放大"。
     // 从桌面图标启动一律走出场动画：回桌面后任务只是几何被复位，hidden/alpha 仍是 1，
-    // 原来的 wasOffStage 判据在这条路径上永远为 NO，所以"再点同一个应用没有缩放"。
+    // 原来的 wasOffStage 判据在这条路径上永远是 NO，所以"再点同一个应用没有缩放"。
     BOOL appearing = !self.returningFromSwitcher && (deferred || self.fromLCOS);
-    if (appearing && !deferred && !wasOffStage) {
-        [[LCOSLogManager sharedManager] forceLog:@"LCOS Desktop: icon zoom via desktop relaunch"];
-    }
-    [task.layer removeAllAnimations];
-    task.hidden = NO;
-    // 出场动画期间保持不可交互：回应用/打开应用时，上一张卡的手指尾巴不能落进正在放大的应用。
-    task.userInteractionEnabled = NO;
-    // 从桌面图标放大：点图标时记下了图标矩形（窗口坐标）。取得到就从图标位置和大小
-    // 长到全屏，放大期间外面是"桌面页 90% + 模糊"；取不到退回原来的 0.92 中心缩放。
-    CGRect launchIconInHost = CGRectZero;
+    // 图标矩形要在 activateTask 之前取：activateTask 会先撤桌面、再登记任务，
+    // 之后桌面已经不在前台，取不到这一页的图标。
     LCOSAppModel *launchModel = appearing ? [self.tasks appModelForTask:task] : nil;
+    CGRect iconInWindow = CGRectZero;
     if (appearing) {
-        CGRect iconInWindow = [[LCOSCore sharedInstance] consumeLaunchIconFrameForBundleIdentifier:launchModel.bundleIdentifier];
-        UIView *taskWindow = task.window;
-        // 点图标那一刻桌面可能还没上屏/没排版，记录会落空——第一次打开应用就是这样
-        // 没有缩放的。这里当场再向桌面要一次图标矩形。
-        if (CGRectIsEmpty(iconInWindow) && launchModel && taskWindow) {
+        iconInWindow = [[LCOSCore sharedInstance] consumeLaunchIconFrameForBundleIdentifier:launchModel.bundleIdentifier];
+        if (CGRectIsEmpty(iconInWindow) && launchModel && task.window) {
+            // 点图标那一刻桌面可能还没上屏/没排版，记录会落空——第一次打开应用就是这样
+            // 没有缩放的。这里当场再向桌面要一次图标矩形。
             LCOSLauncherView *launcher = [LCOSCore sharedInstance].launcherView;
             if (launcher && launcher.isViewLoaded) {
-                iconInWindow = [launcher iconFrameForAppModel:launchModel inView:taskWindow];
+                iconInWindow = [launcher iconFrameForAppModel:launchModel inView:task.window];
             }
         }
-        if (!CGRectIsEmpty(iconInWindow) && taskWindow) {
-            launchIconInHost = [task.superview convertRect:iconInWindow fromView:taskWindow];
-        }
+    }
+    // 关键顺序：activateTask 内部第 665 行同步就会跑一遍结构式全屏
+    // （setAnimationsEnabled:NO + 重装约束 + layoutIfNeeded）。1.0.157 把
+    // appearanceZoomActive 放在它后面，于是那一遍照样把几何掰回窗口化尺寸，
+    // 放大动画整段被吃掉。现在先置位，再激活。
+    coordinator.appearanceZoomActive = (appearing && self.fromLCOS && !CGRectIsEmpty(iconInWindow));
+    [self.tasks activateTask:task fromLCOS:self.fromLCOS];
+    [LCOSCore.sharedInstance reassertDesktopLayerOrder];
+    coordinator = [LCOSVirtualWindowCoordinator shared];
+    deferred = [coordinator isAppearanceDeferredForView:task];
+    // 先落定、再放大：把窗口几何无动画地写成全屏（先归零 transform 再写 bounds），
+    // 之后任何结构式全屏都不会在动画中途改写它。
+    if (appearing && task.superview) {
+        [coordinator normalizeFullscreenGeometryForTaskView:task];
+    }
+    CGRect launchIconInHost = CGRectZero;
+    if (appearing && !CGRectIsEmpty(iconInWindow) && task.window && task.superview) {
+        launchIconInHost = [task.superview convertRect:iconInWindow fromView:task.window];
     }
     CGFloat iconScale = (CGRectIsEmpty(launchIconInHost) || task.bounds.size.width < 1)
         ? 0.0 : launchIconInHost.size.width / task.bounds.size.width;
     BOOL iconZoom = appearing && self.fromLCOS && iconScale >= 0.05 && iconScale <= 0.6;
-    // 先落定、再放大：把窗口几何无动画地写成全屏，然后才设图标起始态。
-    // 上一版是先设 transform 再让协调器补全屏，中间那次结构式全屏会把 frame 掰回
-    // 窗口化尺寸（日志 frame=404.8 / bounds=440），放大整段被吃掉，落位还抖一下。
-    if (iconZoom && task.superview) {
-        [UIView performWithoutAnimation:^{
-            task.transform = CGAffineTransformIdentity;
-            task.frame = task.superview.bounds;
-            task.layer.cornerRadius = 0;
-        }];
-    }
-    // 放大动画期间，协调器的结构式全屏整段跳过（见 applyStructuralFullscreenToWindow:）。
     coordinator.appearanceZoomActive = iconZoom;
-    if (iconZoom) {
-        __weak LCOSVirtualWindowCoordinator *weakCoordinator = coordinator;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            weakCoordinator.appearanceZoomActive = NO;
-        });
-    }
+    [task.layer removeAllAnimations];
+    task.hidden = NO;
+    // 出场动画期间保持不可交互：回应用/打开应用时，上一张卡的手指尾巴不能落进正在放大的应用。
+    task.userInteractionEnabled = NO;
     if (appearing) {
         // 图标放大这条路自己负责露出，deferred 的 0.8 秒兜底留在原地当保险。
-        if (deferred && !iconZoom) [coordinator clearDeferredAppearanceForView:task];
+        if (deferred) [coordinator clearDeferredAppearanceForView:task];
+        [coordinator normalizeFullscreenGeometryForTaskView:task];
         task.layer.masksToBounds = YES;
-        CGPoint fullCenter = task.center;
+        // 先把桌面放到任务层之下：不这么做，放大整段都播在桌面底下，
+        // 用户只在动画结束时看到闪一下。
+        [[LCOSCore sharedInstance] hideLauncherForLaunchHandoff];
+        UIView *host = task.superview;
+        // 放大期间外面就是后台那一层：桌面页 90% + 模糊。
+        [LCOSBackgroundView installBackdropInHost:host];
+        [LCOSBackgroundView setBackdropAlpha:1 inHost:host duration:0];
+        [[LCOSCore sharedInstance] setDesktopPageScale:0.90 animated:YES duration:0.26];
         if (iconZoom) {
-            // 先把桌面放到任务层之下：不这么做，放大整段都播在桌面底下，
-            // 用户只在动画结束时看到闪一下（1.0.152 日志就是这个顺序）。
-            [[LCOSCore sharedInstance] hideLauncherForLaunchHandoff];
-            UIView *host = task.superview;
-            // 放大期间外面就是后台那一层：桌面页 90% + 模糊。
-            [LCOSBackgroundView installBackdropInHost:host];
-            [LCOSBackgroundView setBackdropAlpha:1 inHost:host duration:0];
-            [[LCOSCore sharedInstance] setDesktopPageScale:0.90 animated:YES duration:0.26];
-            if (deferred) [coordinator clearDeferredAppearanceForView:task];
-            // 应用内容本身从图标位置长出来：和"应用缩回图标"是同一段动画的逆向。
-            task.hidden = NO;
-            task.alpha = 0;
-            task.transform = CGAffineTransformMakeScale(iconScale, iconScale);
-            task.center = CGPointMake(CGRectGetMidX(launchIconInHost), CGRectGetMidY(launchIconInHost));
-            task.layer.cornerRadius = MAX(6.0, launchIconInHost.size.width * 0.2237);
-            task.layer.cornerCurve = kCACornerCurveContinuous;
+            CGPoint iconCenter = CGPointMake(CGRectGetMidX(launchIconInHost), CGRectGetMidY(launchIconInHost));
+            CGFloat iconRadius = MAX(6.0, launchIconInHost.size.width * 0.2237);
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
                 @"LCOS Desktop: app launch from icon=%@ scale=%.3f handoff=%d",
                 NSStringFromCGRect(launchIconInHost), iconScale, deferred ? 1 : 0]];
-            void (^startZoom)(void) = ^{
-                [UIView animateWithDuration:0.26 delay:0 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState animations:^{
-                    task.alpha = 1;
-                    task.transform = CGAffineTransformIdentity;
-                    task.center = fullCenter;
-                    task.layer.cornerRadius = 0;
-                } completion:^(BOOL finished) {
-                    coordinator.appearanceZoomActive = NO;
-                    [LCOSBackgroundView removeBackdropFromHost:host];
-                    // 收尾补一次几何复位：放大的起点是我们自己写过的全屏 frame，这里只在
-                    // 真的不相等时写，避免"动画结束硬掰一次"造成的可见跳动。
-                    [UIView performWithoutAnimation:^{
-                        task.transform = CGAffineTransformIdentity;
-                        if (task.superview && !CGRectEqualToRect(task.frame, task.superview.bounds)) {
-                            task.frame = task.superview.bounds;
-                        }
-                        task.layer.cornerRadius = 0;
-                    }];
-                    if (!finished) return;
-                    task.userInteractionEnabled = YES;
-                    task.layer.masksToBounds = NO;
-                    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: task appearance animated", self.name]];
-                }];
-            };
-            if (deferred) {
-                // 冷启动首帧还没落地：下一轮再起动画，别让空窗抢在放大前面。
-                dispatch_async(dispatch_get_main_queue(), startZoom);
-            } else {
-                startZoom();
-            }
+            [self startAppearanceZoomForTask:task fromCenter:iconCenter scale:iconScale radius:iconRadius];
         } else {
             // 取不到图标矩形：仍然是"打开应用 → 桌面页收 90%"，只是从中心 0.92 放大。
-            [[LCOSCore sharedInstance] setDesktopPageScale:0.90 animated:YES duration:0.28];
-            task.alpha = 0;
-            task.transform = CGAffineTransformMakeScale(0.92, 0.92);
-            task.layer.cornerRadius = 26;
-            [UIView animateWithDuration:0.28 delay:0 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState animations:^{
-                task.alpha = 1;
-                task.transform = CGAffineTransformIdentity;
-                task.layer.cornerRadius = 0;
-            } completion:^(BOOL finished) {
-                if (!finished) return;
-                task.userInteractionEnabled = YES;
-                task.layer.masksToBounds = NO;
-                [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: task appearance animated", self.name]];
-            }];
+            CGSize size = host.bounds.size;
+            CGPoint center = CGPointMake(size.width / 2.0, size.height / 2.0);
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"LCOS Desktop: app launch centered scale=0.920 icon=%@ handoff=%d",
+                NSStringFromCGRect(launchIconInHost), deferred ? 1 : 0]];
+            [self startAppearanceZoomForTask:task fromCenter:center scale:0.92 radius:26.0];
         }
     } else {
         task.userInteractionEnabled = YES;
@@ -245,9 +194,11 @@
         [[LCOSCore sharedInstance] setDesktopPageScale:0.90 animated:NO duration:0];
     });
     if (appearing) {
-        // 兜底：出场动画被打断（completion 不回调）时，0.4 秒后也要把交互还回去。
+        // 兜底：0.4 秒后放大必须已经落定。显示链接万一被系统停掉（应用被盖住、
+        // 进后台），这里强制收尾，绝不让任务停在半透明或半尺寸上。
         __weak UIView *weakAnimated = task;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.40 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (self.appearanceLink) [self finishAppearanceZoom];
             UIView *live = weakAnimated;
             if (!live) return;
             if (self.isBackgroundVisible) return;
@@ -255,10 +206,6 @@
         });
     }
     [self updateNavigation];
-    // The pass-through window caches the edge zone; refresh it now that this
-    // shell owns the foreground task, and show the bar once so the way back is
-    // discoverable without hunting for the edge. Native-launched tasks get the
-    // same bar: without it their right edge silently belongs to the app.
     [LCOSCore.sharedInstance refreshInteractionState];
     // 打开应用和从卡片回应用走同一套：条淡入，停 1.5 秒再淡出。
     [[LCOSCore sharedInstance] fadeInEdgeBarThenHold:1.5];
@@ -272,18 +219,17 @@
         if (![[LCOSTaskRegistry shared] isTaskRunning:live]) return;
         UIView *host = live.superview;
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"APP live task=%@ super=%@ interaction=%d hidden=%d alpha=%.2f window=%@ superInteraction=%d",
+            @"APP live task=%@ super=%@ interaction=%d hidden=%d alpha=%.2f transform=%.3f window=%@ superInteraction=%d",
             NSStringFromClass(live.class), host ? NSStringFromClass(host.class) : @"nil",
             live.userInteractionEnabled ? 1 : 0, live.hidden ? 1 : 0, live.alpha,
-            live.window ? NSStringFromClass(live.window.class) : @"nil",
+            live.transform.a, live.window ? NSStringFromClass(live.window.class) : @"nil",
             host ? (host.userInteractionEnabled ? 1 : 0) : -1]];
         // 趁应用还在前台，把后台卡片要用的应用索引建好（只建一次，约 0.2 秒）。
-        // 晚一点跑，避开启动首帧；这样进后台时标签已经能跟着卡片一起滑入。
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.60 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             [[LCOSTaskRegistry shared] prepareAppIndex];
         });
-        // 后台已经接管、或正在从卡片回应用：这里只读状态，绝不把交互改回来。
-        if (self.isBackgroundVisible || self.returningFromSwitcher) return;
+        // 后台已经接管、或正在从卡片回应用、或放大还没走完：这里只读状态，绝不改回来。
+        if (self.isBackgroundVisible || self.returningFromSwitcher || self.appearanceLink) return;
         BOOL repaired = NO;
         if (live.hidden) { live.hidden = NO; repaired = YES; }
         if (live.alpha < 0.001) { live.alpha = 1; repaired = YES; }
@@ -300,6 +246,84 @@
             [[LCOSLogManager sharedManager] forceLog:@"APP repaired (task chain restored to interactive)"];
         }
     });
+    (void)wasOffStage;
+}
+
+#pragma mark - 出场放大（逐帧驱动）
+
+// 为什么不用 UIView 动画块：协调器、宿主的最大化布局、卡片收尾都会在 0.26 秒内
+// 写同一个视图的 frame/transform，UIView 那条路一旦被打断就停在最后一帧，用户看到的是
+// "没有缩放，应用直接出现"。这里每帧自己写一遍目标值，谁都顶不掉。
+- (void)startAppearanceZoomForTask:(UIView *)task fromCenter:(CGPoint)center scale:(CGFloat)scale radius:(CGFloat)radius {
+    if (!task || !task.superview) return;
+    [self stopAppearanceZoom];
+    self.appearanceTask = task;
+    self.appearanceBackdropHost = task.superview;
+    self.appearanceFromCenter = center;
+    self.appearanceFromScale = MAX(0.02, scale);
+    self.appearanceFromRadius = radius;
+    self.appearanceToCenter = CGPointMake(task.superview.bounds.size.width / 2.0,
+                                          task.superview.bounds.size.height / 2.0);
+    self.appearanceStartTime = CACurrentMediaTime();
+    [task.layer removeAllAnimations];
+    task.transform = CGAffineTransformMakeScale(self.appearanceFromScale, self.appearanceFromScale);
+    task.center = center;
+    task.alpha = 0.0f;
+    task.layer.cornerRadius = radius;
+    task.layer.cornerCurve = kCACornerCurveContinuous;
+    task.layer.masksToBounds = YES;
+    CADisplayLink *link = [CADisplayLink displayLinkWithTarget:self selector:@selector(appearanceTick:)];
+    [link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+    self.appearanceLink = link;
+}
+
+- (void)appearanceTick:(CADisplayLink *)link {
+    UIView *task = self.appearanceTask;
+    if (!task || !task.superview) { [self finishAppearanceZoom]; return; }
+    static const CFTimeInterval kDuration = 0.26;
+    CGFloat t = (CGFloat)((CACurrentMediaTime() - self.appearanceStartTime) / kDuration);
+    if (t < 0) t = 0;
+    if (t > 1) t = 1;
+    // ease out：起步快、落位慢，和 iOS 的图标放大一致。
+    CGFloat e = 1.0 - pow(1.0 - t, 3.0);
+    CGFloat scale = self.appearanceFromScale + (1.0 - self.appearanceFromScale) * e;
+    task.transform = CGAffineTransformMakeScale(scale, scale);
+    task.center = CGPointMake(self.appearanceFromCenter.x + (self.appearanceToCenter.x - self.appearanceFromCenter.x) * e,
+                              self.appearanceFromCenter.y + (self.appearanceToCenter.y - self.appearanceFromCenter.y) * e);
+    // 透明度早一点到位：内容不跟着缩到一半再突然出现。
+    task.alpha = MIN(1.0, e * 1.8);
+    task.layer.cornerRadius = self.appearanceFromRadius * (1.0 - e);
+    if (t >= 1) [self finishAppearanceZoom];
+}
+
+- (void)stopAppearanceZoom {
+    [self.appearanceLink invalidate];
+    self.appearanceLink = nil;
+}
+
+- (void)finishAppearanceZoom {
+    UIView *task = self.appearanceTask;
+    UIView *host = self.appearanceBackdropHost;
+    [self stopAppearanceZoom];
+    self.appearanceTask = nil;
+    self.appearanceBackdropHost = nil;
+    LCOSVirtualWindowCoordinator *coordinator = [LCOSVirtualWindowCoordinator shared];
+    coordinator.appearanceZoomActive = NO;
+    if (host) [LCOSBackgroundView removeBackdropFromHost:host];
+    if (!task || !task.superview) return;
+    [UIView performWithoutAnimation:^{
+        task.transform = CGAffineTransformIdentity;
+        if (!CGRectEqualToRect(task.frame, task.superview.bounds)) {
+            [coordinator normalizeFullscreenGeometryForTaskView:task];
+        }
+        task.alpha = 1.0;
+        task.layer.cornerRadius = 0;
+        task.layer.masksToBounds = NO;
+        task.userInteractionEnabled = YES;
+    }];
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"%@: task appearance animated scale=%.3f frame=%@", self.name,
+        task.transform.a, NSStringFromCGRect(task.frame)]];
 }
 
 - (void)prepareTaskStage {
@@ -558,6 +582,13 @@
         [weakSelf resetTransition];
     };
     NSMutableArray<UIView *> *tasks = [[self.tasks tasksByRecencyFromLCOS:self.fromLCOS] mutableCopy];
+    // 进后台前把每张任务的全屏几何重铺一次。宿主只要在某个时刻还原过
+    // isMaximized / scaleRatio，客内容就会按窗口化几何画在卡片里（"卡片有时变短、
+    // 重新进后台又正常"）。这一步幂等，代价只有一次布局。
+    LCOSVirtualWindowCoordinator *geometryCoordinator = [LCOSVirtualWindowCoordinator shared];
+    for (UIView *task in tasks) {
+        [geometryCoordinator reassertFullscreenForTaskView:task];
+    }
     if (presentedTask && [self.tasks isTaskRunning:presentedTask] && ![tasks containsObject:presentedTask]) [tasks addObject:presentedTask];
     // 桌面进入：3 张、从左侧滑入；应用进入：4 张、焦点是上一个应用。
     self.switcher.desktopEntry = desktopEntry;

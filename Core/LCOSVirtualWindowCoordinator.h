@@ -21,6 +21,13 @@
 /// 诊断用：结构式全屏是否已落到该任务视图上、guest 内容是否有尺寸。
 /// 启动交接不再等待它——桌面在宿主窗口里位于任务之下，撤桌面已不存在。
 - (BOOL)isFullscreenSettledForView:(UIView *)view;
+/// 进后台前把这张任务的全屏几何重铺一次（幂等）：宿主只要在某个时刻把
+/// isMaximized / scaleRatio 还原过一次，客内容就会按窗口化几何画在卡片里，
+/// 表现为"卡片时而不满、画面变短"，重新进后台才被重铺一遍。
+- (BOOL)reassertFullscreenForTaskView:(UIView *)view;
+/// 把任务视图的几何无动画地落成全屏：先归零 transform 再写 bounds/center。
+/// frame 只能在 transform 是 identity 时写，否则 UIKit 会按缩放反算 bounds。
+- (void)normalizeFullscreenGeometryForTaskView:(UIView *)view;
 - (void)taskDidExit:(UIView *)view;
 - (void)leaveLCOSForeground;
 /// 桌面启动时宿主窗口在首帧之前是空的：先整层藏起来，任务登记后再由 shell 淡入。

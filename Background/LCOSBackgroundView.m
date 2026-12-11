@@ -31,6 +31,9 @@ static const CGFloat kLCOSLabelGap = 42.0;    // 30pt 标签 + 12pt 间距
 static const CGFloat kLCOSLabelInset = 22.0;  // 标签左边缘相对卡片左边缘
 // 收拢态里 2 号的位置：平时 1 号露出宽度（26pt）的一半。
 static const CGFloat kLCOSCompactMiddleX = 13.0;
+// 普通态最右继续左划、收缩态最右右划：这一段位移（pt）负责把形态从 0 推到 1 或拉回 0。
+// 形态是连续量，中途不换锚点表，所以不会"收缩态右滑进普通态时各滑各的"。
+static const CGFloat kLCOSCompactTravel = 80.0;
 
 #pragma mark - 卡片上方的图标与名称
 
@@ -221,13 +224,16 @@ static const CGFloat kLCOSCompactMiddleX = 13.0;
 @property (nonatomic, strong) NSMutableArray<LCOSPassiveTouchProbe *> *probeRecognizers;
 /// 退场中：卡片/背景只淡出一次。
 @property (nonatomic, assign) BOOL exiting;
-/// 是否处于收缩态（桌面进入、或删掉 4 号之后）。翻页后按新焦点重算：焦点不在
-/// 最右那张就自动转普通态，不会再"桌面进后台后右划还是收缩态"。
-@property (nonatomic, assign) BOOL compactMode;
+/// 形态是一个连续量，不再是一张整表切换的开关：
+/// 0 = 普通态（1、2、3、4 号位铺开），1 = 收缩态（1 号贴左缘、2 号露 13pt、焦点居中）。
+/// 普通态在最右继续左划把它推到 1，收缩态在最右右划把它拉回 0——中途一直跟手，
+/// 松手才吸附。1.0.157 在 settle 里硬切 compactMode，整张锚点表当场换掉，
+/// 所以"收缩态右滑进普通态时卡片各滑各的"。
+@property (nonatomic, assign) CGFloat compactness;
+@property (nonatomic, assign) CGFloat compactnessStart;
+@property (nonatomic, assign) CGFloat compactnessTarget;
 /// 跨进程触摸桥的一次触摸状态。
 @property (nonatomic, assign) BOOL relayActive;
-/// 起手时冻结的卡片矩形：拖动中卡片自己会动，实时矩形会让同一根手指的坐标基准漂移。
-@property (nonatomic, assign) CGRect relayCardRect;
 @property (nonatomic, assign) CGPoint relayStart;
 @property (nonatomic, assign) CGPoint relayLast;
 @property (nonatomic, assign) CFTimeInterval relayStartTime;
@@ -266,8 +272,8 @@ static const CGFloat kLCOSCompactMiddleX = 13.0;
 - (CGFloat)deckPageDistance;
 /// 卡片透明度：按连续槽位求值（1 号位 80%、其余 100%、屏外 0）。
 - (CGFloat)alphaForDelta:(CGFloat)delta rect:(CGRect)rect;
-/// 吸附：把 deckPos 逐帧推向目标（CADisplayLink 驱动，新手势可中途接管）。
-- (void)animateDeckTo:(CGFloat)target;
+/// 吸附：把 deckPos 和形态一起逐帧推向目标（CADisplayLink 驱动，新手势可中途接管）。
+- (void)animateDeckTo:(CGFloat)target compactness:(CGFloat)compactnessTarget;
 - (void)deckTick:(CADisplayLink *)link;
 - (void)stopDeckAnimation;
 /// 端点橡皮筋：越界位移按 0.45 收窄，松手弹回。
@@ -712,8 +718,10 @@ static uint32_t LCOSBridgeHashString(NSString *text) {
     if (self.taskViews.count <= 1) self.focusIndex = 0;
     else self.focusIndex = self.desktopEntry ? self.taskViews.count - 1 : self.taskViews.count - 2;
     // 只有桌面进入才是收缩态；从应用进入一律普通态，删卡后由 removeTaskFromCards 决定，
-    // 翻页后由 settleDeck 按新焦点重算。
-    self.compactMode = self.desktopEntry;
+    // 翻页后由 settleDeck 按新焦点重算。形态是连续量，起始值直接落到位。
+    self.compactness = (self.desktopEntry && self.taskViews.count >= 3) ? 1.0 : 0.0;
+    self.compactnessStart = self.compactness;
+    self.compactnessTarget = self.compactness;
     // 连续位置从当前焦点起步：之后拖动、吸附、连翻都只改 deckPos。
     self.deckPos = (CGFloat)self.focusIndex;
     self.deckStartPos = self.deckPos;
@@ -803,7 +811,7 @@ static uint32_t LCOSBridgeHashString(NSString *text) {
     NSUInteger count = self.placements.count;
     if (count <= 1) return @"single";
     if (count == 2) return @"double";
-    return self.compactMode ? @"compact" : @"normal";
+    return self.compactness > 0.5 ? @"compact" : @"normal";
 }
 
 - (CGFloat)poseCenterX {
@@ -823,6 +831,8 @@ static uint32_t LCOSBridgeHashString(NSString *text) {
     return anchors[lower] + (anchors[lower + 1] - anchors[lower]) * t;
 }
 
+// 锚点表在 delta = -3 … +2 之间线性插值。普通态和收缩态是两张表，按 compactness
+// 线性混合——形态全程连续，拖动、吸附、换姿态都只改这两个标量。
 - (CGFloat)deckSlotXForDelta:(CGFloat)delta {
     CGFloat width = self.bounds.size.width;
     if (width < 1) return 0.0;
@@ -845,16 +855,9 @@ static uint32_t LCOSBridgeHashString(NSString *text) {
         anchors[5] = width * 2.0;
         return [self interpolateAnchor:anchors delta:delta];
     }
-    if (self.compactMode) {
-        // 收缩态：1 号贴左缘、2 号露 13pt、焦点居中，右边那张叠在焦点下面。
-        anchors[0] = -width;
-        anchors[1] = 0.0;
-        anchors[2] = kLCOSCompactMiddleX;
-        anchors[3] = center;
-        anchors[4] = center;
-        anchors[5] = width * 2.0;
-        return [self interpolateAnchor:anchors delta:delta];
-    }
+    // 左端钉住：delta 小于 -2 的卡停在 1 号位淡出，不再跟着整排继续往左滑。
+    // 1.0.157 在这里直接取 -3 号锚点（-屏宽），所以拖一下就"1 号位也跟着滑"。
+    CGFloat anchored = MAX(-2.0, delta);
     // 普通态：1 号 0、2 号 0.10W−18、3 号 0.20W+18、4 号 0.68W+36。
     anchors[0] = -width;
     anchors[1] = 0.0;
@@ -862,7 +865,17 @@ static uint32_t LCOSBridgeHashString(NSString *text) {
     anchors[3] = width * kLCOSSlotRatios[2] + kLCOSSlotOffsets[2];
     anchors[4] = width * kLCOSSlotRatios[3] + kLCOSSlotOffsets[3];
     anchors[5] = width * 2.0;
-    return [self interpolateAnchor:anchors delta:delta];
+    CGFloat normalX = [self interpolateAnchor:anchors delta:anchored];
+    if (self.compactness <= 0.0001) return normalX;
+    // 收缩态：1 号贴左缘、2 号露 13pt、焦点居中，右边那张叠在焦点下面。
+    anchors[0] = -width;
+    anchors[1] = 0.0;
+    anchors[2] = kLCOSCompactMiddleX;
+    anchors[3] = center;
+    anchors[4] = center;
+    anchors[5] = width * 2.0;
+    CGFloat compactX = [self interpolateAnchor:anchors delta:anchored];
+    return normalX + (compactX - normalX) * self.compactness;
 }
 
 // 槽位高度增量（pt）：1 号位最小、4 号位最大，中间线性过渡。
@@ -875,9 +888,17 @@ static uint32_t LCOSBridgeHashString(NSString *text) {
 }
 
 // 槽位透明度：1 号位 80%、其余 100%；更左（被盖住）和更右（屏外）淡到 0。
+// 两侧都用 0.4–0.7 卡的过渡带淡出，不再在 -2.7 / +1.4 上硬切（硬切会闪一下）。
 - (CGFloat)deckSlotAlphaForDelta:(CGFloat)delta {
     if (self.placements.count <= 2) return 1.0;
-    if (delta <= -2.7 || delta >= 1.4) return 0.0;
+    if (delta >= 1.0) {
+        CGFloat fade = 1.0 - (delta - 1.0) / 0.4;
+        return MAX(0.0, MIN(1.0, fade));
+    }
+    if (delta <= -2.0) {
+        CGFloat fade = 1.0 - (-delta - 2.0) / 0.7;
+        return 0.8 * MAX(0.0, MIN(1.0, fade));
+    }
     CGFloat slot = MAX(0.0, MIN(1.0, delta + 2.0));
     return 0.8 + 0.2 * slot;
 }
@@ -909,25 +930,31 @@ static uint32_t LCOSBridgeHashString(NSString *text) {
     self.deckLink = nil;
 }
 
-- (void)animateDeckTo:(CGFloat)target {
+- (void)animateDeckTo:(CGFloat)target compactness:(CGFloat)compactnessTarget {
     [self stopDeckAnimation];
     self.deckTargetPos = target;
+    self.compactnessTarget = compactnessTarget;
     CADisplayLink *link = [CADisplayLink displayLinkWithTarget:self selector:@selector(deckTick:)];
     [link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
     self.deckLink = link;
 }
 
+// 位置和形态共用同一条时间轴、同一个步长：所有卡都按同一条路径落位，
+// 不会出现"位置到了、形态还没到"导致的各滑各的。
 - (void)deckTick:(CADisplayLink *)link {
+    CFTimeInterval dt = link.duration > 0 ? link.duration : (1.0 / 60.0);
+    CGFloat step = MIN(0.55, MAX(0.08, 13.0 * dt));
     CGFloat remaining = self.deckTargetPos - self.deckPos;
-    if (fabs(remaining) <= 0.004) {
+    CGFloat compactRemaining = self.compactnessTarget - self.compactness;
+    if (fabs(remaining) <= 0.004 && fabs(compactRemaining) <= 0.004) {
         self.deckPos = self.deckTargetPos;
+        self.compactness = self.compactnessTarget;
         [self layoutCards];
         [self stopDeckAnimation];
         return;
     }
-    CFTimeInterval dt = link.duration > 0 ? link.duration : (1.0 / 60.0);
-    CGFloat step = remaining * MIN(0.55, MAX(0.08, 13.0 * dt));
-    self.deckPos += step;
+    self.deckPos += remaining * step;
+    self.compactness += compactRemaining * step;
     [self layoutCards];
 }
 
@@ -1061,9 +1088,9 @@ static uint32_t LCOSBridgeHashString(NSString *text) {
     if (!task.superview || CGRectIsEmpty(rect)) return;
     CGSize source = task.bounds.size;
     if (source.width < 1 || source.height < 1) return;
-    // 按填充缩放：只按宽度等比时，任务几何和卡片位宽高比不一致，画面会比卡片位矮一截
-    // （"卡片有时候变短"）。取两个方向的较大比例，超出的部分由 masksToBounds 裁掉。
-    CGFloat scale = MAX(rect.size.width / source.width, rect.size.height / source.height);
+    // 以高度为准铺满：卡片矩形本来就是按竖屏宽高比算的，高度一比就同时决定了宽度，
+    // 不会再出现"取两个方向较大比例"在几何被写坏（476.8×1036）时把卡压短/拉长。
+    CGFloat scale = rect.size.height / source.height;
     CGPoint screenCenter = CGPointMake(CGRectGetMidX(rect), CGRectGetMidY(rect));
     CGPoint center = [self convertPoint:screenCenter toView:task.superview];
     CGFloat radius = [self cardRadiusForScale:scale];
@@ -1193,7 +1220,8 @@ static uint32_t LCOSBridgeHashString(NSString *text) {
     } else if ((NSInteger)index == (NSInteger)oldFocus + 1) {
         newFocus = (NSInteger)self.placements.count - 1;
         // 删掉 4 号才进收缩态；删其他卡保持普通态，由左侧卡片右移补位。
-        self.compactMode = YES;
+        self.compactness = 1.0;
+        self.compactnessTarget = 1.0;
     } else if ((NSInteger)index == (NSInteger)oldFocus) {
         newFocus = (NSInteger)oldFocus - 1;
     }
@@ -1483,6 +1511,9 @@ static uint32_t LCOSBridgeHashString(NSString *text) {
         CGFloat direction = delta < 0 ? -1.0 : 1.0;
         CGFloat travel = other.task.superview.bounds.size.width * (1.05 + 0.10 * fabs((double)delta));
         CGPoint target = CGPointMake(other.task.center.x + direction * travel, other.task.center.y);
+        // 放大那张卡被抬到 z=100。右侧的卡必须压在它上面滑出去（iOS 就是这样），
+        // 否则用户看到的是"右侧卡先钻到应用下面，再从下面往右移"。
+        other.task.layer.zPosition = direction > 0 ? (120.0 + (CGFloat)delta) : (30.0 + (CGFloat)delta);
         other.label.alpha = 0;
         [UIView animateWithDuration:0.30 delay:0
              options:UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionBeginFromCurrentState
@@ -1512,24 +1543,25 @@ static uint32_t LCOSBridgeHashString(NSString *text) {
     CGFloat maxPos = MAX(0.0, (CGFloat)count - 1.0);
     CGFloat page = [self deckPageDistance];
     if (page < 1.0) page = 200.0;
-    // 速度预测：快甩按速度再多翻一到两张；慢抬手只吸附到最近槽位。
-    // 上一版每次手势最多 ±1，所以"快速翻页"一直做不出来。
-    CGFloat predicted = self.deckPos;
-    if (fabs(velocity.x) >= 260.0) {
-        predicted -= velocity.x * 0.16 / page;
-    }
+    // 速度预测：快甩按速度再多翻，最多 1.2 张。1.0.157 没有上限，加上跨进程回传
+    // 的假速度（±6000），轻轻一划就预测出两页多，然后被橡皮筋拉回来——"回弹"。
+    CGFloat prediction = velocity.x * 0.16 / page;
+    prediction = MAX(-1.2, MIN(1.2, prediction));
+    CGFloat predicted = self.deckPos - prediction;
     predicted = MAX(0.0, MIN(maxPos, predicted));
     NSInteger target = (NSInteger)lround(predicted);
     if (target < 0) target = 0;
     if (target > (NSInteger)maxPos) target = (NSInteger)maxPos;
-    // 翻页后按新焦点重算形态：焦点不在最右那张就退出收缩态。
-    if (target < (NSInteger)maxPos) self.compactMode = NO;
+    // 形态吸附：形态是连续量，过半才收/展；焦点已经离开最右那张时收缩态没有意义。
+    CGFloat compactTarget = self.compactness >= 0.35 ? 1.0 : 0.0;
+    if (target < (NSInteger)maxPos) compactTarget = 0.0;
     self.deckDragging = NO;
     self.focusIndex = (NSUInteger)target;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"BG deck settle pos=%.2f v=%.0f target=%ld count=%ld pose=%@",
-        self.deckPos, velocity.x, (long)target, (long)count, [self poseName]]];
-    [self animateDeckTo:(CGFloat)target];
+        @"BG deck settle pos=%.2f -> %ld v=%.0f count=%ld pose=%@ compact=%.2f",
+        self.deckPos, (long)target, velocity.x, (long)count,
+        [self poseName], self.compactness]];
+    [self animateDeckTo:(CGFloat)target compactness:compactTarget];
 }
 
 - (void)handlePan:(UIPanGestureRecognizer *)gesture {
@@ -1550,6 +1582,8 @@ static uint32_t LCOSBridgeHashString(NSString *text) {
         [self stopDeckAnimation];
         self.deckTargetPos = self.deckPos;
         self.deckStartPos = self.deckPos;
+        self.compactnessTarget = self.compactness;
+        self.compactnessStart = self.compactness;
         self.dragAxisUndecided = YES;
         self.deckDragging = NO;
         self.draggedPlacement = nil;
@@ -1560,10 +1594,11 @@ static uint32_t LCOSBridgeHashString(NSString *text) {
         self.dragAxisUndecided = NO;
         self.deckDragging = fabs(translation.x) > fabs(translation.y);
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"BG drag axis=%@ t=(%.0f,%.0f) pos=%.2f", self.deckDragging ? @"deck" : @"vertical",
-            translation.x, translation.y, self.deckPos]];
+            @"BG drag axis=%@ t=(%.0f,%.0f) pos=%.2f compact=%.2f", self.deckDragging ? @"deck" : @"vertical",
+            translation.x, translation.y, self.deckPos, self.compactness]];
         if (self.deckDragging) {
             self.deckStartPos = self.deckPos;
+            self.compactnessStart = self.compactness;
         } else {
             LCOSCardPlacement *placement = [self placementAtPoint:location];
             if (!placement) return;
@@ -1579,9 +1614,29 @@ static uint32_t LCOSBridgeHashString(NSString *text) {
         if (state == UIGestureRecognizerStateChanged) {
             CGFloat page = [self deckPageDistance];
             if (page < 1.0) page = 200.0;
-            // 1.08 的手势增益：卡片跟手比 1:1 再快一点；端点由 rubberDeckPos 收窄。
+            CGFloat maxPos = MAX(0.0, (CGFloat)self.placements.count - 1.0);
+            // 1.08 的手势增益：卡片跟手比 1:1 再快一点。
             CGFloat raw = self.deckStartPos - (translation.x * 1.08) / page;
-            self.deckPos = [self rubberDeckPos:raw];
+            CGFloat travelPages = kLCOSCompactTravel / page;
+            if (raw > maxPos) {
+                // 最右继续左划 → 把越界量变成"收拢"：整排停在最右，形态 0→1。
+                self.deckPos = maxPos;
+                self.compactness = MAX(0.0, MIN(1.0, self.compactnessStart + (raw - maxPos) / travelPages));
+            } else if (self.compactnessStart > 0.001) {
+                // 收缩态右划 → 先把形态拉回普通态；形态走完之前整排不动位置，
+                // 走完之后才从同一个位置继续翻回上一张（两段在 80pt 处接上，不跳）。
+                CGFloat backPages = maxPos - raw;
+                CGFloat unfoldPages = self.compactnessStart * travelPages;
+                if (backPages <= unfoldPages && unfoldPages > 0.0001) {
+                    self.deckPos = maxPos;
+                    self.compactness = MAX(0.0, self.compactnessStart - backPages / travelPages);
+                } else {
+                    self.compactness = 0.0;
+                    self.deckPos = [self rubberDeckPos:raw];
+                }
+            } else {
+                self.deckPos = [self rubberDeckPos:raw];
+            }
             [self layoutCards];
         } else {
             [self settleDeckWithTranslation:translation velocity:velocity];
@@ -1639,58 +1694,58 @@ static uint32_t LCOSBridgeHashString(NSString *text) {
     return nil;
 }
 
-- (void)relayTouchPhase:(NSInteger)phase hash:(uint32_t)hash u:(CGFloat)u v:(CGFloat)v {
+// 客进程按"整个窗口"归一化 u/v（LCOSGuestTouchShield 除的是 window.bounds），宿主也必须
+// 乘同一个尺寸。1.0.157 乘的是卡片矩形（299×651），卡片上的手指只有空白处的 0.681 倍，
+// 速度按同一系数缩水，所以"卡片和空白处不统一、卡片划不动"。这里统一成屏幕坐标，
+// 和空白处那条 UIPanGestureRecognizer 走同一套 handleDragState。
+- (void)relayTouchPhase:(NSInteger)phase hash:(uint32_t)hash u:(CGFloat)u v:(CGFloat)v time:(CFTimeInterval)time {
     if (!self.window) return;
+    CGSize size = self.bounds.size;
+    if (size.width < 1 || size.height < 1) return;
+    CGPoint point = CGPointMake(MAX(0.0, MIN(1.0, u)) * size.width,
+                                MAX(0.0, MIN(1.0, v)) * size.height);
     LCOSCardPlacement *placement = [self placementForHash:hash];
-    // 客进程里还留着不在牌桌上的旧任务窗口，它们的透明接收层会接住落在卡片上的
-    // 手指，回传过来 hash 对不上任何一张卡（1.0.156 日志：46 次里 36 次 card=0，
-    // 表现就是"这张卡怎么划都没反应"）。这里不再丢弃，按触点位置回落到屏幕坐标。
     BOOL byPoint = NO;
     if (!placement) {
-        CGPoint raw = CGPointMake(u * self.bounds.size.width, v * self.bounds.size.height);
-        placement = [self placementAtPoint:raw];
+        // 不在牌桌上的旧任务窗口也有接收层，hash 会对不上；按触点位置回落。
+        placement = [self placementAtPoint:point];
         byPoint = (placement != nil);
     }
     if (phase == 0) {
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"BG relay touch hash=%u card=%d fallback=%d u=%.2f v=%.2f",
-            hash, placement ? 1 : 0, byPoint ? 1 : 0, u, v]];
+            @"BG relay touch hash=%u card=%d fallback=%d u=%.2f v=%.2f t=%.3f",
+            hash, placement ? 1 : 0, byPoint ? 1 : 0, u, v, time]];
     }
     if (!placement) return;
-    if (phase == 0) self.relayCardRect = CGRectZero;
-    CGRect rect = byPoint ? self.bounds : placement.cardRect;
-    if (!byPoint && !CGRectIsEmpty(self.relayCardRect)) rect = self.relayCardRect;
-    if (CGRectIsEmpty(rect)) return;
-    CGPoint point = CGPointMake(rect.origin.x + MAX(0.0, MIN(1.0, u)) * rect.size.width,
-                                rect.origin.y + MAX(0.0, MIN(1.0, v)) * rect.size.height);
     CFTimeInterval now = CACurrentMediaTime();
     if (phase == 0) {
         if ([self rejectsSettlingInput]) { self.relayActive = NO; return; }
         self.relayActive = YES;
-        self.relayCardRect = rect;
         self.relayStart = point;
         self.relayLast = point;
-        self.relayStartTime = now;
-        self.relayLastTime = now;
+        self.relayStartTime = time > 0 ? time : now;
+        self.relayLastTime = self.relayStartTime;
         [self handleDragState:UIGestureRecognizerStateBegan translation:CGPointZero velocity:CGPointZero location:point];
         return;
     }
     if (!self.relayActive) return;
     CGPoint translation = CGPointMake(point.x - self.relayStart.x, point.y - self.relayStart.y);
-    // 回传是批量到达的，相邻两点可能同一轮：时间窗给下限，速度再夹到 ±6000，
-    // 否则会出现 1.8 万 pt/s 的假速度，把整排一下子翻过去又翻回来。
-    CFTimeInterval delta = MAX(0.008, now - self.relayLastTime);
-    CGPoint velocity = CGPointMake((point.x - self.relayLast.x) / delta, (point.y - self.relayLast.y) / delta);
-    velocity.x = MAX(-6000.0, MIN(6000.0, velocity.x));
-    velocity.y = MAX(-6000.0, MIN(6000.0, velocity.y));
+    // 速度用客进程自己的采样时刻算：回传是批量到达的，宿主收包时间会把几个点压在同一轮里，
+    // 除以 0.008 秒的假 dt 就能得到 4000+ pt/s 的假速度（1.0.157 日志 v=4313 就是它），
+    // 再乘以预测系数就成了"轻划两页、然后回弹"。
+    CFTimeInterval elapsed = (time > 0 ? time : now) - self.relayLastTime;
+    elapsed = MAX(0.016, MIN(0.12, elapsed));
+    CGPoint velocity = CGPointMake((point.x - self.relayLast.x) / elapsed,
+                                   (point.y - self.relayLast.y) / elapsed);
+    velocity.x = MAX(-3000.0, MIN(3000.0, velocity.x));
+    velocity.y = MAX(-3000.0, MIN(3000.0, velocity.y));
     if (phase == 1) {
         self.relayLast = point;
-        self.relayLastTime = now;
+        self.relayLastTime = time > 0 ? time : now;
         [self handleDragState:UIGestureRecognizerStateChanged translation:translation velocity:velocity location:point];
         return;
     }
     self.relayActive = NO;
-    if (phase != 2) self.relayCardRect = CGRectZero;
     if (phase == 3) {
         [self handleDragState:UIGestureRecognizerStateCancelled translation:translation velocity:CGPointZero location:point];
         return;
