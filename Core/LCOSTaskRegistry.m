@@ -340,9 +340,11 @@ static void LCOSPresenterReady(id self, SEL _cmd) {
 }
 
 - (void)presentTaskWhenReady:(UIView *)view fromLCOS:(BOOL)fromLCOS {
+    // registerTask: 内部已经调过一次 presentTaskIfReady:，条件与这里完全相同。
+    // 以前这里再显式调一次：已有任务的两道门（生命周期登记 + presenter ready）都已满足，
+    // 同一轮里会 present 两遍——第一遍刚起播的出场动画被第二遍进门时强行收尾，
+    // 再按新起点从头播一遍，真机上就是"有缩放但抖一下 / 不流畅"，activateTask 也跑两遍。
     [self registerTask:view fromLCOS:fromLCOS lifecycleReady:NO];
-    LCOSTaskRecord *record = [self recordForTask:view];
-    if (record && [self isRunning:view] && view.superview) [self presentTaskIfReady:view];
 }
 
 - (void)presentTaskIfReady:(UIView *)view {
