@@ -9,6 +9,7 @@
 #import "LCOSAppModel.h"
 #import "LCOSLayout.h"
 #import "LCOSDataStore.h"
+#import "LCOSAppearanceBridge.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
 
@@ -97,12 +98,20 @@ static void lcos_makeKeyAndVisible(id self, SEL _cmd) {
     CGRect frame = self.pendingLaunchIconFrame;
     NSString *recorded = self.pendingLaunchIconBundleIdentifier;
     NSTimeInterval stamp = self.pendingLaunchIconStamp;
+    if (CGRectIsEmpty(frame) || recorded.length == 0) return CGRectZero;
+    // 先校验、后清零：以前先清零再判断，第一次打开应用（拿不到应用索引、
+    // 传进来的是 nil）会把刚记下的矩形白白吃掉，只能退到 0.92 中心缩放。
+    if (CFAbsoluteTimeGetCurrent() - stamp > 6.0) {
+        self.pendingLaunchIconFrame = CGRectZero;
+        self.pendingLaunchIconBundleIdentifier = nil;
+        self.pendingLaunchIconStamp = 0;
+        return CGRectZero;
+    }
+    // 只有确认是别的应用时才不吃掉，记录留给它的调用方（6 秒后自然作废）。
+    if (bundleIdentifier.length > 0 && ![recorded isEqualToString:bundleIdentifier]) return CGRectZero;
     self.pendingLaunchIconFrame = CGRectZero;
     self.pendingLaunchIconBundleIdentifier = nil;
     self.pendingLaunchIconStamp = 0;
-    if (CGRectIsEmpty(frame) || bundleIdentifier.length == 0 || recorded.length == 0) return CGRectZero;
-    if (![recorded isEqualToString:bundleIdentifier]) return CGRectZero;
-    if (CFAbsoluteTimeGetCurrent() - stamp > 6.0) return CGRectZero;
     return frame;
 }
 
@@ -270,6 +279,8 @@ static BOOL LCOSAutoRestoreEnabled(void) {
             // second, empty interaction layer here would swallow those gestures.
             if (!LCOSHasStandardGuestSession()) {
                 [[LCOSLogManager sharedManager] forceLog:@"LCOSCore: virtual-window guest dormant; host owns navigation"];
+                // 宿主出场缩放要知道"这个应用的第一帧什么时候上屏"，只有客进程自己知道。
+                LCOSGuestInstallFirstFrameReporter();
                 return;
             }
             [[LCOSLogManager sharedManager] forceLog:@"LCOSCore: guest app detected, enabling navigation only"];
