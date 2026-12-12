@@ -10,6 +10,8 @@
 #import "LCOSAppModel.h"
 #import "LCOSLogManager.h"
 #import "LCOSCore.h"
+#import "LCOSTaskRegistry.h"
+#import "LCOSLaunchCoordinator.h"
 #import "LCOSWallpaper.h"
 
 @interface LCOSLauncherView ()
@@ -17,6 +19,8 @@
 /// 落在起播第 1–2 帧，把整页 grid / dock 重写一遍，是起步掉帧的来源之一。
 @property (nonatomic, assign) CGSize lastLayoutSize;
 @property (nonatomic, assign) BOOL hasLaidOutOnce;
+/// 启动图预渲染：顺次、每隔 80ms 一张，避开开场帧。
+- (void)prewarmLaunchImages:(NSArray<LCOSAppModel *> *)apps index:(NSUInteger)index;
 @end
 
 @implementation LCOSLauncherView
@@ -76,6 +80,14 @@
         }
         [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"LCOSLauncherVisible"];
         [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"LCOSLaunchFromDesktop"];
+        // 冷启动：点击那一刻就用应用自己的启动图起播，不等宿主把窗口建出来。
+        // 已经在跑的应用（第二次打开）不走这条路——它本来就有活画面，出场链接直接播。
+        // 判据用 dataUUID：LCOSAppModel.containerFolderName 就是它，和任务记录同一个键。
+        if (launcher && launcher.view.window && appModel.containerFolderName.length > 0 &&
+            ![[LCOSTaskRegistry shared] hasRunningTaskWithUUID:appModel.containerFolderName]) {
+            CGRect tapIcon = [launcher.grid iconFrameForAppModel:appModel inView:launcher.view.window];
+            [LCOSLaunchCoordinator startLaunchCurtainForModel:appModel iconFrame:tapIcon];
+        }
         // 点击当下就让桌面页开始收缩：冷启动要等客进程起来（0.5–1.5 秒），
         // 这段时间屏幕上必须马上有反馈，否则就是"点了没反应"。
         // 出场那条显示链接会检查页面是否已经在 0.90，不会把它重起一次。
@@ -88,6 +100,9 @@
     NSArray<LCOSAppModel *> *installedApps = [LCOSAppModel allInstalledApps];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Launcher: grid population stage, apps=%lu", (unsigned long)installedApps.count]];
     [self.grid setApps:installedApps];
+    // 启动图在这里就预渲染好（每张 10–40ms，顺次相隔 80ms 放）：点击那一刻只能用
+    // 已经缓存的图，现场渲染会直接压掉开场第一帧。
+    [self prewarmLaunchImages:installedApps index:0];
 
     [[LCOSLogManager sharedManager] forceLog:@"LCOS Launcher: dock allocation stage"];
     self.dock = [[LCOSDock alloc] initWithFrame:CGRectZero];
@@ -97,6 +112,18 @@
     // close button. Do not create a second button with a different position.
 
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Launcher UI loaded, view bounds: %@", NSStringFromCGRect(self.view.bounds)]];
+}
+
+- (void)prewarmLaunchImages:(NSArray<LCOSAppModel *> *)apps index:(NSUInteger)index {
+    if (index >= apps.count) return;
+    LCOSAppModel *model = apps[index];
+    if ([model isKindOfClass:LCOSAppModel.class]) {
+        (void)[model launchImage];   // 渲染一次，缓存在模型里
+    }
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [weakSelf prewarmLaunchImages:apps index:index + 1];
+    });
 }
 
 - (void)reloadWallpaper {
