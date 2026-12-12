@@ -96,6 +96,17 @@
     [LCOSCore.sharedInstance refreshEdgeSurface];
 }
 
+// 圆角通道的收件人：客进程只认"是我"的那一个，所以必须给一个进程级标识。
+// LiveContainer 的客进程 HOME 就是它的数据容器（…/Data/Application/<LCDataUUID>），
+// 用 UUID 最稳；拿不到（老数据 / 非容器模式）时退回 pid。
+- (NSString *)guestIdentifierForTask:(UIView *)task model:(LCOSAppModel *)model {
+    NSString *uuid = model.containerFolderName;
+    if (uuid.length) return uuid;
+    NSInteger pid = [[LCOSVirtualWindowCoordinator shared] guestPIDForTaskView:task];
+    if (pid > 0) return [NSString stringWithFormat:@"%ld", (long)pid];
+    return nil;
+}
+
 - (void)presentTask:(UIView *)task {
     if (![self.tasks isTaskRunning:task] || !task.superview) {
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: task not ready for activation", self.name]];
@@ -216,8 +227,10 @@
         // 先把起播态摆好（透明 + 图标位置），等首帧的这段时间里窗口不会露白。
         // 兜底标记每轮清零：只有等不到首帧时才会被 -beginAppearancePresentationForTask: 打开。
         self.appearanceFastFallback = NO;
-        // 圆角通知只发给这个应用：客进程靠 bundle id 判断"是不是在说我"。
-        self.appearanceBundleIdentifier = launchModel.bundleIdentifier;
+        // 圆角通知只发给这个客进程：优先用 LCDataUUID（客进程 HOME 最后一段），
+        // 拿不到再用它的 pid。bundle id 在 LiveContainer 的 8 个客进程里是同一个
+        // 宿主 id，用它判等于是全系统广播。
+        self.appearanceGuestIdentifier = [self guestIdentifierForTask:task model:launchModel];
         [self poseAppearanceForTask:task fromCenter:startCenter scale:startScale radius:startRadius];
         if (deferred) {
             // 新启动的窗口在首帧之前是一张白纸：等客进程报到首帧再起播（最多 0.6 秒）。
@@ -360,7 +373,13 @@
     // 应用画面在另一个进程里、宿主遮罩裁不到，所以同时让客进程给自己的窗口设圆角
     // （App Group 通道，见 LCOSAppearanceBridge）。
     self.appearanceGeneration += 1;
-    LCOSHostSetGuestCornerRadius(self.appearanceFromRadius, self.appearanceBundleIdentifier);
+    if (self.appearanceGuestIdentifier.length) {
+        LCOSHostSetGuestCornerRadius(self.appearanceFromRadius, self.appearanceGuestIdentifier);
+    } else {
+        // 拿不到客进程标识时宁可不发：通配会让 8 个在跑的应用各重渲染一遍整窗，
+        // 正好压在 0.26 秒动画上。这一条只会出现在没有数据容器、pid 也没就绪的场合。
+        [[LCOSLogManager sharedManager] forceLog:@"LCOS Window: appearance corner skipped (no guest identifier)"];
+    }
 }
 
 // 等客进程报到首帧。读到的时刻必须是这次启动前后写下的（3 秒内），
@@ -535,7 +554,7 @@
     self.appearanceTickCount = 0;
     self.appearanceDetachedCount = 0;
     self.appearanceFastFallback = NO;
-    self.appearanceBundleIdentifier = nil;
+    self.appearanceGuestIdentifier = nil;
     LCOSVirtualWindowCoordinator *coordinator = [LCOSVirtualWindowCoordinator shared];
     coordinator.appearanceZoomActive = NO;
     if (host) [LCOSBackgroundView removeBackdropFromHost:host];
@@ -736,6 +755,9 @@
     }
     if (self.isBackgroundVisible) return;
     self.launchingBackground = YES;
+    // 进后台：放开前台期间的几何锁定，卡片这条路的窗口化几何仍由宿主自己管
+    // （后台那一套这版不动）。锁定只在"应用全屏在前台"时生效。
+    [[LCOSVirtualWindowCoordinator shared] unlockAllGeometry];
     // Standard mode and native-window tasks have no LCOS virtual switcher.
     // Never replace their real host lifecycle with an empty or borrowed view.
     NSArray<UIView *> *availableTasks = [self.tasks runningTasksFromLCOS:self.fromLCOS];

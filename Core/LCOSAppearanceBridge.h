@@ -28,9 +28,12 @@ FOUNDATION_EXPORT NSString *LCOSAppearanceCornerPath(void);
 FOUNDATION_EXPORT CGFloat LCOSDisplayCornerRadius(void);
 
 /// 宿主：把出场圆角告诉客进程。一次出场只在起播前写一次，落地不再改写。
-/// bundleIdentifier 是这次要打开的应用：客进程只有自己的 bundle 匹配、或自己
-/// 正处在前台时才应用——否则每个在后台的应用每次出场都要重渲染一遍整窗。
-FOUNDATION_EXPORT void LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable bundleIdentifier);
+/// guestIdentifier 是这次要打开的应用标识，客进程只认"是我"的那一个：
+/// 优先传 LCDataUUID（客进程用 NSHomeDirectory().lastPathComponent 比），
+/// 没有时传客进程 pid（客进程用 getpid() 比）。bundleIdentifier 不能用——
+/// LiveContainer 的每个客进程跑的都是同一份宿主可执行文件，它在这 8 个进程里
+/// 是同一个值，传了等于全系统广播，每次出场都要让所有应用重渲染一遍整窗。
+FOUNDATION_EXPORT void LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable guestIdentifier);
 
 /// 客进程：监听圆角通知，把半径应用到自己进程的所有窗口。只对客应用调用。
 FOUNDATION_EXPORT void LCOSGuestInstallCornerRadiusObserver(void);

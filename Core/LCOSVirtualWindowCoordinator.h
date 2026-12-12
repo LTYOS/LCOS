@@ -29,7 +29,15 @@
 /// peripheryInsets / safeAreaInsetsPortrait = 窗口安全区）。应用按这份 settings
 /// 排版：宿主在窗口条显隐时会把它们从"912 高 / 顶部 0"改成"956 高 / 顶部 62"，
 /// 那一次重排如果落在 0.26 秒动画里，看到的就是内容上下边被重新调整。
+/// 同时把该任务标记成"几何锁定"：前台期间宿主再写 settings / 约束，都会在同一个
+/// runloop 内按这里定下的全屏 frame + 安全区校正回来。
 - (void)settleSceneSettingsForTaskView:(UIView *)view;
+/// 解锁单个任务（任务退出时用）。
+- (void)unlockGeometryForTaskView:(UIView *)view;
+/// 解锁全部（进后台 / 退回原生界面时用：那两条路的窗口化几何由宿主自己管）。
+- (void)unlockAllGeometry;
+/// 客进程 pid（宿主确认过才返回，否则 0）。圆角通道用它兜底定位目标应用。
+- (NSInteger)guestPIDForTaskView:(UIView *)view;
 /// 把任务视图的几何无动画地落成全屏：先归零 transform 再写 bounds/center。
 /// frame 只能在 transform 是 identity 时写，否则 UIKit 会按缩放反算 bounds。
 - (void)normalizeFullscreenGeometryForTaskView:(UIView *)view;
