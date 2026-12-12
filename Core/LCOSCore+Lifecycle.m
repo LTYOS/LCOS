@@ -2,6 +2,7 @@
 #import "LCOSLogManager.h"
 #import "LCOSLayout.h"
 #import "LCOSDataStore.h"
+#import "LCOSVirtualWindowCoordinator.h"
 #import <objc/message.h>
 
 // Launcher container view controller for proper child VC management
@@ -390,6 +391,12 @@
         self.isLauncherVisible = NO;
         [[LCOSLogManager sharedManager] forceLog:@"LCOS Launcher: visible=0 reason=teardown"];
         self.launcherSuspended = NO;
+
+        // 这里才是真正的"退出 LCOS、把画面交回 LiveContainer 原生界面"：桌面被拆掉，
+        // 宿主重新拥有窗口几何与 chrome。几何锁定从 v1.0.170 起只在两个出口放开
+        // （任务退出 / 这一次），回桌面不再放开——否则宿主每次回桌面都把客进程改成
+        // 894 / 顶部 0，下次打开又要重排一次。
+        [[LCOSVirtualWindowCoordinator shared] leaveLCOSForeground];
         
         // 桌面销毁后画面交给 LiveContainer 自己：三指手势也归它，overlay 不再抢。
         self.overlayLongPressGesture.enabled = NO;
