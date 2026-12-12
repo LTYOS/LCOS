@@ -75,7 +75,9 @@ NSString *LCOSAppearanceFirstFramePath(void) {
     // 并且应用自己的根视图已经建出来，再报；1.5 秒还没满足就无论怎样都报，
     // 绝不让宿主一直等一个永远不会来的戳。
     CFTimeInterval elapsed = CACurrentMediaTime() - self.armedAt;
-    if (self.frames < 3 || elapsed < 0.12) return;
+    // v1.0.171：占位卡（应用自己的启动图）已经盖在应用上，白纸这一帧用户看不到，
+    // 门禁从 3 帧/0.12 秒放宽到 2 帧/0.08 秒，少等 40–60ms。
+    if (self.frames < 2 || elapsed < 0.08) return;
     if (elapsed < 1.5 && ![self rootViewIsReady]) return;
     [self finish];
 }
@@ -126,6 +128,17 @@ void LCOSGuestInstallFirstFrameReporter(void) {
 }
 
 #pragma mark - 宿主：读取
+
+CFTimeInterval LCOSHostAppearanceFirstFrameStampFresh(void) {
+    NSString *path = LCOSAppearanceFirstFramePath();
+    if (!path.length) return 0;
+    NSString *text = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:NULL];
+    if (!text.length) return 0;
+    CFTimeInterval stamp = text.doubleValue;
+    CFTimeInterval now = CACurrentMediaTime();
+    if (stamp <= 0 || stamp > now + 1.0) return 0;
+    return stamp;
+}
 
 CFTimeInterval LCOSHostAppearanceFirstFrameStamp(void) {
     static CFTimeInterval cachedStamp = 0;
@@ -184,7 +197,6 @@ void LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable guestIden
 }
 
 @interface LCOSGuestCornerApplier : NSObject
-@property (nonatomic, assign) NSUInteger token;
 @property (nonatomic, assign) CGFloat currentRadius;
 + (instancetype)sharedApplier;
 - (void)applyFromDisk;
@@ -222,17 +234,10 @@ void LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable guestIden
     if (fabs(self.currentRadius - value) < 0.5) return;
     self.currentRadius = value;
     BOOL rounded = value > 0.5;
-    self.token += 1;
-    NSUInteger token = self.token;
-    // 兜底自愈：宿主万一在收尾前退出，别让应用永久停在圆角窗口上。
-    if (rounded) {
-        __weak typeof(self) weakSelf = self;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            LCOSGuestCornerApplier *strongSelf = weakSelf;
-            if (!strongSelf || strongSelf.token != token) return;
-            [strongSelf applyRadius:0.0];
-        });
-    }
+    // 圆角从 v1.0.171 起是"常驻"的：LCOS 管着这个应用期间一直是 62，不会再自己清回 0。
+    // 以前这里挂 1.5 秒自愈，每次出场 1.5 秒后必清一次——那是第二次整窗重渲染，
+    // 而且正好发生在用户已经看着应用的时候（真机的"画面会跳一下"）。
+    // 现在只有宿主明确写 0 才清（任务真退出 / 退回 LiveContainer 原生界面两条路）。
     NSUInteger count = 0;
     for (UIWindow *window in [self appWindows]) {
         window.layer.cornerRadius = value;
@@ -256,23 +261,36 @@ void LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable guestIden
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"LCOS Appearance: guest window corner radius=%.1f windows=%lu bounds=%@ insets=%@",
         value, (unsigned long)count, NSStringFromCGRect(bounds), NSStringFromUIEdgeInsets(insets)]];
-    if (rounded) {
-        __weak typeof(self) weakSelf = self;
-        for (NSNumber *delay in @[@0.10, @0.20, @0.40, @0.80]) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                LCOSGuestCornerApplier *strongSelf = weakSelf;
-                if (!strongSelf || strongSelf.token != token) return;
-                UIWindow *later = LCOSGuestSceneKeyWindow();
-                if (!later) later = [strongSelf appWindows].firstObject;
-                if (!later) return;
-                if (CGSizeEqualToSize(later.bounds.size, bounds.size) &&
-                    UIEdgeInsetsEqualToEdgeInsets(later.safeAreaInsets, insets)) return;
-                [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                    @"LCOS Appearance: guest window changed at %.2fs bounds=%@ insets=%@",
-                    delay.doubleValue, NSStringFromCGRect(later.bounds),
-                    NSStringFromUIEdgeInsets(later.safeAreaInsets)]];
-            });
-        }
+    // 值没变时 applyRadius: 会在上面提前返回，探针由 -armGeometryProbe 单独负责。
+}
+
+// 几何漂移探针：每次收到宿主通知都跑一次（不管半径值变没变），
+// 记下此刻客进程 key window 的尺寸与安全区，之后 5 个采样点上任何一次变化都记一条。
+// v1.0.171 起宿主侧几何是锁死的，这条判据一旦出现就说明有别的路径在改客进程——
+// 也就是真机"画面重新排一下"的直接证据。
+- (void)armGeometryProbe {
+    UIWindow *key = LCOSGuestSceneKeyWindow();
+    if (!key) key = [self appWindows].firstObject;
+    if (!key) return;
+    CGRect bounds = key.bounds;
+    UIEdgeInsets insets = key.safeAreaInsets;
+    UIEdgeInsets allInsets = key.safeAreaInsets;
+    __weak typeof(self) weakSelf = self;
+    for (NSNumber *delay in @[@0.05, @0.20, @0.40, @0.80, 1.50]) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            LCOSGuestCornerApplier *strongSelf = weakSelf;
+            if (!strongSelf) return;
+            UIWindow *later = LCOSGuestSceneKeyWindow();
+            if (!later) later = [strongSelf appWindows].firstObject;
+            if (!later) return;
+            if (CGSizeEqualToSize(later.bounds.size, bounds.size) &&
+                UIEdgeInsetsEqualToEdgeInsets(later.safeAreaInsets, allInsets)) return;
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"LCOS Appearance: guest geometry drift at %.2fs bounds=%@ insets=%@ (was %@ %@)",
+                delay.doubleValue, NSStringFromCGRect(later.bounds),
+                NSStringFromUIEdgeInsets(later.safeAreaInsets),
+                NSStringFromCGRect(bounds), NSStringFromUIEdgeInsets(insets)]];
+        });
     }
 }
 
@@ -309,10 +327,18 @@ void LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable guestIden
         match = [target isEqualToString:mineHome];
     }
     if (!match) {
-        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"LCOS Appearance: guest corner skipped target=%@ mine=%@", target, mineHome ?: @"-"]];
+        // 每次出场 7 个客进程各写一条共享日志，纯噪音（v1.0.170 每次出场 7 条）。
+        // 每个进程 3 秒最多记一条。
+        static CFTimeInterval lastSkipLog = 0;
+        CFTimeInterval now = CACurrentMediaTime();
+        if (now - lastSkipLog > 3.0) {
+            lastSkipLog = now;
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"LCOS Appearance: guest corner skipped target=%@ mine=%@", target, mineHome ?: @"-"]];
+        }
         return;
     }
+    [self armGeometryProbe];
     [self applyRadius:radius];
 }
 
