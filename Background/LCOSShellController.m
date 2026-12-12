@@ -14,6 +14,7 @@
 #import "LCOSCore+Private.h"
 #import "LCOSLauncherView.h"
 #import <QuartzCore/QuartzCore.h>
+#import <objc/message.h>
 
 
 #import "LCOSShellController+Private.h"
@@ -109,7 +110,7 @@
         return;
     }
     // 换了一个任务：上一段放大如果还没走完，先落定，别让两条显示链接同时写同一块几何。
-    if (self.appearanceLink) [self finishAppearanceZoom];
+    if (self.appearanceLink) [self finishAppearanceZoomWithReason:@"superseded"];
     // 冷启动的应用在首帧之前是一张空窗口，而桌面就在它下面。从"不在台上"变成
     // 前台时用一次缩放淡入盖住那几帧：用户看到的是应用长出来，不是整屏黑一下。
     BOOL wasOffStage = task.hidden || task.alpha < 0.1;
@@ -239,7 +240,7 @@
         // 但也不能让任务永久停在不可交互状态。
         __weak UIView *weakAnimated = task;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            if (self.appearanceLink) [self finishAppearanceZoom];
+            if (self.appearanceLink) [self finishAppearanceZoomWithReason:@"fallback-4s"];
             UIView *live = weakAnimated;
             if (!live) return;
             if (self.isBackgroundVisible) return;
@@ -259,12 +260,27 @@
         if (!live) return;
         if (![[LCOSTaskRegistry shared] isTaskRunning:live]) return;
         UIView *host = live.superview;
+        // 判据：动画进行到 0.15s 时客进程 scene / 内容视图的实际尺寸。落位后都应该是
+        // 440x956；这一行里尺寸不同就说明内容在缩放中途被重排过——真机上"像又调整了一次"
+        // 就是它，下一份日志能直接分辨（不改任何行为）。
+        NSString *sceneSizes = @"scene=nil content=nil";
+        @try {
+            id controller = [[LCOSTaskRegistry shared] controllerForTask:live];
+            id sceneVC = controller ? [controller valueForKey:@"appSceneVC"] : nil;
+            if ([sceneVC isKindOfClass:UIViewController.class]) {
+                UIView *sceneView = ((UIViewController *)sceneVC).view;
+                id content = [sceneVC valueForKey:@"contentView"];
+                sceneSizes = [NSString stringWithFormat:@"scene=%@ content=%@",
+                    NSStringFromCGRect(sceneView ? sceneView.frame : CGRectZero),
+                    NSStringFromCGRect([content isKindOfClass:UIView.class] ? ((UIView *)content).frame : CGRectZero)];
+            }
+        } @catch (NSException *exception) {}
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"APP live task=%@ super=%@ interaction=%d hidden=%d alpha=%.2f transform=%.3f window=%@ superInteraction=%d",
+            @"APP live task=%@ super=%@ interaction=%d hidden=%d alpha=%.2f transform=%.3f window=%@ superInteraction=%d %@",
             NSStringFromClass(live.class), host ? NSStringFromClass(host.class) : @"nil",
             live.userInteractionEnabled ? 1 : 0, live.hidden ? 1 : 0, live.alpha,
             live.transform.a, live.window ? NSStringFromClass(live.window.class) : @"nil",
-            host ? (host.userInteractionEnabled ? 1 : 0) : -1]];
+            host ? (host.userInteractionEnabled ? 1 : 0) : -1, sceneSizes]];
         // 趁应用还在前台，把后台卡片要用的应用索引建好（只建一次，约 0.2 秒）。
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.60 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             [[LCOSTaskRegistry shared] prepareAppIndex];
@@ -323,6 +339,11 @@
     task.layer.cornerRadius = self.appearanceFromRadius;
     task.layer.cornerCurve = kCACornerCurveContinuous;
     task.layer.masksToBounds = YES;
+    // 起播前就把起始圆角推给客进程的 scene：宿主只在窗口创建时按窗口态设过一次（10pt），
+    // 不推这一段，卡片从头到尾都是方角——宿主 layer 的遮罩裁不到跨进程画面。
+    self.appearanceSceneRadius = -1.0;
+    self.appearanceSceneRadiusPushes = 0;
+    [self pushAppearanceSceneRadius:self.appearanceFromRadius forTask:task];
 }
 
 // 等客进程报到首帧。读到的时刻必须是这次启动前后写下的（3 秒内），
@@ -398,7 +419,7 @@
 
 - (void)appearanceTick:(CADisplayLink *)link {
     UIView *task = self.appearanceTask;
-    if (!task) { [self finishAppearanceZoom]; return; }
+    if (!task) { [self finishAppearanceZoomWithReason:@"task-gone"]; return; }
     if (!task.superview) {
         // 宿主偶尔会把任务短暂摘下再挂回去。当场收尾就等于把卡片直接跳到全屏——
         // 上一版第 7 个应用只播了 9 帧 / 0.153 秒就是这么来的。给它 3 帧。
@@ -407,7 +428,7 @@
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
                 @"%@: appearance detached (waiting for host)", self.name]];
         }
-        if (self.appearanceDetachedCount > 3) [self finishAppearanceZoom];
+        if (self.appearanceDetachedCount > 3) [self finishAppearanceZoomWithReason:@"detached"];
         return;
     }
     self.appearanceDetachedCount = 0;
@@ -453,20 +474,28 @@
     task.transform = CGAffineTransformMakeScale(scale, scale);
     task.center = CGPointMake(self.appearanceFromCenter.x + (self.appearanceToCenter.x - self.appearanceFromCenter.x) * e,
                               self.appearanceFromCenter.y + (self.appearanceToCenter.y - self.appearanceFromCenter.y) * e);
-    // 透明度只在后半段上来：客应用首帧还没画出来时窗口是一张白纸，
-    // 提前不透明就是"整块白闪一下"。进度过 25% 才开始显形，结束时正好 1.0。
-    // 兜底那条已经确认没有画面了，用线性淡入，让"出来"尽量短。
-    CGFloat alpha = self.appearanceFastFallback ? e : (e - 0.25) / 0.75;
+    // 首帧已经就绪（contentReady=1）时用 v1.0.159 的曲线：约 61ms 就完全不透明，
+    // 之后是实心卡片一路长大。1.0.160 为了压住白色首帧改成"整段淡入"，首帧门禁
+    // 稳定生效后它就成了"不流畅"的唯一来源：真机 0.15s 时 alpha 只有 0.86，
+    // 透过去的桌面还在收缩，看起来就是"缩放中途又调整了一次"。
+    // 只有等不到首帧的兜底（fast=1）继续用"后半段才显形"，避免白纸长大。
+    CGFloat alpha = self.appearanceFastFallback ? (e - 0.25) / 0.75 : MIN(1.0, e * 1.8);
     if (alpha < 0.0) alpha = 0.0;
     if (alpha > 1.0) alpha = 1.0;
     task.alpha = alpha;
     // 圆角也是图层坐标：从"图标的视觉圆角"连续收到 0，卡片一路都是有弧度的。
-    // masksToBounds 每帧一起写：宿主对自己的 view 也有圆角逻辑，只要有一帧把它关掉，
-    // 之后半径写得再大也不会裁（真机上就是"卡片没有弧度"）。
-    task.layer.cornerRadius = self.appearanceFromRadius * (1.0 - e);
+    // 宿主 layer 这一份只影响它自己的内容；客应用画面是另一个进程的 scene，
+    // 它的圆角必须同时推给 scene，否则看上去永远是方角
+    // （见 -pushAppearanceSceneRadius:）。
+    CGFloat sceneRadius = self.appearanceFromRadius * (1.0 - e);
+    task.layer.cornerRadius = sceneRadius;
     task.layer.masksToBounds = YES;
+    // 半径变化 ≥4pt 才推一次（0.26 秒里约 10 次），跨进程设置不必每帧发。
+    if (task.superview && fabs(sceneRadius - self.appearanceSceneRadius) >= 4.0) {
+        [self pushAppearanceSceneRadius:sceneRadius forTask:task];
+    }
     self.appearanceTickCount += 1;
-    if (t >= 1) [self finishAppearanceZoom];
+    if (t >= 1) [self finishAppearanceZoomWithReason:@"complete"];
 }
 
 - (void)stopAppearanceZoom {
@@ -475,12 +504,19 @@
 }
 
 - (void)finishAppearanceZoom {
+    [self finishAppearanceZoomWithReason:@"unspecified"];
+}
+
+- (void)finishAppearanceZoomWithReason:(NSString *)reason {
+    self.appearanceFinishReason = reason ?: @"unspecified";
     UIView *task = self.appearanceTask;
     UIView *host = self.appearanceBackdropHost;
     CFTimeInterval started = self.appearanceStartTime;
     NSUInteger frames = self.appearanceTickCount;
+    NSUInteger scenePushes = self.appearanceSceneRadiusPushes;
     // 收尾前先把遮罩状态记下来：mask=0 说明中途被谁关掉过（要去挡），
-    // mask=1 还没弧度说明托管图层不吃祖先遮罩（要换方案）。
+    // mask=1 还没弧度说明画面不吃宿主遮罩（要换 scene 圆角，见
+    // -pushAppearanceSceneRadius:）。
     BOOL hadMask = task.layer.masksToBounds;
     CGFloat endRadius = task.layer.cornerRadius;
     [self stopAppearanceZoom];
@@ -495,6 +531,8 @@
     LCOSVirtualWindowCoordinator *coordinator = [LCOSVirtualWindowCoordinator shared];
     coordinator.appearanceZoomActive = NO;
     if (host) [LCOSBackgroundView removeBackdropFromHost:host];
+    // 客进程 scene 的圆角收回 0：落位后是全屏方角，跟窗口态互不影响。
+    if (task) [self pushAppearanceSceneRadius:0 forTask:task];
     if (!task || !task.superview) return;
     [UIView performWithoutAnimation:^{
         task.transform = CGAffineTransformIdentity;
@@ -510,10 +548,14 @@
     // 动画期间宿主的重排也被挡住了。这里再落一遍，就是"落地后又缩一次"的第二次运动。
     // 真正需要重排的时机交给下一次进后台 / 回桌面（那两条路本来就会 reassert）。
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"%@: task appearance animated scale=%.3f frame=%@ frames=%lu duration=%.3fs mask=%d radius0=%.1f endRadius=%.1f", self.name,
+        @"%@: task appearance animated scale=%.3f frame=%@ frames=%lu duration=%.3fs mask=%d radius0=%.1f endRadius=%.1f scenePushes=%lu reason=%@", self.name,
         task.transform.a, NSStringFromCGRect(task.frame), (unsigned long)frames,
         started > 0 ? (CACurrentMediaTime() - started) : 0.0,
-        hadMask ? 1 : 0, self.appearanceFromRadius, endRadius]];
+        hadMask ? 1 : 0, self.appearanceFromRadius, endRadius,
+        (unsigned long)scenePushes, self.appearanceFinishReason ?: @"unspecified"]];
+    self.appearanceSceneRadius = 0;
+    self.appearanceSceneRadiusPushes = 0;
+    self.appearanceFinishReason = nil;
 }
 
 // 真正起播之后才挂的看门狗：显示链接被系统停掉（应用被盖住、切后台）时必须在
@@ -528,10 +570,61 @@
         if (!strongSelf.appearanceLink || strongSelf.appearanceTask != live) return;
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
             @"%@: appearance watchdog forced finish", strongSelf.name]];
-        [strongSelf finishAppearanceZoom];
+        [strongSelf finishAppearanceZoomWithReason:@"watchdog"];
         if (strongSelf.isBackgroundVisible) return;
         if (!live.userInteractionEnabled) live.userInteractionEnabled = YES;
     });
+}
+
+// 客应用的画面是另一个进程里的 scene（宿主用 _UISceneHostingController 托管），
+// 宿主 view 的 cornerRadius / masksToBounds 裁不到它；画面自己的圆角由 scene 设置里的
+// cornerRadiusConfiguration 决定，宿主只在 setUpAppPresenter 时按窗口态设过一次（10pt）。
+// 出场必须把半径直接推给 scene，否则逐帧写宿主 layer 永远看不到弧度
+// （v1.0.159–1.0.162 真机都没有弧度、日志里 mask 又一直 = 1，就是这个原因）。
+- (void)pushAppearanceSceneRadius:(CGFloat)radius forTask:(UIView *)task {
+    if (!task) return;
+    static BOOL loggedUnsupported = NO;
+    void (^logUnsupported)(void) = ^{
+        if (loggedUnsupported) return;
+        loggedUnsupported = YES;
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"%@: appearance scene radius unsupported (host changed); layer mask only", self.name]];
+    };
+    id controller = nil;
+    id sceneVC = nil;
+    @try { controller = [[LCOSTaskRegistry shared] controllerForTask:task]; } @catch (NSException *exception) { controller = nil; }
+    @try { if (controller) sceneVC = [controller valueForKey:@"appSceneVC"]; } @catch (NSException *exception) { sceneVC = nil; }
+    if (!sceneVC) { logUnsupported(); return; }
+    Class cornerClass = NSClassFromString(@"BSCornerRadiusConfiguration");
+    SEL cornerInit = NSSelectorFromString(@"initWithTopLeft:bottomLeft:bottomRight:topRight:");
+    if (!cornerClass || ![cornerClass instancesRespondToSelector:cornerInit]) { logUnsupported(); return; }
+    CGFloat value = MAX(0.0, radius);
+    void (^apply)(id) = ^(id settings) {
+        if (!settings) return;
+        id configuration = ((id (*)(id, SEL, CGFloat, CGFloat, CGFloat, CGFloat))objc_msgSend)(
+            [cornerClass alloc], cornerInit, value, value, value, value);
+        if (!configuration) return;
+        @try { [settings setValue:configuration forKey:@"cornerRadiusConfiguration"]; } @catch (NSException *exception) {}
+    };
+    // 只走 FBScene 这一条：AppSceneViewController 自己的 updateSettingsWithBlock: 在
+    // iOS 18+ 托管路径上只改本地副本（不下发给客进程），scene 还没建好时还会把
+    // contentView.frame 写成默认值。scene 拿不到就只保留宿主 layer 的遮罩。
+    SEL update = NSSelectorFromString(@"updateSettingsWithBlock:");
+    BOOL pushed = NO;
+    @try {
+        id presenter = [sceneVC valueForKey:@"presenter"];
+        id scene = presenter ? [presenter valueForKey:@"scene"] : nil;
+        if (scene && [scene respondsToSelector:update]) {
+            ((void (*)(id, SEL, id))objc_msgSend)(scene, update, apply);
+            pushed = YES;
+        }
+    } @catch (NSException *exception) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"%@: appearance scene radius failed %@", self.name, exception.name]];
+    }
+    if (!pushed) { logUnsupported(); return; }
+    self.appearanceSceneRadius = value;
+    self.appearanceSceneRadiusPushes += 1;
 }
 
 - (void)prepareTaskStage {

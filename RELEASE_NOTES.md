@@ -1,10 +1,19 @@
-# LCOS 1.0.162
+# LCOS 1.0.163
 
-## 出场缩放：动画期间连宿主的重排也挡掉，落位那一帧不再重排，圆角每帧确认遮罩
+## 出场缩放：恢复 159 的实心长大曲线，圆角改推给客进程 scene
 
-- **"缩放了两次"**：v1.0.161 只冻结了我们自己的结构式全屏，宿主那三个回调还在跑——`updateVerticalConstraints`、`setUpAppPresenter`、`windowDidLayoutSubviews`。前两个会把 44pt 窗口条那套约束重新装回去，内容在 0.26 秒里被重排成 912 高；动画结束 `finishAppearanceZoom` 又落一遍全屏，内容再变回 956——一前一后两次重排，眼睛看到的就是"像缩放了两次 / 全屏后再调一下"。现在：`updateVerticalConstraints` 在出场期间连原实现都不跑并记日志（`appearance blocked host vertical constraints`）；`setUpAppPresenter` 跑完原实现后**同一个 runloop** 里把全屏约束换回来并同步 layout（`appearance blocked host presenter rebuild`）；`finishAppearanceZoom` 不再做任何结构式全屏（几何已在起播前落定，动画期间也没人改得动）。
-- **卡片没有弧度**：`masksToBounds` 以前只在摆起播态时写一次，0.26 秒里没有任何人再确认，宿主对自己 view 的圆角逻辑只要关它一次，之后半径写得再大也不会裁。现在每帧和 `cornerRadius` 一起写 `masksToBounds = YES`，并在收尾前打 `mask=%d radius0=… endRadius=…` 判据。
-- **动画被截断**：`-appearanceTick:` 原来只要有一帧任务不在父视图上就立刻收尾（上一版第 7 个应用只播了 9 帧 / 0.153 秒，直接跳到全屏）。现在允许宿主短暂摘挂，连续 3 帧都挂不回去才收尾，并记 `appearance detached`。
-- **等首帧期间不再开交互**：0.15 秒那次状态修复在 `appearanceLink` / `appearanceTask` 存在时直接返回，不会再在 `alpha=0` 时把任务打开。
-- **背景不再多动一下**：0.34 秒那条桌面页兜底只在动画已经落定（`transform=1`）时才写 0.90，不再和第一帧那条动画重复。
-- **判据日志**：`appearance blocked host vertical constraints` / `appearance blocked host presenter rebuild` / `appearance detached` / `task appearance animated … mask=N endRadius=…`。
+- **"不流畅 / 缩放时又调整了一次"**：v1.0.160 为了压住白色首帧，把透明度从 v1.0.159 的
+  `MIN(1, e * 1.8)`（约 61ms 就完全不透明）改成了整段淡入 `(e - 0.25) / 0.75`，到最后一帧才实。
+  首帧门禁稳定生效后，它成了和 159 唯一的可见差异：真机 0.15s 时 `alpha` 只有 0.83–0.88，
+  透过去的桌面还在同时收缩 0.9，看起来就是"缩放中途又调整了一次"。
+  现在首帧已就绪（`contentReady=1`）时恢复 159 的曲线，卡片实心长大；只有等不到首帧的兜底
+  （`fast=1`）继续用后半段显形，避免白纸长大。
+- **"卡片没有弧度"**：客应用的画面是另一个进程里的 scene（宿主用 `_UISceneHostingController` 托管），
+  宿主 view 的 `cornerRadius / masksToBounds` 裁不到它——v1.0.162 日志里 17 次打开全部
+  `mask=1 radius0=98.4`，仍然方角，原因就在这里。画面自己的圆角由 scene 设置里的
+  `cornerRadiusConfiguration` 决定，而宿主只在窗口创建时按窗口态设过一次（10pt）。
+  现在 `-pushAppearanceSceneRadius:forTask:` 把半径直接推给客进程的 scene：起播推 98.4，
+  逐帧半径变化 ≥4pt 时再推（约 10 次），收尾推 0。
+- **判据日志**：`task appearance animated … scenePushes=N reason=complete|detached|watchdog|…`
+  能直接看出收尾是谁触发的（上一版有一次只播 9 帧 / 0.202s 找不到来源）；
+  `APP live` 追加 `scene=… content=…`，下次能判定内容有没有在缩放中途被重排。

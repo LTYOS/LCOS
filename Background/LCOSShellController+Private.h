@@ -82,6 +82,13 @@
 @property (nonatomic, assign) CGFloat appearanceFromScale;
 /// 起始圆角，单位是图层坐标（= 图标视觉半径 / 起始 scale）。
 @property (nonatomic, assign) CGFloat appearanceFromRadius;
+/// 已经推给客进程 scene 的圆角（scene 坐标，与图层坐标同值）。
+/// 宿主 view 的 cornerRadius / masksToBounds 裁不到跨进程画面；画面圆角只认 scene 设置。
+@property (nonatomic, assign) CGFloat appearanceSceneRadius;
+/// 本次出场向客进程推了几次 scene 圆角（判据日志）。
+@property (nonatomic, assign) NSUInteger appearanceSceneRadiusPushes;
+/// 这次收尾是谁触发的：complete / detached / watchdog / fallback-4s / superseded / task-gone。
+@property (nonatomic, copy) NSString *appearanceFinishReason;
 - (void)poseAppearanceForTask:(UIView *)task fromCenter:(CGPoint)center scale:(CGFloat)scale radius:(CGFloat)radius;
 - (void)awaitAppearanceFirstFrameForTask:(UIView *)task;
 - (void)pollAppearanceFirstFrameForTask:(UIView *)task deadline:(CFTimeInterval)deadline polls:(NSUInteger)polls;
@@ -92,6 +99,10 @@
 - (void)armAppearanceWatchdogForTask:(UIView *)task;
 - (void)stopAppearanceZoom;
 - (void)finishAppearanceZoom;
+/// 带判据的收尾：reason 写进日志，用来定位"动画只播了几帧就结束"这类异常。
+- (void)finishAppearanceZoomWithReason:(NSString *)reason;
+/// 把当前圆角推给客进程的 scene（宿主唯一能作用到应用画面圆角的地方）。
+- (void)pushAppearanceSceneRadius:(CGFloat)radius forTask:(UIView *)task;
 /// "Home" 在 LCOS 里就是桌面：任务隐藏后必须重新挂回，否则落点是宿主原生界面。
 - (void)restoreLCOShome;
 /// 同上，但不立即重算穿透区域：调用方要在同一个 CATransaction 里完成翻面。
