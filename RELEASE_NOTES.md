@@ -1,20 +1,25 @@
-# LCOS 1.0.165
+# LCOS 1.0.166
 
-## 出场缩放：圆角改成屏幕圆角常量，落地不再归零；圆角通知只发给目标应用
+## 出场缩放：桌面页跟着缩放、起播即实心、客进程 scene settings 在起播前定死
 
-- **"缩放过程在变化 / 到全屏时上下边调整"**：v1.0.164 把出场圆角按"图标半径 ÷ 起始
-  scale"算成 98.4 写进图层坐标。图层半径是常量，屏幕上看到的可见半径 = 98.4 × scale：
-  起播 16pt（对）、0.15 秒 ≈90pt、落地前 98.4pt，最后一帧再归零——所以这 0.26 秒里
-  卡片的形状一直在变，落地那一下四个角被拉直、上下边被补回去。
-  现在改用**屏幕自己的物理圆角**（`UIScreen` 的 `_displayCornerRadius`，读不到回退 44）：
-  可见半径 = R × scale，起播约 9pt，落地正好等于屏幕圆角，落地那一帧与屏幕重合，
-  没有任何跳变。
-- **落地不再改写客进程半径**：收尾不再推 0；客进程自己的 1.5 秒自愈会在全屏状态下
-  清回 0，那时已经是全屏，看不出差别。
-- **圆角通知只发给这次要打开的应用**：以前是全局 Darwin 广播，8 个在跑的应用每次出场
-  都各被裁一次再放开（一次出场 = 16 次跨进程整窗重渲染，正好压在 0.26 秒动画上）。
-  现在共享文件里带 `bundleIdentifier`，客进程只有自己是目标、或自己正在前台时才应用，
-  同一个值也不重复写。
-- **判据日志**：`appearance start … radius0=` 现在等于屏幕圆角；客进程每次出场只应有
-  一条 `LCOS Appearance: guest window corner radius=…`，pid 就是当前应用。
-- 其它不涉及：首帧门禁、布局冻结、透明度曲线、桌面 90%、导航条、后台卡片都不动。
+- **"看不到打开应用时桌面页的缩放"**：以前 `-beginAppearancePresentationForTask:`
+  一上来就给任务层铺一层全屏模糊（`installBackdropInHost` + alpha 1）。桌面页虽然还在
+  任务层之下，但被模糊盖住，第一帧那条 `setDesktopPageScale:0.90 animated:YES` 播在
+  模糊层下面，看不到。现在出场这一路不再铺模糊层：桌面页保持清晰、跟着 1.0→0.90
+  缩小，和卡片同一时长、同一起点。
+- **"感觉不到是从图标位置出来的"**：以前透明度是 `MIN(1, e*1.8)`，要到 61ms 才完全
+  不透明，那时卡片已经从 0.164 长到 0.62（273×593），"从图标出来"的那一段全在透明度里。
+  现在首帧门禁（contentReady=1）通过后起播就实心；只有等不到首帧的兜底路线继续淡入。
+- **"缩放时应用上下边被重新调整"**：应用的大小与安全区来自客进程的 scene settings——
+  LiveContainer 的 `updateVerticalConstraints` / `didUpdateFromSettings:` 会在窗口条
+  显隐时把 `frame` 从 912 改成 956、顶部安全区从 0 改成 62，这些写入落进 0.26 秒动画，
+  应用就当场重排一次。现在起播前用 `-settleSceneSettingsForTaskView:` 把 `frame`、
+  `peripheryInsets`、`safeAreaInsetsPortrait` 一次写死，动画期间
+  `-[AppSceneViewController updateSettingsWithBlock:]` 被挡掉（日志
+  `appearance blocked scene settings`），落地后自动恢复。
+- **圆角通知只发目标应用（1.0.165 没生效的那条）**：前台判据从
+  `UIApplication.applicationState`（对 LiveContainer 的常驻客进程不可靠）改成
+  `UIScene.activationState == ForegroundActive`，不匹配时记 `guest corner skipped`。
+- **判据日志**：客进程 `guest window corner radius=… bounds=… insets=…`，0.4 秒后若
+  尺寸/安全区变了会再记一条 `guest window changed …`；宿主
+  `appearance scene settings settled frame=… insets=…`。
