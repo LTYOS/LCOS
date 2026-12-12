@@ -123,3 +123,128 @@ CFTimeInterval LCOSHostAppearanceFirstFrameStamp(void) {
     cachedStamp = stamp;
     return stamp;
 }
+
+#pragma mark - 圆角通道（宿主 → 客进程）
+
+// 为什么圆角必须由客进程来设：
+// v1.0.159–1.0.163 四个版本都在宿主侧写 cornerRadius + masksToBounds（1.0.163 还
+// 逐帧把 scene 的 cornerRadiusConfiguration 推进去），日志里 mask 一直 = 1、
+// 半径一直 = 98.4，真机画面却始终是方角——宿主拿到的是跨进程托管图层，
+// 祖先遮罩裁不到它。应用自己的 UIWindow 在客进程里，那里的遮罩能裁住整个应用。
+static NSString *const LCOSAppearanceCornerNotification = @"com.ltyos.lcos.appearance.corner";
+
+NSString *LCOSAppearanceCornerPath(void) {
+    return LCOSSharedStateFile(@"appearance.corner");
+}
+
+void LCOSHostSetGuestCornerRadius(CGFloat radius) {
+    NSString *path = LCOSAppearanceCornerPath();
+    if (!path.length) return;
+    NSString *line = [NSString stringWithFormat:@"%.2f %.6f\n", radius, CACurrentMediaTime()];
+    [line writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+        (__bridge CFStringRef)LCOSAppearanceCornerNotification, NULL, NULL, true);
+}
+
+@interface LCOSGuestCornerApplier : NSObject
+@property (nonatomic, assign) NSUInteger token;
++ (instancetype)sharedApplier;
+- (void)applyFromDisk;
+- (void)applyRadius:(CGFloat)radius;
+@end
+
+@implementation LCOSGuestCornerApplier
+
++ (instancetype)sharedApplier {
+    static LCOSGuestCornerApplier *applier = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        applier = [[LCOSGuestCornerApplier alloc] init];
+    });
+    return applier;
+}
+
+- (NSArray<UIWindow *> *)appWindows {
+    NSMutableArray<UIWindow *> *windows = [NSMutableArray array];
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class]) continue;
+        for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+            if ([window isKindOfClass:UIWindow.class] && ![windows containsObject:window]) {
+                [windows addObject:window];
+            }
+        }
+    }
+    return windows;
+}
+
+- (void)applyRadius:(CGFloat)radius {
+    CGFloat value = MAX(0.0, radius);
+    BOOL rounded = value > 0.5;
+    self.token += 1;
+    NSUInteger token = self.token;
+    // 兜底自愈：宿主万一在收尾前退出，别让应用永久停在圆角窗口上。
+    if (rounded) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            LCOSGuestCornerApplier *strongSelf = weakSelf;
+            if (!strongSelf || strongSelf.token != token) return;
+            [strongSelf applyRadius:0.0];
+        });
+    }
+    NSUInteger count = 0;
+    for (UIWindow *window in [self appWindows]) {
+        window.layer.cornerRadius = value;
+        window.layer.cornerCurve = kCACornerCurveContinuous;
+        window.layer.masksToBounds = rounded;
+        UIView *root = window.rootViewController.view;
+        if (root) {
+            root.layer.cornerRadius = value;
+            root.layer.cornerCurve = kCACornerCurveContinuous;
+            root.layer.masksToBounds = rounded;
+        }
+        count += 1;
+    }
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Appearance: guest window corner radius=%.1f windows=%lu", value, (unsigned long)count]];
+}
+
+- (void)applyFromDisk {
+    NSString *path = LCOSAppearanceCornerPath();
+    if (!path.length) return;
+    NSString *text = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:NULL];
+    if (!text.length) return;
+    NSMutableArray<NSString *> *values = [NSMutableArray array];
+    for (NSString *part in [text componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]) {
+        if (part.length) [values addObject:part];
+    }
+    if (values.count < 2) return;
+    CGFloat radius = values[0].doubleValue;
+    CFTimeInterval stamp = values[1].doubleValue;
+    // 只认 2 秒内写下的值：上一次出场没收尾就崩了的话，别把旧半径带到下一次启动。
+    if (stamp <= 0 || fabs(CACurrentMediaTime() - stamp) > 2.0) return;
+    [self applyRadius:radius];
+}
+
+@end
+
+static void LCOSGuestCornerNotificationCallback(CFNotificationCenterRef center, void *observer,
+                                                CFStringRef name, const void *object,
+                                                CFDictionaryRef userInfo) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[LCOSGuestCornerApplier sharedApplier] applyFromDisk];
+    });
+}
+
+void LCOSGuestInstallCornerRadiusObserver(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
+            NULL, LCOSGuestCornerNotificationCallback,
+            (__bridge CFStringRef)LCOSAppearanceCornerNotification, NULL,
+            CFNotificationSuspensionBehaviorDeliverImmediately);
+        // tweak 可能在宿主已经写完半径之后才加载：先读一次当前值。
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [[LCOSGuestCornerApplier sharedApplier] applyFromDisk];
+        });
+    });
+}
