@@ -344,6 +344,10 @@
     task.layer.cornerRadius = self.appearanceFromRadius;
     task.layer.cornerCurve = kCACornerCurveContinuous;
     task.layer.masksToBounds = YES;
+    // 卡片底色先清空：客进程窗口的圆角是透明的，底下这一层要是还留着宿主的
+    // systemBackground，四个角就会是白块（或黑色块），看起来像"没有弧度"。
+    // 清空后角上透出来的是放大期间的后台层（桌面 90% + 模糊），和 iOS 一致。
+    task.backgroundColor = UIColor.clearColor;
     // 圆角在起播前一次定好，整段缩放不再改：宿主 layer 这一份只管宿主自己的内容，
     // 应用画面在另一个进程里、宿主遮罩裁不到，所以同时让客进程给自己的窗口设圆角
     // （App Group 通道，见 LCOSAppearanceBridge）。
@@ -538,6 +542,8 @@
         task.alpha = 1.0;
         task.layer.cornerRadius = 0;
         task.layer.masksToBounds = NO;
+        // 恢复宿主原本的窗口底色（DecoratedAppSceneViewController 用 systemBackground）。
+        task.backgroundColor = UIColor.systemBackgroundColor;
         task.userInteractionEnabled = YES;
     }];
     // 落位这一帧不再做任何结构式全屏：几何已经在起播前落定（appearance pre-settle），
