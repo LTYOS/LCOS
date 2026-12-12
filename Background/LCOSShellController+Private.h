@@ -7,6 +7,8 @@
 #import "LCOSBackgroundView.h"
 #import "LCOSTaskRegistry.h"
 
+@class LCOSLaunchCurtain;
+
 @interface LCOSShellController ()
 @property (nonatomic, assign) BOOL fromLCOS;
 @property (nonatomic, assign) BOOL hasActiveTask;
@@ -96,8 +98,25 @@
 @property (nonatomic, assign) NSUInteger appearanceGeneration;
 /// 这次收尾是谁触发的：complete / detached / watchdog / fallback-4s / superseded / task-gone。
 @property (nonatomic, copy) NSString *appearanceFinishReason;
+/// 冷启动占位卡（应用启动图）。只有"新窗口、还没首帧"那次出场才有：客进程里这时
+/// 只有一张白纸，占位卡把 0.4–0.5 秒的客进程启动时间填上，点击当下就有画面在动。
+@property (nonatomic, strong) LCOSLaunchCurtain *appearanceCurtainView;
+/// 占位卡上场时刻（判据：从它上场到真画面接上用了多久）。
+@property (nonatomic, assign) CFTimeInterval appearanceCurtainShownAt;
+/// 首帧已经到、真画面开始交叉淡入：此时任务视图可以露，占位卡正在淡出。
+@property (nonatomic, assign) BOOL appearanceCurtainRevealed;
+/// 占位卡盖着的那个任务（任务退出时用它决定要不要撤卡）。
+@property (nonatomic, weak) UIView *appearanceCurtainTask;
 - (void)poseAppearanceForTask:(UIView *)task fromCenter:(CGPoint)center scale:(CGFloat)scale radius:(CGFloat)radius;
 - (void)awaitAppearanceFirstFrameForTask:(UIView *)task;
+/// 占位卡这条路：等真画面（首帧戳）到了再交叉淡入，兜底 2 秒。
+- (void)awaitAppearanceContentForTask:(UIView *)task;
+/// 按图标建占位卡，挂在任务同一父视图、任务的上一层，几何先对齐任务起播态。
+- (void)attachAppearanceCurtainForTask:(UIView *)task model:(LCOSAppModel *)model;
+/// 首帧到：任务露出来，占位卡 0.12 秒淡出后移除。
+- (void)revealAppearanceContentForTask:(UIView *)task;
+/// 立刻撤掉占位卡（每一段新出场、回桌面、进后台、动画异常收尾都要调）。
+- (void)removeAppearanceCurtain;
 - (void)pollAppearanceFirstFrameForTask:(UIView *)task deadline:(CFTimeInterval)deadline polls:(NSUInteger)polls;
 - (void)beginAppearancePresentationForTask:(UIView *)task contentReady:(BOOL)contentReady;
 - (void)startAppearanceLinkForTask:(UIView *)task contentReady:(BOOL)contentReady;
