@@ -34,7 +34,8 @@
 - (void)settleSceneSettingsForTaskView:(UIView *)view;
 /// 解锁单个任务（任务退出时用）。
 - (void)unlockGeometryForTaskView:(UIView *)view;
-/// 解锁全部（进后台 / 退回原生界面时用：那两条路的窗口化几何由宿主自己管）。
+/// 解锁全部。退到后台、回桌面都**不再**调用它：任务只是被藏起来，客进程留在
+/// 全屏几何；只有退回 LiveContainer 原生界面（桌面被拆掉）才整批放开。
 - (void)unlockAllGeometry;
 /// 客进程 pid（宿主确认过才返回，否则 0）。圆角通道用它兜底定位目标应用。
 - (NSInteger)guestPIDForTaskView:(UIView *)view;
