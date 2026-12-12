@@ -44,6 +44,11 @@
 - (void)normalizeFullscreenGeometryForTaskView:(UIView *)view;
 - (void)taskDidExit:(UIView *)view;
 - (void)leaveLCOSForeground;
+/// 后台卡片在台上：卡片就是活任务视图，回弹看门狗要让路。
+- (void)setSwitcherActive:(BOOL)active;
+/// 我们自己在做任务视图的收尾动画（回桌面缩进图标）时 +1 / -1，让看门狗让路。
+- (void)beginHostTransformHold;
+- (void)endHostTransformHold;
 /// 桌面启动时宿主窗口在首帧之前是空的：先整层藏起来，任务登记后再由 shell 淡入。
 /// 这两条必须成对使用，避免某个应用永远不可见。
 - (BOOL)isAppearanceDeferredForView:(UIView *)view;
