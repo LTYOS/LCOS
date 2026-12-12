@@ -3,6 +3,27 @@
 #import "LCOSLogManager.h"
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
+#import <unistd.h>
+
+// 客进程里 `UIApplication.keyWindow` 不可靠：应用启动、键盘弹出、系统弹窗期间它
+// 可能是另一个窗口（真机日志里量到过 29.33 / 1.33 这种不可能的安全区）。统一从
+// 前台活跃的 UIWindowScene 取它自己的 key window；没有活跃场景时退回第一个场景。
+static UIWindow *LCOSGuestSceneKeyWindow(void) {
+    UIWindow *fallback = nil;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class]) continue;
+        UIWindowScene *windowScene = (UIWindowScene *)scene;
+        UIWindow *key = nil;
+        for (UIWindow *window in windowScene.windows) {
+            if (window.isKeyWindow) { key = window; break; }
+        }
+        if (!key) key = windowScene.windows.firstObject;
+        if (!key) continue;
+        if (scene.activationState == UISceneActivationStateForegroundActive) return key;
+        if (!fallback) fallback = key;
+    }
+    return fallback;
+}
 
 // 出场缩放的"首帧"信号。
 //
@@ -62,7 +83,7 @@ NSString *LCOSAppearanceFirstFramePath(void) {
 // 应用的根控制器建出来、根视图有尺寸，才算"这个应用开始画自己的东西"。
 // 在那之前窗口里画的是系统白底或启动图，正是白卡/闪白的来源。
 - (BOOL)rootViewIsReady {
-    UIWindow *key = UIApplication.sharedApplication.keyWindow;
+    UIWindow *key = LCOSGuestSceneKeyWindow();
     UIViewController *root = key.rootViewController;
     if (!root || !root.isViewLoaded) return NO;
     UIView *view = root.view;
@@ -152,10 +173,10 @@ CGFloat LCOSDisplayCornerRadius(void) {
     return radius;
 }
 
-void LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable bundleIdentifier) {
+void LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable guestIdentifier) {
     NSString *path = LCOSAppearanceCornerPath();
     if (!path.length) return;
-    NSString *target = bundleIdentifier.length ? bundleIdentifier : @"-";
+    NSString *target = guestIdentifier.length ? guestIdentifier : @"-";
     NSString *line = [NSString stringWithFormat:@"%@ %.2f %.6f\n", target, radius, CACurrentMediaTime()];
     [line writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL];
     CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
@@ -194,16 +215,6 @@ void LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable bundleIde
     return windows;
 }
 
-// 客进程是不是"正在屏幕上"：LiveContainer 里常驻的客进程 applicationState 并不可靠，
-// 但场景状态是准的——只有前台那个应用是 ForegroundActive。
-- (BOOL)hasForegroundActiveScene {
-    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-        if (![scene isKindOfClass:UIWindowScene.class]) continue;
-        if (scene.activationState == UISceneActivationStateForegroundActive) return YES;
-    }
-    return NO;
-}
-
 - (void)applyRadius:(CGFloat)radius {
     CGFloat value = MAX(0.0, radius);
     // 同一个值不重复写：改 UIWindow 的 masksToBounds / cornerRadius 会让那个应用
@@ -235,9 +246,10 @@ void LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable bundleIde
         }
         count += 1;
     }
-    // 判据：这条日志同时记下窗口尺寸与安全区。起播时记一次，0.4 秒后再看一次——
-    // 两行不同就说明宿主在缩放中途改过 scene settings（应用上下边被重新调整的来源）。
-    UIWindow *key = UIApplication.sharedApplication.keyWindow;
+    // 判据：这条日志同时记下窗口尺寸与安全区。起播时记一次，之后 0.1/0.2/0.4/0.8 秒
+    // 各看一次——尺寸或安全区变了就说明宿主在缩放中途改过 scene settings
+    // （应用上下边被重新调整、内容跟着重排的来源）。窗口一律取场景自己的 key window。
+    UIWindow *key = LCOSGuestSceneKeyWindow();
     if (!key) key = [self appWindows].firstObject;
     CGRect bounds = key ? key.bounds : CGRectZero;
     UIEdgeInsets insets = key ? key.safeAreaInsets : UIEdgeInsetsZero;
@@ -246,18 +258,21 @@ void LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable bundleIde
         value, (unsigned long)count, NSStringFromCGRect(bounds), NSStringFromUIEdgeInsets(insets)]];
     if (rounded) {
         __weak typeof(self) weakSelf = self;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            LCOSGuestCornerApplier *strongSelf = weakSelf;
-            if (!strongSelf || strongSelf.token != token) return;
-            UIWindow *later = UIApplication.sharedApplication.keyWindow;
-            if (!later) later = [strongSelf appWindows].firstObject;
-            if (!later) return;
-            if (CGSizeEqualToSize(later.bounds.size, bounds.size) &&
-                UIEdgeInsetsEqualToEdgeInsets(later.safeAreaInsets, insets)) return;
-            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                @"LCOS Appearance: guest window changed bounds=%@ insets=%@",
-                NSStringFromCGRect(later.bounds), NSStringFromUIEdgeInsets(later.safeAreaInsets)]];
-        });
+        for (NSNumber *delay in @[@0.10, @0.20, @0.40, @0.80]) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                LCOSGuestCornerApplier *strongSelf = weakSelf;
+                if (!strongSelf || strongSelf.token != token) return;
+                UIWindow *later = LCOSGuestSceneKeyWindow();
+                if (!later) later = [strongSelf appWindows].firstObject;
+                if (!later) return;
+                if (CGSizeEqualToSize(later.bounds.size, bounds.size) &&
+                    UIEdgeInsetsEqualToEdgeInsets(later.safeAreaInsets, insets)) return;
+                [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                    @"LCOS Appearance: guest window changed at %.2fs bounds=%@ insets=%@",
+                    delay.doubleValue, NSStringFromCGRect(later.bounds),
+                    NSStringFromUIEdgeInsets(later.safeAreaInsets)]];
+            });
+        }
     }
 }
 
@@ -270,25 +285,32 @@ void LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable bundleIde
     for (NSString *part in [text componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]) {
         if (part.length) [values addObject:part];
     }
-    // 格式：<bundleIdentifier 或 -（通配）> <radius> <stamp>
+    // 格式：<guest 标识 或 -（通配）> <radius> <stamp>
     if (values.count < 3) return;
     NSString *target = values[0];
     CGFloat radius = values[1].doubleValue;
     CFTimeInterval stamp = values[2].doubleValue;
     // 只认 3 秒内写下的值：上一次出场没收尾就崩了的话，别把旧半径带到下一次启动。
     if (stamp <= 0 || fabs(CACurrentMediaTime() - stamp) > 3.0) return;
-    // 只给"这次要打开的应用"应用：本进程就是目标（bundle 匹配），或者本进程正在前台
-    // （冷启动时宿主可能在本进程变成活跃之前就写好了值）。后台里其它在跑的应用一律
-    // 不动——否则每次出场它们都要各重渲染一遍整窗，那些全窗渲染正好压在 0.26 秒动画上。
-    // 前台判据用场景状态：LiveContainer 里常驻的客进程 applicationState 并不可靠
-    // （1.0.165 日志里 8 个客进程每次出场都记了半径，说明那条兜底从来没挡住过）。
-    // 场景状态是准的：只有真正在屏幕上的那个应用是 ForegroundActive。
-    NSString *mine = NSBundle.mainBundle.bundleIdentifier;
+    // 只给"这次要打开的应用"应用。这里不能用 bundleIdentifier：LiveContainer 的
+    // 8 个客进程跑的是同一份宿主可执行文件，bundleIdentifier 全都是宿主自己的 id，
+    // 那条判据从来没挡住过（1.0.166 日志里每次出场 8 个进程各记两条半径）。
+    // 现在按宿主写下的标识认人：
+    //   · 36 位 UUID（LCDataUUID）：客进程的 HOME 最后一段就是它；
+    //   · 纯数字：客进程 pid，用 getpid() 比。
+    NSString *mineHome = NSHomeDirectory().lastPathComponent;
     BOOL wildcard = [target isEqualToString:@"-"];
-    BOOL match = wildcard || (mine.length > 0 && [target isEqualToString:mine]);
-    if (!match && ![self hasForegroundActiveScene]) {
+    BOOL targetIsDigits = target.length > 0 &&
+        [target rangeOfCharacterFromSet:NSCharacterSet.decimalDigitCharacterSet.invertedSet].location == NSNotFound;
+    BOOL match = wildcard;
+    if (!match && targetIsDigits) {
+        match = (pid_t)target.intValue == getpid();
+    } else if (!match) {
+        match = [target isEqualToString:mineHome];
+    }
+    if (!match) {
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"LCOS Appearance: guest corner skipped bundle=%@", mine ?: @"-"]];
+            @"LCOS Appearance: guest corner skipped target=%@ mine=%@", target, mineHome ?: @"-"]];
         return;
     }
     [self applyRadius:radius];
