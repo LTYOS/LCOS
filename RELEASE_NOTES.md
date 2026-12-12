@@ -1,37 +1,33 @@
-# LCOS 1.0.168
+# LCOS 1.0.169
 
-## 出场缩放：把"有点掉帧"拆成可量的四件事，一件一件收
+## 后台卡片沿用同一套几何 + 首开即时反馈 + 挂掉的应用不再拖死桌面
 
-- **帧率只有 60、屏幕是 120Hz**：1.0.167 的 12 次出场是 `frames=14–19 / 0.263–0.279s`，
-  也就是每帧 15–19ms，0.26 秒只有 16 帧左右。现在显示链接显式申请
-  `CAFrameRateRangeMake(80, 120, 120)`，并把屏幕能力写进日志
-  （`appearance start … maxFPS=…`）；收尾那条 `task appearance animated … fps=… worst=… slow=…`
-  同时给出实测帧率、最差单帧间隔、超过 20ms 的帧数——只有它能把"系统把显示链接按在
-  60Hz"和"主线程没跟上"分开。若实测仍是 60 fps，就是宿主 Info.plist 没开
-  `CADisableMinimumFrameDurationOnPhone`，那不是 LCOS 能绕过的。
-- **60Hz 下每帧步进太大**：缓出曲线 `1-(1-t)³` 起步那几帧一帧要长 0.12 倍（卡片宽度一帧
-  跳 40–50pt），眼睛读成台阶。现在单帧进度封顶 0.055：60Hz 会自动多走几帧（约 0.33 秒），
-  120Hz 下这段封顶够不着，仍然是 0.26 秒——两种刷新率都不会"一步一顿"。
-- **起播第一帧挤了三件事**：出场交接（`hideLauncherForLaunchHandoff`）留下的布局原来会被排到
-  下一个 runloop，正好落在起播第 1–2 帧（1.0.167 日志里每次出场都有一条
-  `layout during page scale animation`）；同一帧还要起播桌面页 1.0→0.90。现在交接的布局在
-  起播前用 `layoutIfNeeded` 同步跑完，桌面页收缩挪到**第二帧**起播，任务的第一次 transform
-  提交独占第一帧。
-- **桌面页布局整页重排**：`LCOSLauncherView -viewDidLayoutSubviews` 增加了尺寸短路——
-  屏幕尺寸没变就直接返回，不再把 grid / dock 的 frame 整段重写。判据日志保留
-  （`layout during page scale animation`），真机若还出现就说明还有别处在触发重排。
-- **动画窗口里的主线程写入**：`-activateTask:` 的宿主 Dock/chrome 复查由 0.15 秒改到 0.30 秒
-  （0.15 秒正好压在缩放中间）；出场后的交付确认（`APP live …` 与 `prepareAppIndex`）从 0.15/0.60
-  秒推到动画结束后（0.40 秒起算）。
-- **删掉一段没用的代码**：`-presentTask:` 里原来有一个 0.34 秒后"补写桌面页 0.90 animated:NO"的块，
-  它检查的却是**任务**的 transform——判据写错了对象，实际每次都是把同一个 0.90 再写一遍
-  （桌面页动画本来就在 0.26 秒收在 0.90）。现在桌面页的 0.90 只由出场那条显示链接负责：
-  第二帧起播、0.26 秒收尾正好落在 0.90。
-- **客进程安全区不再只在动画里钉住**：宿主 `62 ÷ transform` 的算法在落地后（0.80 秒探针、
-  1.5 秒自愈、回桌面收缩）仍会算错并让客进程重排。现在 `settleSceneSettingsForTaskView:` 会把
-  该任务的 FBScene 登记下来，只要任务还在台上（出场动画或前台几何锁定期间），这个场景的安全区
-  一律写起播前定下的值；其它后台客进程不受影响（不会被误钉成全屏安全区）。
-  登记失败时退回"只在动画期间覆盖"的旧行为，并记
-  `guest scene pin registration failed (appearance-only cover)`。
-- **判据**：`appearance start … maxFPS=…`、`task appearance animated … fps=… worst=… slow=…`、
-  `guest scene pin registration failed …`、`layout during page scale animation …`。
+- **"有的应用从后台打开、内容跳一下"**：客进程在后台是 `440×894 / 顶部 0`（LiveContainer 的
+  `-updateWindowedFrameWithSettings:`），每次从桌面/卡片打开都要先改回 `956 / 62·34` 再排版。
+  轻的应用一帧排完看不出来，重的应用把这次重排丢进放大动画里，就是"内容跳了一下"。
+  现在进后台**不再解锁几何**：卡片就是这张全屏任务视图缩小后的样子，客进程在后台也保持
+  `956 / 62·34`，从后台打开不再有任何一次重排。解锁只留回桌面、退回原生界面两条路。
+- **宿主的"最大化 / 窗口化"两条路在锁定期间整段跳过**：只挡 scene settings 不够——容器自己
+  被 0.3 秒动画搬成 894，客进程按 956 画的画面就会被裁掉底下 62pt（"卡片变短"）。
+  `-updateMaximizedFrameWithSettings:` / `-updateWindowedFrameWithSettings:` 在几何锁定期间
+  只把容器拉回全屏，不启动宿主的搬运动画。
+- **scene settings 就地合并**：以前是"先让宿主写进去、再发第二次 update 改回来"，客进程会收到
+  两次 update，重的应用先按 894 排一遍版再改回 956。现在在同一次 update 里把尺寸与安全区覆盖回
+  锁定值，客进程只收到一次、值也没变，一次重排都不会发生（判据：
+  `geometry merged into host scene update frame=… insets=…`）。
+- **首次从桌面打开"点了有点延迟"**：这段等待是客进程冷启动 + 首帧门禁，本身去不掉，但以前
+  **整个等待期屏幕上什么都不动**（桌面页 1.0→0.90 也被推到出场第一帧）。现在手指点下应用的那一刻
+  桌面页就开始收缩，屏幕上立刻有反馈；出场那条显示链接只在页面还没收缩时补一次，不会重起动画。
+  新增判据 `deep link dispatch … tap=…ms`、`appearance start … tap=…ms`，把
+  "点 → dispatch → 宿主回调 → 首帧 → 起播"整段量出来。启动失败会顺手把桌面页还原成 100%。
+- **"有一个应用后面打不开"**：那个应用打开 1 秒后客进程自行退出，此后每次点击宿主都回
+  `deep link accepted=1` 却再也不建窗口。原因是客进程退出时我们只把任务视图摘掉，没有销毁它的
+  多任务窗口场景，宿主 SwiftUI 认为同一个 UUID 的窗口还开着，`openWindow(value: 同一 UUID)`
+  只把那个空窗口提到前面。现在客进程真的退出（`isAppRunning == NO`）时会请求销毁该窗口场景
+  （只对 application role，且排除 overlay / 桌面所在的宿主主场景），判据
+  `destroying guest window scene …` / `guest window scene destruction failed …`。
+- **顺手清掉的残留**：进后台前给 8 个任务各跑一遍 `reassertFullscreenForTaskView` 的整段删除
+  （几何锁着，宿主写不进去，只剩 8 次布局开销）；`layout during page scale animation` 判据挪到
+  尺寸短路之后，只在真的重排时记录。
+- **待真机验证**：① 从后台打开重应用不再跳；② 冷启动首开点击到出画面；③ 打开一个应用再退出、
+  立刻重新打开；④ 进后台看卡片画面是否完整（下边不再被裁）。
