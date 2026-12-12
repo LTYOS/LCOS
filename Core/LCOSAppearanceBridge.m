@@ -276,7 +276,7 @@ void LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable guestIden
     UIEdgeInsets insets = key.safeAreaInsets;
     UIEdgeInsets allInsets = key.safeAreaInsets;
     __weak typeof(self) weakSelf = self;
-    for (NSNumber *delay in @[@0.05, @0.20, @0.40, @0.80, 1.50]) {
+    for (NSNumber *delay in @[@0.05, @0.20, @0.40, @0.80, @1.50]) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             LCOSGuestCornerApplier *strongSelf = weakSelf;
             if (!strongSelf) return;
