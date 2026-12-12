@@ -242,20 +242,10 @@
         task.userInteractionEnabled = YES;
         task.alpha = 1;
     }
-    // 桌面不在前台时背景统一 90%：卡片回应用是 90→100 的放大过程，落位后（隐藏状态下）
-    // 回到 90%，下一次进后台一打开就是 90%。
-    __weak typeof(self) weakLauncherState = self;
-    __weak UIView *weakDesktopTask = task;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.34 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if (weakLauncherState.isBackgroundVisible) return;
-        // 出场还在等首帧/还没播完时不许硬写 0.90：否则桌面页会在动画中途被"啪"地压下去。
-        // 起播后它的收缩由第一帧那条 0.26 秒动画自己收尾，结束时正好 0.90。
-        if (weakLauncherState.appearanceLink || weakLauncherState.appearanceTask) return;
-        // 刚落地那一帧也不补写：动画自己已经收到 0.90，这里再写一次等于让背景又动一下。
-        UIView *live = weakDesktopTask;
-        if (live && fabs(live.transform.a - 1.0) > 0.001) return;
-        [[LCOSCore sharedInstance] setDesktopPageScale:0.90 animated:NO duration:0];
-    });
+    // 桌面页的 0.90 只由出场那条显示链接负责（第二帧起播、0.26 秒收尾正好落在 0.90）。
+    // 原来这里还挂了一个 0.34 秒后"补写 0.90 animated:NO"的块：它检查的是**任务**的
+    // transform，条件恒成立，等于在桌面动画快收尾时把动画取消、直接拍成 90%——
+    // 冷启动把起播推后时，那一下就是"桌面页噗一下掉到 90%"。已删除。
     if (appearing) {
         // 绝对兜底：正常出场 0.26 秒结束；真正起播后还有第一帧挂的 watchdog（1.2 秒）。
         // 这里只防"永远卡住"——冷启动把主线程占住时，绝不能按固定时间砍掉动画，
@@ -280,16 +270,17 @@
     [[LCOSCore sharedInstance] fadeInEdgeBarThenHold:1.5];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: task active", self.name]];
     // 交付确认：LCOS 只写过 task 自己，父链（宿主的多任务容器）从没人验证过。
-    // 延后一帧读一次真实视图状态，不对就修，并留下判据日志。
+    // 读一次真实视图状态，不对就修，并留下判据日志。出场这条路推到动画结束之后
+    // （0.40 秒）：让它和 prepareAppIndex 都别压在 0.26 秒的缩放里。
     __weak UIView *weakTask = task;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    CFTimeInterval verifyDelay = appearing ? 0.40 : 0.15;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(verifyDelay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         UIView *live = weakTask;
         if (!live) return;
         if (![[LCOSTaskRegistry shared] isTaskRunning:live]) return;
         UIView *host = live.superview;
-        // 判据：动画进行到 0.15s 时客进程 scene / 内容视图的实际尺寸。落位后都应该是
-        // 440x956；这一行里尺寸不同就说明内容在缩放中途被重排过——真机上"像又调整了一次"
-        // 就是它，下一份日志能直接分辨（不改任何行为）。
+        // 判据：落位之后客进程 scene / 内容视图的实际尺寸。350x872、440x894 这类值
+        // 说明内容又被宿主按窗口化几何重排过（"像又调整了一次"就是它）。
         NSString *sceneSizes = @"scene=nil content=nil";
         @try {
             id controller = [[LCOSTaskRegistry shared] controllerForTask:live];
@@ -340,7 +331,6 @@
     if (!task || !task.superview) return;
     [self stopAppearanceZoom];
     self.appearanceTask = task;
-    self.appearanceBackdropHost = task.superview;
     self.appearanceFromCenter = center;
     self.appearanceFromScale = MAX(0.02, scale);
     // 圆角直接用屏幕物理圆角，整段缩放一个像素都不改：图层半径是常量，屏幕上
@@ -432,6 +422,14 @@
     // 桌面留在任务层之下（结构式层级，alpha 仍是 1）：出场整段要能看见桌面页
     // 跟着 1.0→0.90 缩小，才有"从图标位置长出来"的参照。
     [[LCOSCore sharedInstance] hideLauncherForLaunchHandoff];
+    // 把这次交接引起的布局在起播前跑完：它原来会被排到下一个 runloop，
+    // 正好落在起播第 1–2 帧（167 日志里每次出场都有一条
+    // "layout during page scale animation"）。现在先同步排完再开显示链接。
+    LCOSLauncherView *handoffLauncher = [LCOSCore sharedInstance].launcherView;
+    if (handoffLauncher && handoffLauncher.isViewLoaded) {
+        UIView *desktop = handoffLauncher.view;
+        [UIView performWithoutAnimation:^{ [desktop layoutIfNeeded]; }];
+    }
     // 这里不再垫模糊层。以前一上来就把整屏换成模糊，第一帧那条桌面页缩放
     // 播在模糊层下面，用户看到的是"先变模糊再缩放"：既看不到桌面页缩放，
     // 也看不出卡片是从图标位置出来的。
@@ -447,11 +445,21 @@
     [self stopAppearanceZoom];
     CADisplayLink *link = [CADisplayLink displayLinkWithTarget:self selector:@selector(appearanceTick:)];
     [link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+    // 120Hz 屏上系统默认把显示链接按在 60Hz（要宿主 Info.plist 开
+    // CADisableMinimumFrameDurationOnPhone 才能往上走）。这里显式申请上限，
+    // 并把屏幕能力写进判据：收尾日志里的 fps 如果还是 60，就是宿主那边的开关。
+    if (@available(iOS 15.0, *)) {
+        link.preferredFrameRateRange = CAFrameRateRangeMake(80.0, 120.0, 120.0);
+    }
     self.appearanceLink = link;
+    self.appearanceWorstGap = 0;
+    self.appearanceSlowFrames = 0;
+    self.appearanceLastEased = 0;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"%@: appearance start from=%@ scale=%.3f radius0=%.1f contentReady=%d fast=%d", self.name,
+        @"%@: appearance start from=%@ scale=%.3f radius0=%.1f contentReady=%d fast=%d maxFPS=%ld", self.name,
         NSStringFromCGPoint(self.appearanceFromCenter), self.appearanceFromScale,
-        self.appearanceFromRadius, contentReady ? 1 : 0, self.appearanceFastFallback ? 1 : 0]];
+        self.appearanceFromRadius, contentReady ? 1 : 0, self.appearanceFastFallback ? 1 : 0,
+        (long)UIScreen.mainScreen.maximumFramesPerSecond]];
 }
 
 - (void)appearanceTick:(CADisplayLink *)link {
@@ -477,18 +485,20 @@
     CFTimeInterval now = CACurrentMediaTime();
     if (self.appearanceStartTime <= 0) {
         // 第一帧：到这里主线程才空出来——冷启动建窗口、拉客进程、宿主布局都在这之前。
-        // 现在才开始计时，保证整段动画一定能被看见；桌面页收缩也放在这一帧起播，
-        // 图标和放大起点始终对齐。
+        // 现在才开始计时，保证整段动画一定能被看见。桌面页收缩挪到第二帧，
+        // 不和任务 transform 的第一次提交挤在同一帧上。
         self.appearanceStartTime = now;
         self.appearanceLastTick = now;
         self.appearanceElapsed = 0;
-        [[LCOSCore sharedInstance] setDesktopPageScale:0.90 animated:YES duration:kDuration];
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
             @"%@: appearance first tick", self.name]];
         [self armAppearanceWatchdogForTask:task];
     } else {
         CFTimeInterval gap = now - self.appearanceLastTick;
         self.appearanceLastTick = now;
+        // 帧间隔判据：最差值 + 丢帧数（60Hz 下正常间隔 16.7ms，>20ms 就是丢了至少一帧）。
+        if (gap > self.appearanceWorstGap) self.appearanceWorstGap = gap;
+        if (gap > 0.020) self.appearanceSlowFrames += 1;
         // 单帧最多推进 50ms：主线程被占住时动画放慢播放，而不是跳过一大段
         // （按真实间隔直接算，卡 0.5 秒就等于一次性跳到终点）。
         CFTimeInterval step = gap;
@@ -499,6 +509,10 @@
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
                 @"%@: appearance hitch %.3fs (timeline held)", self.name, gap]];
         }
+        // 第二帧：任务已经提交过一帧，这时再起播桌面页 1.0→0.90。
+        if (self.appearanceTickCount == 1) {
+            [[LCOSCore sharedInstance] setDesktopPageScale:0.90 animated:YES duration:kDuration];
+        }
     }
     // 等不到首帧的兜底走短版：它只是"应用淡入"，不需要 0.26 秒的放大行程。
     CFTimeInterval duration = self.appearanceFastFallback ? kFastDuration : kDuration;
@@ -507,6 +521,14 @@
     if (t > 1) t = 1;
     // ease out：起步快、落位慢，和 iOS 的图标放大一致。
     CGFloat e = 1.0 - pow(1.0 - t, 3.0);
+    if (e < self.appearanceLastEased) e = self.appearanceLastEased;
+    // 单帧步进封顶：60Hz 下 0.26 秒只有 16 帧，缓出曲线起步那几帧一帧要长 0.12
+    // 倍，眼睛读成"台阶"。压到每帧 0.055 后，60Hz 会自动多走几帧（≈0.33 秒），
+    // 120Hz 下这段封顶够不着，仍然是 0.26 秒——两种刷新率都顺。
+    if (!self.appearanceFastFallback && e - self.appearanceLastEased > 0.055) {
+        e = self.appearanceLastEased + 0.055;
+    }
+    self.appearanceLastEased = e;
     CGFloat scale = self.appearanceFromScale + (1.0 - self.appearanceFromScale) * e;
     task.transform = CGAffineTransformMakeScale(scale, scale);
     task.center = CGPointMake(self.appearanceFromCenter.x + (self.appearanceToCenter.x - self.appearanceFromCenter.x) * e,
@@ -523,7 +545,7 @@
     // 圆角在起播前就定好了（见 -poseAppearanceForTask:），动画里一个像素都不改：
     // 半径不变、卡片只是整体放大；屏幕上的可见半径随比例长到屏幕圆角就正好落地。
     self.appearanceTickCount += 1;
-    if (t >= 1) [self finishAppearanceZoomWithReason:@"complete"];
+    if (e >= 0.999) [self finishAppearanceZoomWithReason:@"complete"];
 }
 
 - (void)stopAppearanceZoom {
@@ -531,14 +553,9 @@
     self.appearanceLink = nil;
 }
 
-- (void)finishAppearanceZoom {
-    [self finishAppearanceZoomWithReason:@"unspecified"];
-}
-
 - (void)finishAppearanceZoomWithReason:(NSString *)reason {
     self.appearanceFinishReason = reason ?: @"unspecified";
     UIView *task = self.appearanceTask;
-    UIView *host = self.appearanceBackdropHost;
     CFTimeInterval started = self.appearanceStartTime;
     NSUInteger frames = self.appearanceTickCount;
     // 收尾前先把遮罩状态记下来：mask=0 说明中途被谁关掉过（要去挡）。
@@ -547,7 +564,6 @@
     CGFloat endRadius = task.layer.cornerRadius;
     [self stopAppearanceZoom];
     self.appearanceTask = nil;
-    self.appearanceBackdropHost = nil;
     self.appearanceStartTime = 0;
     self.appearanceLastTick = 0;
     self.appearanceElapsed = 0;
@@ -557,7 +573,6 @@
     self.appearanceGuestIdentifier = nil;
     LCOSVirtualWindowCoordinator *coordinator = [LCOSVirtualWindowCoordinator shared];
     coordinator.appearanceZoomActive = NO;
-    if (host) [LCOSBackgroundView removeBackdropFromHost:host];
     // 落地不再改客进程的圆角：屏幕上看到的 R × scale 在最后一帧正好等于屏幕圆角，
     // 这一帧再改写只会让四个角"跳"一下。客进程自己的 1.5 秒自愈会在全屏状态下
     // 把它清回 0，那时已经是全屏，看不出差别。
@@ -578,11 +593,13 @@
     // 动画期间宿主的重排也被挡住了。这里再落一遍，就是"落地后又缩一次"的第二次运动。
     // 真正需要重排的时机交给下一次进后台 / 回桌面（那两条路本来就会 reassert）。
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"%@: task appearance animated scale=%.3f frame=%@ frames=%lu duration=%.3fs mask=%d radius0=%.1f endRadius=%.1f corner=guest reason=%@", self.name,
+        @"%@: task appearance animated scale=%.3f frame=%@ frames=%lu duration=%.3fs mask=%d radius0=%.1f endRadius=%.1f corner=guest reason=%@ fps=%.1f worst=%.3fs slow=%lu", self.name,
         task.transform.a, NSStringFromCGRect(task.frame), (unsigned long)frames,
         started > 0 ? (CACurrentMediaTime() - started) : 0.0,
         hadMask ? 1 : 0, self.appearanceFromRadius, endRadius,
-        self.appearanceFinishReason ?: @"unspecified"]];
+        self.appearanceFinishReason ?: @"unspecified",
+        (started > 0 && frames > 0) ? (double)frames / (CACurrentMediaTime() - started) : 0.0,
+        self.appearanceWorstGap, (unsigned long)self.appearanceSlowFrames]];
     self.appearanceFinishReason = nil;
 }
 
