@@ -22,7 +22,7 @@ static UIColor *LCOSCurtainAverageColor(UIImage *image) {
     unsigned char pixel[4] = {30, 30, 32, 255};
     CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
     if (space) {
-        CGContextRef context = CGBitmapContextCreate(pixel, 1, 1, 8, 4, space, kCGImageAlphaPremultipliedLast);
+        CGContextRef context = CGBitmapContextCreate(pixel, 1, 1, 8, 4, space, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
         if (context) {
             CGContextSetInterpolationQuality(context, kCGInterpolationMedium);
             CGContextDrawImage(context, CGRectMake(0, 0, 1, 1), cgImage);
