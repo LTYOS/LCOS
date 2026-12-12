@@ -107,12 +107,17 @@
 @property (nonatomic, assign) BOOL appearanceCurtainRevealed;
 /// 占位卡盖着的那个任务（任务退出时用它决定要不要撤卡）。
 @property (nonatomic, weak) UIView *appearanceCurtainTask;
+/// 点击那一刻占位卡已经走过的缓出进度（0–1）。显示链接第一帧把它 seed 进时间轴，
+/// 冷启动的放大就能从"点击后 175ms 该在的位置"无缝接上，不会重新起一次动画。
+@property (nonatomic, assign) CGFloat appearanceSeedEased;
 - (void)poseAppearanceForTask:(UIView *)task fromCenter:(CGPoint)center scale:(CGFloat)scale radius:(CGFloat)radius;
 - (void)awaitAppearanceFirstFrameForTask:(UIView *)task;
 /// 占位卡这条路：等真画面（首帧戳）到了再交叉淡入，兜底 2 秒。
 - (void)awaitAppearanceContentForTask:(UIView *)task;
 /// 按图标建占位卡，挂在任务同一父视图、任务的上一层，几何先对齐任务起播态。
 - (void)attachAppearanceCurtainForTask:(UIView *)task model:(LCOSAppModel *)model;
+/// 接管点击那一刻起播的占位卡：动画从它的进度接着走（overlay 里的卡由 tick 接过来）。
+- (void)adoptAppearanceCurtain:(LCOSLaunchCurtain *)curtain forTask:(UIView *)task progress:(CGFloat)progress;
 /// 首帧到：任务露出来，占位卡 0.12 秒淡出后移除。
 - (void)revealAppearanceContentForTask:(UIView *)task;
 /// 立刻撤掉占位卡（每一段新出场、回桌面、进后台、动画异常收尾都要调）。

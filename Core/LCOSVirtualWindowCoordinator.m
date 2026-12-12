@@ -4,6 +4,7 @@
 #import "LCOSTaskRegistry.h"
 #import "LCOSCore+Private.h"
 #import "LCOSLogManager.h"
+#import "LCOSAppearanceBridge.h"
 #import <objc/runtime.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/message.h>
@@ -17,6 +18,14 @@
 @property (nonatomic, strong) NSHashTable<UIViewController *> *layoutSettledWindows;
 @property (nonatomic, strong) NSHashTable<UIViewController *> *loggedWindows;
 @property (nonatomic, strong) NSHashTable<UIView *> *configuredTasks;
+/// 后台卡片在动：卡片就是活任务视图，它们的 transform 由舞台自己写，看门狗必须让路。
+@property (nonatomic, assign) BOOL switcherActive;
+/// 我们自己的收尾动画（回桌面缩进图标）期间 +1：看门狗也要让路。
+@property (nonatomic, assign) NSInteger hostTransformHold;
+/// 原生回弹看门狗。宿主 bringMultitaskViewToFront 对"已经在跑的应用"会先缩到
+/// bringToFrontScale 再弹回（Swift private func，swizzle 不到），这里只做善后：
+/// 发现登记过的任务视图被缩放就直接归位。
+@property (nonatomic, strong) NSTimer *hostTransformTimer;
 /// 首帧前被整层藏起来的、由桌面启动的任务视图（等任务登记后由 shell 淡入）。
 @property (nonatomic, strong) NSHashTable<UIView *> *deferredAppearanceTasks;
 @property (nonatomic, assign) BOOL savedHostCollapseValid;
@@ -49,6 +58,11 @@
 - (BOOL)isGeometryLockedForController:(UIViewController *)controller;
 - (void)lockGeometryForTaskView:(UIView *)view;
 - (void)reassertLockedGeometryForController:(UIViewController *)controller;
+- (void)beginHostTransformHold;
+- (void)endHostTransformHold;
+- (void)setSwitcherActive:(BOOL)active;
+- (void)refreshHostTransformWatchdog;
+- (void)hostTransformWatchdogTick:(NSTimer *)timer;
 - (void)reapplyLockedSettingsForSceneController:(UIViewController *)scene;
 - (void)installSceneSafeAreaHooksIfPossible;
 - (void)setHostChromeSuppressed:(BOOL)suppressed controller:(UIViewController *)controller;
@@ -1119,6 +1133,32 @@ static void LCOSAppSceneUpdateSettings(id self, SEL _cmd, id block) {
     if (orig_appSceneUpdateSettings) orig_appSceneUpdateSettings(self, _cmd, block);
 }
 
+// 读一次客进程场景当前的 settings，判断"写进去会不会真的改变什么"。
+// 读不到一律当作"不一样"（宁可多写一次，也不能漏掉真正需要的校正）。
+- (BOOL)sceneSettingsAlreadyMatch:(UIViewController *)scene frame:(CGRect)frame insets:(UIEdgeInsets)insets {
+    if (![scene isKindOfClass:UIViewController.class]) return NO;
+    id presenter = nil;
+    @try { presenter = [scene valueForKey:@"presenter"]; } @catch (NSException *exception) { return NO; }
+    id fbScene = nil;
+    @try { fbScene = [presenter valueForKey:@"scene"]; } @catch (NSException *exception) { return NO; }
+    id settings = nil;
+    @try { settings = [fbScene valueForKey:@"settings"]; } @catch (NSException *exception) { return NO; }
+    if (!settings) return NO;
+    SEL frameSel = NSSelectorFromString(@"frame");
+    SEL peripherySel = NSSelectorFromString(@"peripheryInsets");
+    if (![settings respondsToSelector:frameSel] || ![settings respondsToSelector:peripherySel]) return NO;
+    CGRect currentFrame = ((CGRect (*)(id, SEL))objc_msgSend)(settings, frameSel);
+    UIEdgeInsets currentInsets = ((UIEdgeInsets (*)(id, SEL))objc_msgSend)(settings, peripherySel);
+    if (!CGRectEqualToRect(currentFrame, frame)) return NO;
+    if (!UIEdgeInsetsEqualToEdgeInsets(currentInsets, insets)) return NO;
+    SEL safeAreaSel = NSSelectorFromString(@"safeAreaInsetsPortrait");
+    if ([settings respondsToSelector:safeAreaSel]) {
+        UIEdgeInsets currentSafe = ((UIEdgeInsets (*)(id, SEL))objc_msgSend)(settings, safeAreaSel);
+        if (!UIEdgeInsetsEqualToEdgeInsets(currentSafe, insets)) return NO;
+    }
+    return YES;
+}
+
 // 用锁定值再写一次 scene settings。直接调原始实现，绕开上面那条 swizzle。
 - (void)reapplyLockedSettingsForSceneController:(UIViewController *)scene {
     if (![scene isKindOfClass:UIViewController.class]) return;
@@ -1130,6 +1170,17 @@ static void LCOSAppSceneUpdateSettings(id self, SEL _cmd, id block) {
     if (!orig_appSceneUpdateSettings) return;
     CGRect frame = frameValue.CGRectValue;
     UIEdgeInsets insets = insetsValue.UIEdgeInsetsValue;
+    // 值没变就别再推一次 update：宿主在 0.30/0.60 秒各有一次 chrome 复查，每次都写一遍
+    // settings，客进程就得为一次"什么都没变"的更新跑一遍。值相同直接跳过，只记一条判据。
+    if ([self sceneSettingsAlreadyMatch:scene frame:frame insets:insets]) {
+        static CFTimeInterval lastNoopLog = 0;
+        CFTimeInterval now = CACurrentMediaTime();
+        if (now - lastNoopLog > 5.0) {
+            lastNoopLog = now;
+            [[LCOSLogManager sharedManager] forceLog:@"LCOS Window: geometry settled noop"];
+        }
+        return;
+    }
     SEL update = NSSelectorFromString(@"updateSettingsWithBlock:");
     void (^apply)(id) = ^(id settings) {
         @try {
@@ -1233,6 +1284,7 @@ static void LCOSFBSceneUpdate(id self, SEL _cmd, id block) {
     if (![view isKindOfClass:UIView.class] || ![controller isKindOfClass:UIViewController.class]) return NO;
     @try {
         if (![self.configuredTasks containsObject:view]) [self.configuredTasks addObject:view];
+        [self refreshHostTransformWatchdog];
         self.LCOSForeground = YES;
         // 无论从桌面还是原生列表启动，多任务窗口都由 LCOS 全屏接管:宿主 Dock 必须收起，
         // 否则它的悬浮条和上滑手势会盖在应用上、跟右边缘导航条抢触摸。
@@ -1281,8 +1333,15 @@ static void LCOSFBSceneUpdate(id self, SEL _cmd, id block) {
     if (view) {
         UIViewController *controller = [self controllerForTaskView:view];
         BOOL wasLocked = controller && [self isGeometryLockedForController:controller];
+        // 圆角从 v1.0.171 起是常驻的（见 LCOSAppearanceBridge）：任务真退出时清回 0，
+        // 让这个应用回到原始的方角窗口。客进程可能已经在退出，拿不到就算了。
+        NSInteger guestPID = [self guestPIDForTaskView:view];
+        if (guestPID > 0) {
+            LCOSHostSetGuestCornerRadius(0.0, [NSString stringWithFormat:@"%ld", (long)guestPID]);
+        }
         [self unlockGeometryForTaskView:view];
         [self.configuredTasks removeObject:view];
+        [self refreshHostTransformWatchdog];
         if (wasLocked) {
             [[LCOSLogManager sharedManager] forceLog:@"LCOS Window: geometry unlocked reason=task-exit"];
         }
@@ -1290,11 +1349,64 @@ static void LCOSFBSceneUpdate(id self, SEL _cmd, id block) {
     [self restoreHostChromeIfNoLCOSTaskRemains];
 }
 
+#pragma mark - 原生回弹看门狗
+
+- (void)beginHostTransformHold { self.hostTransformHold += 1; }
+- (void)endHostTransformHold { if (self.hostTransformHold > 0) self.hostTransformHold -= 1; }
+
+- (void)setSwitcherActive:(BOOL)active {
+    _switcherActive = active;
+    [self refreshHostTransformWatchdog];
+}
+
+// 看门狗只在"LCOS 的桌面/后台都不在台上、也没有我们的出场动画"时运行：
+// 那种状态下登记过的任务视图本来就该是 identity，任何非 identity 的缩放都是宿主的回弹。
+- (void)refreshHostTransformWatchdog {
+    BOOL needed = (self.configuredTasks.count > 0);
+    if (needed && !self.hostTransformTimer) {
+        self.hostTransformTimer = [NSTimer scheduledTimerWithTimeInterval:0.05
+                                                                  target:self
+                                                                selector:@selector(hostTransformWatchdogTick:)
+                                                                userInfo:nil
+                                                                 repeats:YES];
+        self.hostTransformTimer.tolerance = 0.02;
+    } else if (!needed && self.hostTransformTimer) {
+        [self.hostTransformTimer invalidate];
+        self.hostTransformTimer = nil;
+    }
+}
+
+- (void)hostTransformWatchdogTick:(NSTimer *)timer {
+    if (self.appearanceZoomActive || self.switcherActive || self.hostTransformHold > 0) return;
+    if ([LCOSCore sharedInstance].isLauncherVisible) return;
+    static CFTimeInterval lastCancelLog = 0;
+    for (UIView *view in self.configuredTasks.allObjects) {
+        if (![view isKindOfClass:UIView.class] || !view.window) continue;
+        CGAffineTransform transform = view.transform;
+        if (CGAffineTransformIsIdentity(transform)) continue;
+        if (fabs(transform.a - transform.d) > 0.001) continue;   // 非等比缩放不是回弹
+        if (transform.a > 0.999) continue;
+        [view.layer removeAllAnimations];
+        [UIView performWithoutAnimation:^{ view.transform = CGAffineTransformIdentity; }];
+        CFTimeInterval now = CACurrentMediaTime();
+        if (now - lastCancelLog > 2.0) {
+            lastCancelLog = now;
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"LCOS Window: host transform cancelled scale=%.3f (native bounce)", transform.a]];
+        }
+    }
+}
+
+// 只在真有可能回弹的时候开表：任务登记/激活、退回原生界面。
+// （configuredTasks 是弱表，任务退出后数量归零会自动停。）
+
 // 唯一一处"整批解锁"：LCOS 把画面交回 LiveContainer 原生界面（桌面被拆掉）。
 // 回桌面**不再**走这里——任务只是被藏起来，客进程必须留在 956 / 62·34，
 // 否则下次打开又要按窗口化几何重排一次（真机的"内容跳一下"）。
 - (void)leaveLCOSForeground {
     self.LCOSForeground = NO;
+    // 退回 LiveContainer 原生界面：所有常驻圆角一起清掉（通配），原生界面里不该有圆角窗口。
+    LCOSHostSetGuestCornerRadius(0.0, nil);
     BOOL hadLocks = self.geometryLockedWindows.count > 0;
     [self unlockAllGeometry];
     [self setHostChromeSuppressed:NO controller:nil];

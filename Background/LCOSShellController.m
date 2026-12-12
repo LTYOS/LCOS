@@ -241,7 +241,15 @@
             // （真机的"点了有延迟"）。现在先挂一张应用自己的启动图（占位卡），
             // 点击当下就用它走完 0.26 秒行程，首帧到了再交叉淡入真画面；2 秒等不到就撤掉。
             // 只做"从图标长出来"这条路：原生列表启动的出场归宿主自己的 animateViewAppearance。
-            [self attachAppearanceCurtainForTask:task model:launchModel];
+            // 点击那一刻已经起播的那张卡（应用启动图）先接管：动画从它当前进度接着走，
+            // 宿主建场景那 175ms 也就被填上了。拿不到（超时撤了）才现建一张。
+            CGFloat curtainProgress = 0;
+            LCOSLaunchCurtain *tapCurtain = [LCOSLaunchCoordinator takeLaunchCurtainWithProgress:&curtainProgress];
+            if (tapCurtain) {
+                [self adoptAppearanceCurtain:tapCurtain forTask:task progress:curtainProgress];
+            } else {
+                [self attachAppearanceCurtainForTask:task model:launchModel];
+            }
             [self beginAppearancePresentationForTask:task contentReady:YES];
             [self awaitAppearanceContentForTask:task];
         } else if (deferred) {
@@ -396,7 +404,8 @@
     if (!task) return;
     UIView *host = task.superview;
     if (!host) return;
-    LCOSLaunchCurtain *curtain = [LCOSLaunchCurtain curtainWithIcon:model.icon];
+    LCOSLaunchCurtain *curtain = [LCOSLaunchCurtain curtainWithIcon:model.icon
+                                                       launchImage:[model cachedLaunchImage]];
     curtain.frame = host.bounds;
     curtain.transform = task.transform;
     curtain.center = task.center;
@@ -410,6 +419,20 @@
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"%@: appearance curtain up icon=%d scale=%.3f", self.name,
         model.icon ? 1 : 0, self.appearanceFromScale]];
+}
+
+// 接管点击那一刻起播的占位卡：它已经在 overlay 里放大到一半，显示链接从它的进度接着走。
+// 卡的几何由 -appearanceTick: 每帧抄任务的值，所以第一帧就会跟任务对齐。
+- (void)adoptAppearanceCurtain:(LCOSLaunchCurtain *)curtain forTask:(UIView *)task progress:(CGFloat)progress {
+    [self removeAppearanceCurtain];
+    if (!curtain || !task) return;
+    self.appearanceCurtainView = curtain;
+    self.appearanceCurtainTask = task;
+    self.appearanceCurtainShownAt = CACurrentMediaTime();
+    self.appearanceCurtainRevealed = NO;
+    self.appearanceSeedEased = MAX(0.0, MIN(0.999, progress));
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"%@: appearance curtain adopted progress=%.3f", self.name, progress]];
 }
 
 // 首帧到了：真画面露出来，占位卡 0.12 秒淡出。两者此刻同尺寸、同位、同圆角，
@@ -485,14 +508,14 @@
         }
         return;
     }
-    CFTimeInterval stamp = LCOSHostAppearanceFirstFrameStamp();
+    // 等待期间直读文件：缓存版有 50ms 命中窗口，等于每次冷启动白等最多 50ms。
+    CFTimeInterval stamp = LCOSHostAppearanceFirstFrameStampFresh();
     BOOL ready = (stamp > 0) && (now - stamp < 3.0);
     if (!ready && now < deadline) {
         __weak typeof(self) weakSelf = self;
         __weak UIView *weakTask = task;
-        // 16ms 一问（原来是 50ms）：首帧戳一到就起播，最多省下 0.25 秒的干等，
-        // 又不牺牲"一定要等到画面"这条门禁。
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.016 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        // 8ms 一问：戳一到就接上真画面。
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.008 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             [weakSelf pollAppearanceFirstFrameForTask:weakTask deadline:deadline polls:polls + 1];
         });
         return;
@@ -602,6 +625,14 @@
         self.appearanceStartTime = now;
         self.appearanceLastTick = now;
         self.appearanceElapsed = 0;
+        // 从点击那张卡接管过来的进度：把时间轴直接摆到同一位置，缩放与位置一帧不差。
+        if (self.appearanceSeedEased > 0.001) {
+            CGFloat seedEased = MIN(0.999, self.appearanceSeedEased);
+            CGFloat seedT = 1.0 - pow(1.0 - seedEased, 1.0 / 3.0);
+            self.appearanceElapsed = seedT * kDuration;
+            self.appearanceLastEased = seedEased;
+            self.appearanceSeedEased = 0;
+        }
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
             @"%@: appearance first tick", self.name]];
         [self armAppearanceWatchdogForTask:task];
@@ -949,6 +980,8 @@
         [[LCOSCore sharedInstance] setDesktopPageScale:0.90 animated:YES duration:0.30];
     }
     self.isBackgroundVisible = YES;
+    // 卡片就是活任务视图（舞台每帧在写它们的 transform），"原生回弹看门狗"必须让路。
+    [[LCOSVirtualWindowCoordinator shared] setSwitcherActive:YES];
     // 条要跟着卡片缩进卡片位再淡出：这段里边缘刷新别提前把它按成 0。
     [LCOSCore sharedInstance].edgeBarRetractPending = YES;
     // 桌面进入后台时 activeTask 还留着"上次返回桌面"的那一个，它并不在舞台上；
@@ -1113,6 +1146,7 @@
 
 - (void)finishHideBackground {
     if (!self.isBackgroundVisible) return;
+    [[LCOSVirtualWindowCoordinator shared] setSwitcherActive:NO];
     LCOSBackgroundView *switcher = self.switcher;
     // 收尾兜底：桌面落回 100%，避免任何中断把它停在 90%。
     [[LCOSCore sharedInstance] setDesktopPageScale:1.0 animated:NO duration:0];

@@ -15,6 +15,7 @@
 #import "LCOSTaskRegistry.h"
 #import "LCOSLayout.h"
 #import "LCOSBackgroundView.h"
+#import "LCOSVirtualWindowCoordinator.h"
 #import <QuartzCore/QuartzCore.h>
 #import <math.h>
 
@@ -373,6 +374,8 @@
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
             @"LCOSShell: home shrink icon=%@ scale=%.3f", NSStringFromCGRect(homeIcon), homeIconScale]];
         self.activeTask.layer.masksToBounds = YES;
+        // 这段是我们自己在缩任务视图：原生回弹看门狗必须让路，收尾时再放开。
+        [[LCOSVirtualWindowCoordinator shared] beginHostTransformHold];
         [UIView animateWithDuration:0.24 delay:0 options:UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionBeginFromCurrentState animations:^{
             self.activeTask.transform = CGAffineTransformMakeScale(homeIconScale, homeIconScale);
             self.activeTask.center = CGPointMake(CGRectGetMidX(homeIcon), CGRectGetMidY(homeIcon));
@@ -381,11 +384,13 @@
             self.navigationBar.alpha = 0;
             [LCOSBackgroundView setBackdropAlpha:0 inHost:backdropHost duration:0];
         } completion:^(BOOL finished) {
+            [[LCOSVirtualWindowCoordinator shared] endHostTransformHold];
             [self clearEdgeBackdrop];
             [self returnHome];
         }];
         return;
     }
+    [[LCOSVirtualWindowCoordinator shared] beginHostTransformHold];
     [UIView animateWithDuration:0.24 delay:0 options:UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionBeginFromCurrentState animations:^{
         self.activeTask.transform = CGAffineTransformMakeScale(currentScale * 0.86, currentScale * 0.86);
         self.activeTask.alpha = 0;
@@ -393,6 +398,7 @@
         // 背景和应用同一段淡出，露出的是已经长回 100% 的桌面。
         [LCOSBackgroundView setBackdropAlpha:0 inHost:backdropHost duration:0];
     } completion:^(BOOL finished) {
+        [[LCOSVirtualWindowCoordinator shared] endHostTransformHold];
         [self clearEdgeBackdrop];
         [self returnHome];
     }];
