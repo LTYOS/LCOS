@@ -39,6 +39,13 @@
 @property (nonatomic, assign) CFTimeInterval lastGeometryCorrectionLog;
 - (UIViewController *)controllerForTaskView:(UIView *)view;
 - (id)guestSceneForController:(UIViewController *)controller;
+/// 取锁定值（几何锁定期间有效）。调用方用它把宿主这一次 settings 写入就地合并回去。
+- (BOOL)lockedGeometryForController:(UIViewController *)controller
+                              frame:(CGRect *)outFrame
+                             insets:(UIEdgeInsets *)outInsets;
+/// 客进程真的退出后销毁它的多任务窗口场景：只移掉视图的话，宿主 SwiftUI 的
+/// openWindow(value: 同一个 UUID) 会以为窗口还在，之后这个应用就再也打不开。
+- (void)destroyGuestWindowSceneForController:(UIViewController *)controller view:(UIView *)view;
 - (BOOL)isGeometryLockedForController:(UIViewController *)controller;
 - (void)lockGeometryForTaskView:(UIView *)view;
 - (void)reassertLockedGeometryForController:(UIViewController *)controller;
@@ -66,6 +73,8 @@ static void (*orig_windowDidLayoutSubviews)(id, SEL);
 static void (*orig_setUpAppPresenter)(id, SEL);
 static void (*orig_appSceneVCAppDidExit)(id, SEL, id);
 static void (*orig_appSceneUpdateSettings)(id, SEL, id);
+static void (*orig_updateMaximizedFrame)(id, SEL, id);
+static void (*orig_updateWindowedFrame)(id, SEL, id);
 // LiveContainer 的 UIKitFixesInit 把 FBScene 的 -_performUpdateWithoutActivation: 换成了
 // 它自己的 -hook__performUpdateWithoutActivation:：后者会用
 // "superview.safeAreaInsets ÷ 场景视图的 transform" 去写客进程安全区。
@@ -89,6 +98,11 @@ static void LCOSSetUpAppPresenter(id self, SEL _cmd);
 static void LCOSAppSceneVCAppDidExit(id self, SEL _cmd, id scene);
 static void LCOSAppSceneUpdateSettings(id self, SEL _cmd, id block);
 static void LCOSFBSceneUpdate(id self, SEL _cmd, id block);
+// 宿主把装饰视图在"最大化 956"和"窗口化 894"之间搬的那两条路。几何锁定期间整段跳过：
+// 只挡 scene settings 是不够的——容器自己缩成 894，客进程按 956 画出来的内容会被裁掉 62pt，
+// 卡片下面就是空的（"卡片有时变短"）。
+static void LCOSUpdateMaximizedFrame(id self, SEL _cmd, id settings);
+static void LCOSUpdateWindowedFrame(id self, SEL _cmd, id settings);
 
 
 // 宿主的 hideDock / toggleDockCollapse 都把真正的动画丢到下一个主队列 tick 才执行，
@@ -238,6 +252,12 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
         // 客进程的布局尺寸与安全区都走 scene settings：出场期间必须挡住宿主的改写。
         LCOSReplaceInstanceMethod(sceneClass, NSSelectorFromString(@"updateSettingsWithBlock:"),
             (IMP)LCOSAppSceneUpdateSettings, (void **)&orig_appSceneUpdateSettings);
+        // 几何锁定期间宿主的"最大化 / 窗口化"两条路整段跳过：它们会用 0.3 秒动画把
+        // 容器搬到 894，客进程按 956 画的画面就被裁掉底下 62pt（卡片"变短"）。
+        LCOSReplaceInstanceMethod(windowClass, NSSelectorFromString(@"updateMaximizedFrameWithSettings:"),
+            (IMP)LCOSUpdateMaximizedFrame, (void **)&orig_updateMaximizedFrame);
+        LCOSReplaceInstanceMethod(windowClass, NSSelectorFromString(@"updateWindowedFrameWithSettings:"),
+            (IMP)LCOSUpdateWindowedFrame, (void **)&orig_updateWindowedFrame);
     }
     if (!required) {
         if (self.windowHookAttempts >= 40) {
@@ -585,6 +605,18 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
     return controller && [self.geometryLockedWindows containsObject:controller];
 }
 
+- (BOOL)lockedGeometryForController:(UIViewController *)controller
+                              frame:(CGRect *)outFrame
+                             insets:(UIEdgeInsets *)outInsets {
+    if (![self isGeometryLockedForController:controller]) return NO;
+    NSValue *frameValue = [self.lockedFrames objectForKey:controller];
+    NSValue *insetsValue = [self.lockedInsets objectForKey:controller];
+    if (!frameValue || !insetsValue) return NO;
+    if (outFrame) *outFrame = frameValue.CGRectValue;
+    if (outInsets) *outInsets = insetsValue.UIEdgeInsetsValue;
+    return YES;
+}
+
 - (void)lockGeometryForTaskView:(UIView *)view {
     UIViewController *controller = [self controllerForTaskView:view];
     if (!controller) return;
@@ -630,6 +662,40 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
     id guestScene = nil;
     @try { guestScene = [presenter valueForKey:@"scene"]; } @catch (NSException *exception) { return nil; }
     return guestScene ?: nil;
+}
+
+- (void)destroyGuestWindowSceneForController:(UIViewController *)controller view:(UIView *)view {
+    UIWindow *window = view.window ?: controller.view.window;
+    UIWindowScene *scene = window.windowScene;
+    if (!scene) return;
+    if (![scene.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) return;
+    // 绝不销毁 LCOS 自己所在的场景：overlay 与桌面都在宿主主场景里。
+    UIWindow *overlay = [LCOSCore sharedInstance].overlayWindow;
+    if (overlay && overlay.windowScene == scene) return;
+    LCOSLauncherView *launcher = [LCOSCore sharedInstance].launcherView;
+    if (launcher && launcher.isViewLoaded && launcher.view.window.windowScene == scene) return;
+    // 宿主的退出流程还在收尾，等一拍再请求销毁，避免和它自己的 dismiss 抢同一件事。
+    __weak UIWindowScene *weakScene = scene;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIWindowScene *liveScene = weakScene;
+        if (!liveScene) return;
+        UISceneSession *session = liveScene.session;
+        if (!session) return;
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Window: destroying guest window scene %@", session.persistentIdentifier ?: @"-"]];
+        UISceneDestructionRequestOptions *options = [[UISceneDestructionRequestOptions alloc] init];
+        @try {
+            [[UIApplication sharedApplication] requestSceneSessionDestruction:session options:options
+                                                                errorHandler:^(NSError *error) {
+                [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                    @"LCOS Window: guest window scene destruction failed %@",
+                    error.localizedDescription ?: @"-"]];
+            }];
+        } @catch (NSException *exception) {
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"LCOS Window: guest window scene destruction threw %@", exception.name]];
+        }
+    });
 }
 
 - (NSInteger)guestPIDForTaskView:(UIView *)view {
@@ -938,6 +1004,11 @@ static void LCOSAppSceneVCAppDidExit(id self, SEL _cmd, id scene) {
         stillRunning = ((BOOL (*)(id, SEL))objc_msgSend)(scene, runningSelector);
     }
     if (exitingView && !stillRunning) {
+        // 先记下窗口场景再摘视图：摘掉之后 window 就没了。只移视图不销毁场景的话，
+        // 宿主的 SwiftUI 认为这个 UUID 的窗口还开着，之后 openWindow(value: 同一个
+        // UUID) 只会把那个空窗口提到前面——应用从此"打不开"（1.0.168 真机日志：
+        // deep link accepted=1 之后再也没有 host initialization callback）。
+        [[LCOSVirtualWindowCoordinator shared] destroyGuestWindowSceneForController:controller view:exitingView];
         [exitingView.layer removeAllAnimations];
         exitingView.hidden = YES;
         [exitingView removeFromSuperview];
@@ -965,14 +1036,48 @@ static void LCOSAppSceneVCAppDidExit(id self, SEL _cmd, id scene) {
     [[LCOSLogManager sharedManager] forceLog:@"LCOS Window: hosting restored (last task)"];
 }
 
-// 出场放大期间挡住宿主对客进程 scene settings 的所有写入。
-// 应用大小（settings.frame）与安全区（peripheryInsets / safeAreaInsetsPortrait）
-// 都在这条通道上：宿主在窗口条显隐时会把它们从"912 高 / 顶部 0"改成
-// "956 高 / 顶部 62"，那一次改写会让应用在放大中途重新排一次版——屏幕上就是
-// 应用内容的上下边被重新调整、看起来不像一次缩放。起播前的值已经由
-// -settleSceneSettingsForTaskView: 写死，这 0.26 秒里谁都不许再动。
-// 落地之后（几何锁定期间）不再整段拒绝：先让宿主的写入落完，再在同一个 runloop
-// 内把尺寸与安全区校正回起播前定下的全屏值——foreground / 方向 / 风格都不会丢。
+// 几何锁定期间把装饰视图钉在全屏：宿主这两条路会写 settings 并把容器 frame 用 0.3 秒
+// 动画搬到窗口化尺寸。settings 那边已经由 -LCOSAppSceneUpdateSettings 就地合并回去，
+// 这里只负责容器本身不再动。
+static void LCOSReassertLockedHostingFrame(id self) {
+    if (![self isKindOfClass:UIViewController.class]) return;
+    UIView *view = ((UIViewController *)self).view;
+    UIView *hosting = view.superview;
+    if (!view || !hosting) return;
+    if (CGRectEqualToRect(view.frame, hosting.bounds)) return;
+    BOOL animationsWereEnabled = UIView.areAnimationsEnabled;
+    if (animationsWereEnabled) [UIView setAnimationsEnabled:NO];
+    [view.layer removeAllAnimations];
+    view.frame = hosting.bounds;
+    if (animationsWereEnabled) [UIView setAnimationsEnabled:YES];
+}
+
+static void LCOSUpdateMaximizedFrame(id self, SEL _cmd, id settings) {
+    UIViewController *window = [self isKindOfClass:UIViewController.class] ? (UIViewController *)self : nil;
+    if (window && [[LCOSVirtualWindowCoordinator shared] isGeometryLockedForController:window]) {
+        LCOSReassertLockedHostingFrame(self);
+        return;
+    }
+    if (orig_updateMaximizedFrame) orig_updateMaximizedFrame(self, _cmd, settings);
+}
+
+static void LCOSUpdateWindowedFrame(id self, SEL _cmd, id settings) {
+    UIViewController *window = [self isKindOfClass:UIViewController.class] ? (UIViewController *)self : nil;
+    if (window && [[LCOSVirtualWindowCoordinator shared] isGeometryLockedForController:window]) {
+        LCOSReassertLockedHostingFrame(self);
+        return;
+    }
+    if (orig_updateWindowedFrame) orig_updateWindowedFrame(self, _cmd, settings);
+}
+
+// 宿主对客进程 scene settings 的写入都要过这里。应用大小（settings.frame）与
+// 安全区（peripheryInsets / safeAreaInsetsPortrait）都在这条通道上。
+// · 出场放大期间整段拒绝：起播前的值已经由 -settleSceneSettingsForTaskView: 写死。
+// · 几何锁定期间（前台 + 后台卡片）**就地合并**：让宿主的 block 先跑，然后在同一个
+//   settings 对象里把尺寸与安全区覆盖回锁定值。以前是"先让宿主写进去、再发第二次
+//   update 改回来"——那会让客进程收到两次 update，重的应用会先按 894 排一遍版再改回
+//   956，屏幕上就是"内容跳了一下"。合并之后客进程只收到一次，值还是原来的值，
+//   一次重排都不会发生；foreground / 方向 / 风格这些宿主真正想改的东西照旧生效。
 static void LCOSAppSceneUpdateSettings(id self, SEL _cmd, id block) {
     LCOSVirtualWindowCoordinator *coordinator = [LCOSVirtualWindowCoordinator shared];
     if (coordinator.appearanceZoomActive) {
@@ -981,15 +1086,33 @@ static void LCOSAppSceneUpdateSettings(id self, SEL _cmd, id block) {
     }
     UIViewController *scene = [self isKindOfClass:UIViewController.class] ? (UIViewController *)self : nil;
     UIViewController *window = scene.parentViewController;
-    if (window && [coordinator isGeometryLockedForController:window]) {
+    CGRect lockedFrame = CGRectZero;
+    UIEdgeInsets lockedInsets = UIEdgeInsetsZero;
+    if (window && [coordinator lockedGeometryForController:window frame:&lockedFrame insets:&lockedInsets]) {
+        void (^merged)(id) = ^(id settings) {
+            if (block) ((void (^)(id))block)(settings);
+            @try {
+                SEL setFrame = NSSelectorFromString(@"setFrame:");
+                if ([settings respondsToSelector:setFrame]) {
+                    ((void (*)(id, SEL, CGRect))objc_msgSend)(settings, setFrame, lockedFrame);
+                }
+                SEL setPeriphery = NSSelectorFromString(@"setPeripheryInsets:");
+                if ([settings respondsToSelector:setPeriphery]) {
+                    ((void (*)(id, SEL, UIEdgeInsets))objc_msgSend)(settings, setPeriphery, lockedInsets);
+                }
+                SEL setSafeArea = NSSelectorFromString(@"setSafeAreaInsetsPortrait:");
+                if ([settings respondsToSelector:setSafeArea]) {
+                    ((void (*)(id, SEL, UIEdgeInsets))objc_msgSend)(settings, setSafeArea, lockedInsets);
+                }
+            } @catch (NSException *exception) {}
+        };
+        if (orig_appSceneUpdateSettings) orig_appSceneUpdateSettings(self, _cmd, merged);
         CFTimeInterval now = CACurrentMediaTime();
-        BOOL log = (now - coordinator.lastGeometryCorrectionLog) > 1.0;
-        if (log) coordinator.lastGeometryCorrectionLog = now;
-        if (orig_appSceneUpdateSettings) orig_appSceneUpdateSettings(self, _cmd, block);
-        [coordinator reassertLockedGeometryForController:window];
-        if (log) {
-            [[LCOSLogManager sharedManager] forceLog:
-                @"LCOS Window: geometry corrected after host scene settings write"];
+        if (now - coordinator.lastGeometryCorrectionLog > 2.0) {
+            coordinator.lastGeometryCorrectionLog = now;
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"LCOS Window: geometry merged into host scene update frame=%@ insets=%@",
+                NSStringFromCGRect(lockedFrame), NSStringFromUIEdgeInsets(lockedInsets)]];
         }
         return;
     }
