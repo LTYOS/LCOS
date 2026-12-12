@@ -1,19 +1,22 @@
-# LCOS 1.0.163
+# LCOS 1.0.164
 
-## 出场缩放：恢复 159 的实心长大曲线，圆角改推给客进程 scene
+## 出场缩放：圆角改由客进程裁，起播前一次定好，动画里不再改
 
-- **"不流畅 / 缩放时又调整了一次"**：v1.0.160 为了压住白色首帧，把透明度从 v1.0.159 的
-  `MIN(1, e * 1.8)`（约 61ms 就完全不透明）改成了整段淡入 `(e - 0.25) / 0.75`，到最后一帧才实。
-  首帧门禁稳定生效后，它成了和 159 唯一的可见差异：真机 0.15s 时 `alpha` 只有 0.83–0.88，
-  透过去的桌面还在同时收缩 0.9，看起来就是"缩放中途又调整了一次"。
-  现在首帧已就绪（`contentReady=1`）时恢复 159 的曲线，卡片实心长大；只有等不到首帧的兜底
-  （`fast=1`）继续用后半段显形，避免白纸长大。
-- **"卡片没有弧度"**：客应用的画面是另一个进程里的 scene（宿主用 `_UISceneHostingController` 托管），
-  宿主 view 的 `cornerRadius / masksToBounds` 裁不到它——v1.0.162 日志里 17 次打开全部
-  `mask=1 radius0=98.4`，仍然方角，原因就在这里。画面自己的圆角由 scene 设置里的
-  `cornerRadiusConfiguration` 决定，而宿主只在窗口创建时按窗口态设过一次（10pt）。
-  现在 `-pushAppearanceSceneRadius:forTask:` 把半径直接推给客进程的 scene：起播推 98.4，
-  逐帧半径变化 ≥4pt 时再推（约 10 次），收尾推 0。
-- **判据日志**：`task appearance animated … scenePushes=N reason=complete|detached|watchdog|…`
-  能直接看出收尾是谁触发的（上一版有一次只播 9 帧 / 0.202s 找不到来源）；
-  `APP live` 追加 `scene=… content=…`，下次能判定内容有没有在缩放中途被重排。
+- **"还是没有弧度"**：v1.0.159–1.0.163 四个版本都在宿主侧写 `cornerRadius` + `masksToBounds`
+  （1.0.163 还逐帧把 scene 的 `cornerRadiusConfiguration` 推给客进程），日志里 `mask` 一直 = 1、
+  半径一直 = 98.4，真机画面却始终方角。原因：应用画面是独立进程里的跨进程托管图层，
+  宿主 view 的遮罩裁不到它。
+  现在改由**客进程自己**裁：`LCOSAppearanceBridge` 增加一条 App Group + Darwin 通知的通道
+  （`LCOSHostSetGuestCornerRadius` / `LCOSGuestInstallCornerRadiusObserver`），
+  客进程收到后给本进程所有 `UIWindow` 和根视图设 `cornerRadius` + `masksToBounds`。
+  应用自己窗口上的遮罩能裁住应用画出来的所有层。
+- **"能看到弧度变化 / 又调整了一次"**：圆角以前逐帧从 98.4 收到 0（每帧都在改半径），
+  1.0.163 还每秒向客进程推 10 次 scene 设置——每次都是一次窗口重新配置，正好落在 0.26 秒里。
+  现在圆角在**起播前一次定好**（= 图标视觉半径 ÷ 起始 scale = 98.4），整段缩放一个像素都不改，
+  收尾时和全屏落位同一帧归零；动画里只写 transform / center / alpha 三项。
+- **第一轮起播更快**：首帧轮询从 50ms 一次改成 16ms 一次，最多省下 0.25 秒的干等（门禁保留）。
+- **修"点了没动画"**：4 秒兜底和 1.2 秒看门狗现在都带代次，只收掉自己那一段动画。
+  上一版 Guoguo 出现过 `frames=0 / reason=fallback-4s`——上一次出场挂的定时器把刚起播的
+  动画当场收掉了。
+- **判据日志**：`task appearance animated … corner=guest reason=…`、`APP live … scene=… content=…`、
+  客进程 `LCOS Appearance: guest window corner radius=… windows=…`。
