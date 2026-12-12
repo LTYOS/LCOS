@@ -23,8 +23,14 @@ FOUNDATION_EXPORT CFTimeInterval LCOSHostAppearanceFirstFrameStamp(void);
 /// 写这个文件 + Darwin 通知，客进程收到后按数值给自己的窗口设圆角。
 FOUNDATION_EXPORT NSString *LCOSAppearanceCornerPath(void);
 
-/// 宿主：把出场圆角告诉客进程。一次出场只写两次：起播半径、收尾 0。
-FOUNDATION_EXPORT void LCOSHostSetGuestCornerRadius(CGFloat radius);
+/// 屏幕物理圆角（显示面板自己的圆角）。读不到时回退 44：它一定不会比屏幕圆角大，
+/// 应用按它裁出来的四个角永远落在屏幕自己的裁切范围里，落地那一刻看不出差别。
+FOUNDATION_EXPORT CGFloat LCOSDisplayCornerRadius(void);
+
+/// 宿主：把出场圆角告诉客进程。一次出场只在起播前写一次，落地不再改写。
+/// bundleIdentifier 是这次要打开的应用：客进程只有自己的 bundle 匹配、或自己
+/// 正处在前台时才应用——否则每个在后台的应用每次出场都要重渲染一遍整窗。
+FOUNDATION_EXPORT void LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable bundleIdentifier);
 
 /// 客进程：监听圆角通知，把半径应用到自己进程的所有窗口。只对客应用调用。
 FOUNDATION_EXPORT void LCOSGuestInstallCornerRadiusObserver(void);
