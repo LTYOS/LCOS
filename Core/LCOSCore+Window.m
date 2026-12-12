@@ -218,7 +218,9 @@ static void LCOSResetGuestBridge(void);
     if (!launcher || !launcher.isViewLoaded) return;
     CGFloat clamped = MAX(0.5, MIN(1.0, scale));
     static CGFloat LCOSLastLoggedPageScale = -1;
-    if (!animated || fabs(clamped - LCOSLastLoggedPageScale) > 0.02) {
+    // animated 的一次过渡照记；拖动里同一档位（手势每帧都回调、值只在小数点后抖）
+    // 变化不到 0.02 就不再记——v1.0.169 的日志里一次拖动刷了 12 条 page scale。
+    if (animated || fabs(clamped - LCOSLastLoggedPageScale) > 0.02) {
         LCOSLastLoggedPageScale = clamped;
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
             @"LCOS Desktop: page scale=%.3f animated=%d", clamped, animated ? 1 : 0]];
