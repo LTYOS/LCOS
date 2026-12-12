@@ -25,6 +25,21 @@
 @property (nonatomic, assign) BOOL hostCollapsePrepared;
 @property (nonatomic, assign) BOOL LCOSForeground;
 @property (nonatomic, assign) NSUInteger transitionGeneration;
+/// 前台期间被锁定的任务（装饰控制器）。宿主每次写 settings / 约束之后，
+/// 同一个 runloop 内按 lockedFrames / lockedInsets 校正回来。
+@property (nonatomic, strong) NSHashTable<UIViewController *> *geometryLockedWindows;
+@property (nonatomic, strong) NSMapTable<UIViewController *, NSValue *> *lockedFrames;
+@property (nonatomic, strong) NSMapTable<UIViewController *, NSValue *> *lockedInsets;
+/// 出场缩放期间写到客进程 scene 的安全区（= 起播前定下的全屏值）。
+@property (nonatomic, assign) BOOL pinnedSafeAreaValid;
+@property (nonatomic, assign) UIEdgeInsets pinnedSafeAreaInsets;
+@property (nonatomic, assign) CFTimeInterval lastGeometryCorrectionLog;
+- (UIViewController *)controllerForTaskView:(UIView *)view;
+- (BOOL)isGeometryLockedForController:(UIViewController *)controller;
+- (void)lockGeometryForTaskView:(UIView *)view;
+- (void)reassertLockedGeometryForController:(UIViewController *)controller;
+- (void)reapplyLockedSettingsForSceneController:(UIViewController *)scene;
+- (void)installSceneSafeAreaHooksIfPossible;
 - (void)setHostChromeSuppressed:(BOOL)suppressed controller:(UIViewController *)controller;
 - (void)waitForHostDockCollapseAttempt:(NSUInteger)attempt completion:(void (^)(BOOL collapsed))completion;
 - (void)installWindowHooksIfPossible;
@@ -47,6 +62,20 @@ static void (*orig_windowDidLayoutSubviews)(id, SEL);
 static void (*orig_setUpAppPresenter)(id, SEL);
 static void (*orig_appSceneVCAppDidExit)(id, SEL, id);
 static void (*orig_appSceneUpdateSettings)(id, SEL, id);
+// LiveContainer 的 UIKitFixesInit 把 FBScene 的 -_performUpdateWithoutActivation: 换成了
+// 它自己的 -hook__performUpdateWithoutActivation:：后者会用
+// "superview.safeAreaInsets ÷ 场景视图的 transform" 去写客进程安全区。
+// 出场放大期间我们正在缩放那个 superview，任何一次场景更新都会把 62/34 算成
+// 62/scale（0.164 时 ≈ 378），应用当场按错的安全区重排一次——真机上的
+// "上下边被重新调整、应用内容跟着重新适应布局"就是它。这里在出厂动画期间直接
+// 调 UIKit 原始实现，并写死起播前定下的安全区。
+static void (*orig_fbscenePerformUpdate)(id, SEL, id);
+// LiveContainer 换下去之后，-hook__performUpdateWithoutActivation: 才指向 UIKit 原始实现。
+// 安装时把那个 IMP 直接存起来，调用时不再按 selector 取——万一它晚一步 swizzle，
+// 按 selector 取会取到我们自己，变成无限递归。
+static IMP orig_fbsceneRawUpdate = NULL;
+static SEL LCOSFBSceneRawSelector = NULL;
+static BOOL LCOSSceneSafeAreaHooksInstalled = NO;
 static void LCOSHideDock(id self, SEL _cmd);
 static void LCOSShowDock(id self, SEL _cmd);
 static void LCOSSetupDecoratedView(id self, SEL _cmd);
@@ -55,6 +84,7 @@ static void LCOSWindowDidLayoutSubviews(id self, SEL _cmd);
 static void LCOSSetUpAppPresenter(id self, SEL _cmd);
 static void LCOSAppSceneVCAppDidExit(id self, SEL _cmd, id scene);
 static void LCOSAppSceneUpdateSettings(id self, SEL _cmd, id block);
+static void LCOSFBSceneUpdate(id self, SEL _cmd, id block);
 
 
 // 宿主的 hideDock / toggleDockCollapse 都把真正的动画丢到下一个主队列 tick 才执行，
@@ -107,6 +137,9 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
         _loggedWindows = [NSHashTable weakObjectsHashTable];
         _configuredTasks = [NSHashTable weakObjectsHashTable];
         _deferredAppearanceTasks = [NSHashTable weakObjectsHashTable];
+        _geometryLockedWindows = [NSHashTable weakObjectsHashTable];
+        _lockedFrames = [NSMapTable weakToStrongObjectsMapTable];
+        _lockedInsets = [NSMapTable weakToStrongObjectsMapTable];
         [self installDockHooksIfPossible];
         [self installWindowHooksIfPossible];
     }
@@ -454,6 +487,10 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
     // 在 0.26 秒的缩放里改一次内容几何，看到的就是"上下边被拉伸"。窗口条在起播前
     // 已经压好，动画期间不需要再压。
     if (self.appearanceZoomActive) return;
+    // 几何锁定期间同样跳过：约束在锁定时已经落好，这里每跑一遍都会迫使内容重排一次，
+    // 正是"落地之后上下边又调一下"的来源。真要换约束的路径（setUpAppPresenter /
+    // updateVerticalConstraints）各自在自己的 swizzle 里处理。
+    if ([self isGeometryLockedForController:controller]) return;
     self.applyingFullscreen = YES;
     @try {
         UIView *bar = [LCOSVirtualWindowCoordinator hostViewForKey:@"navigationBar" onController:controller];
@@ -476,10 +513,7 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
 // 应用就不会在放大中途重排——真机上"上下边被重新调整"就是那次重排。
 - (void)settleSceneSettingsForTaskView:(UIView *)view {
     if (![view isKindOfClass:UIView.class]) return;
-    UIViewController *controller = nil;
-    for (UIViewController *candidate in self.configuredWindows) {
-        if (candidate.view == view) { controller = candidate; break; }
-    }
+    UIViewController *controller = [self controllerForTaskView:view];
     if (!controller) return;
     id scene = nil;
     @try { scene = [controller valueForKey:@"appSceneVC"]; } @catch (NSException *exception) { return; }
@@ -511,9 +545,110 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
     @try {
         ((void (*)(id, SEL, id))objc_msgSend)(scene, update, apply);
     } @catch (NSException *exception) { return; }
+    // 起播前定下的值同时也成为"前台期间的常驻几何"：宿主之后任何一次
+    // settings / 约束写入都按它校正，不会再在 956 和 894 之间来回重排。
+    self.pinnedSafeAreaInsets = insets;
+    self.pinnedSafeAreaValid = YES;
+    [self lockGeometryForTaskView:view];
+    [self installSceneSafeAreaHooksIfPossible];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Window: appearance scene settings settled frame=%@ insets=%@",
-        NSStringFromCGRect(frame), NSStringFromUIEdgeInsets(insets)]];
+        @"LCOS Window: appearance scene settings settled frame=%@ insets=%@ lock=%d",
+        NSStringFromCGRect(frame), NSStringFromUIEdgeInsets(insets),
+        [self isGeometryLockedForController:controller] ? 1 : 0]];
+}
+
+#pragma mark - Geometry lock
+
+- (UIViewController *)controllerForTaskView:(UIView *)view {
+    if (![view isKindOfClass:UIView.class]) return nil;
+    for (UIViewController *candidate in self.configuredWindows) {
+        if (candidate.view == view) return candidate;
+    }
+    return nil;
+}
+
+- (BOOL)isGeometryLockedForController:(UIViewController *)controller {
+    return controller && [self.geometryLockedWindows containsObject:controller];
+}
+
+- (void)lockGeometryForTaskView:(UIView *)view {
+    UIViewController *controller = [self controllerForTaskView:view];
+    if (!controller) return;
+    UIView *window = view.window ?: controller.view.window;
+    UIEdgeInsets insets = window ? window.safeAreaInsets : UIEdgeInsetsZero;
+    UIView *hosting = view.superview;
+    CGSize size = hosting ? hosting.bounds.size : view.bounds.size;
+    if (size.width < 1 || size.height < 1) return;
+    [self.geometryLockedWindows addObject:controller];
+    [self.lockedFrames setObject:[NSValue valueWithCGRect:CGRectMake(0, 0, size.width, size.height)]
+                          forKey:controller];
+    [self.lockedInsets setObject:[NSValue valueWithUIEdgeInsets:insets] forKey:controller];
+}
+
+- (void)unlockGeometryForTaskView:(UIView *)view {
+    UIViewController *controller = [self controllerForTaskView:view];
+    if (!controller) return;
+    if (![self.geometryLockedWindows containsObject:controller]) return;
+    [self.geometryLockedWindows removeObject:controller];
+    [self.lockedFrames removeObjectForKey:controller];
+    [self.lockedInsets removeObjectForKey:controller];
+}
+
+- (void)unlockAllGeometry {
+    if (self.geometryLockedWindows.count == 0) return;
+    [self.geometryLockedWindows removeAllObjects];
+    [self.lockedFrames removeAllObjects];
+    [self.lockedInsets removeAllObjects];
+    self.pinnedSafeAreaValid = NO;
+}
+
+- (NSInteger)guestPIDForTaskView:(UIView *)view {
+    UIViewController *controller = [self controllerForTaskView:view];
+    if (!controller) return 0;
+    NSInteger pid = 0;
+    @try {
+        id value = [controller valueForKey:@"pid"];
+        if ([value respondsToSelector:@selector(integerValue)]) pid = [value integerValue];
+    } @catch (NSException *exception) { pid = 0; }
+    if (pid <= 0) {
+        @try {
+            id scene = [controller valueForKey:@"appSceneVC"];
+            id value = [scene valueForKey:@"pid"];
+            if ([value respondsToSelector:@selector(integerValue)]) pid = [value integerValue];
+        } @catch (NSException *exception) { pid = 0; }
+    }
+    return pid;
+}
+
+// 宿主的写入已经落完（foreground / 方向 / 风格都保留），这里只把"尺寸 + 安全区"
+// 拉回锁定值。装饰视图被宿主改成窗口化尺寸时也一并拉回整窗——否则画面会先缩一下
+// 再被下一轮 reassert 拉回来，用户看到的就是"落地后又调了一次"。
+- (void)reassertLockedGeometryForController:(UIViewController *)controller {
+    if (![self isGeometryLockedForController:controller]) return;
+    UIView *windowView = controller.view;
+    UIView *hosting = windowView.superview;
+    // 旋转/窗口尺寸真的变了：按新的满屏矩形更新锁定值，而不是把旧尺寸硬推回去。
+    NSValue *lockedFrame = [self.lockedFrames objectForKey:controller];
+    if (lockedFrame && hosting &&
+        !CGSizeEqualToSize(lockedFrame.CGRectValue.size, hosting.bounds.size)) {
+        [self.lockedFrames setObject:[NSValue valueWithCGRect:CGRectMake(0, 0, hosting.bounds.size.width, hosting.bounds.size.height)]
+                              forKey:controller];
+        UIView *window = windowView.window;
+        UIEdgeInsets insets = window ? window.safeAreaInsets : UIEdgeInsetsZero;
+        [self.lockedInsets setObject:[NSValue valueWithUIEdgeInsets:insets] forKey:controller];
+    }
+    if (windowView && hosting && !CGRectEqualToRect(windowView.frame, hosting.bounds)) {
+        BOOL animationsWereEnabled = UIView.areAnimationsEnabled;
+        if (animationsWereEnabled) [UIView setAnimationsEnabled:NO];
+        [UIView performWithoutAnimation:^{
+            [windowView.layer removeAllAnimations];
+            windowView.frame = hosting.bounds;
+        }];
+        if (animationsWereEnabled) [UIView setAnimationsEnabled:YES];
+    }
+    id scene = nil;
+    @try { scene = [controller valueForKey:@"appSceneVC"]; } @catch (NSException *exception) { return; }
+    if ([scene isKindOfClass:UIViewController.class]) [self reapplyLockedSettingsForSceneController:scene];
 }
 
 // MARK: - Geometry
@@ -710,6 +845,13 @@ static void LCOSUpdateVerticalConstraints(id self, SEL _cmd) {
         return;
     }
     if (orig_updateVerticalConstraints) orig_updateVerticalConstraints(self, _cmd);
+    UIViewController *window = [self isKindOfClass:UIViewController.class] ? (UIViewController *)self : nil;
+    if (window && [coordinator isGeometryLockedForController:window]) {
+        // 宿主这一遍会把装饰视图缩成 894、把窗口条放回来；同一个 runloop 内拉回全屏，
+        // 并把 settings 重新写成 956 / 62 34。屏幕上不会看到这一帧。
+        [coordinator reassertLockedGeometryForController:window];
+        return;
+    }
     [coordinator applyStructuralFullscreenToWindow:self allowLayout:NO];
 }
 
@@ -722,11 +864,15 @@ static void LCOSSetUpAppPresenter(id self, SEL _cmd) {
     id window = nil;
     @try { window = [self delegate]; } @catch (NSException *exception) {}
     LCOSVirtualWindowCoordinator *coordinator = [LCOSVirtualWindowCoordinator shared];
+    // 出场期间和落地之后的几何锁定期间，都按"宿主会把这套窗口化约束装回去"处理：
+    // 先落全屏约束、再让 orig 跑、最后同一个 runloop 内再落一遍。
+    BOOL locked = [window isKindOfClass:UIViewController.class] &&
+        [coordinator isGeometryLockedForController:(UIViewController *)window];
     BOOL zooming = coordinator.appearanceZoomActive;
     // Before: the guest view is shown by the original implementation, so the
     // fullscreen geometry has to be in place first. After: the presenter install
     // may rebuild constraints and reintroduce the window bar.
-    if (!zooming) [coordinator applyStructuralFullscreenToWindow:window allowLayout:NO];
+    if (!zooming && !locked) [coordinator applyStructuralFullscreenToWindow:window allowLayout:NO];
     if (orig_setUpAppPresenter) orig_setUpAppPresenter(self, _cmd);
     if (zooming) {
         // 出场期间：orig 刚把宿主那套（带 44pt 条）约束装回去，必须在同一个 runloop
@@ -734,6 +880,11 @@ static void LCOSSetUpAppPresenter(id self, SEL _cmd) {
         // 看到的就是上下边被拉伸。这里只碰约束和 layout，不碰任务的 transform/圆角。
         [[LCOSLogManager sharedManager] forceLog:@"LCOS Window: appearance blocked host presenter rebuild"];
         [coordinator installFullscreenConstraintsDuringAppearanceForWindow:window];
+        return;
+    }
+    if (locked) {
+        [coordinator installFullscreenConstraintsDuringAppearanceForWindow:window];
+        [coordinator reassertLockedGeometryForController:(UIViewController *)window];
         return;
     }
     [coordinator applyStructuralFullscreenToWindow:window allowLayout:YES];
@@ -790,13 +941,128 @@ static void LCOSAppSceneVCAppDidExit(id self, SEL _cmd, id scene) {
 // "956 高 / 顶部 62"，那一次改写会让应用在放大中途重新排一次版——屏幕上就是
 // 应用内容的上下边被重新调整、看起来不像一次缩放。起播前的值已经由
 // -settleSceneSettingsForTaskView: 写死，这 0.26 秒里谁都不许再动。
+// 落地之后（几何锁定期间）不再整段拒绝：先让宿主的写入落完，再在同一个 runloop
+// 内把尺寸与安全区校正回起播前定下的全屏值——foreground / 方向 / 风格都不会丢。
 static void LCOSAppSceneUpdateSettings(id self, SEL _cmd, id block) {
     LCOSVirtualWindowCoordinator *coordinator = [LCOSVirtualWindowCoordinator shared];
     if (coordinator.appearanceZoomActive) {
         [[LCOSLogManager sharedManager] forceLog:@"LCOS Window: appearance blocked scene settings"];
         return;
     }
+    UIViewController *scene = [self isKindOfClass:UIViewController.class] ? (UIViewController *)self : nil;
+    UIViewController *window = scene.parentViewController;
+    if (window && [coordinator isGeometryLockedForController:window]) {
+        CFTimeInterval now = CACurrentMediaTime();
+        BOOL log = (now - coordinator.lastGeometryCorrectionLog) > 1.0;
+        if (log) coordinator.lastGeometryCorrectionLog = now;
+        if (orig_appSceneUpdateSettings) orig_appSceneUpdateSettings(self, _cmd, block);
+        [coordinator reassertLockedGeometryForController:window];
+        if (log) {
+            [[LCOSLogManager sharedManager] forceLog:
+                @"LCOS Window: geometry corrected after host scene settings write"];
+        }
+        return;
+    }
     if (orig_appSceneUpdateSettings) orig_appSceneUpdateSettings(self, _cmd, block);
+}
+
+// 用锁定值再写一次 scene settings。直接调原始实现，绕开上面那条 swizzle。
+- (void)reapplyLockedSettingsForSceneController:(UIViewController *)scene {
+    if (![scene isKindOfClass:UIViewController.class]) return;
+    UIViewController *window = scene.parentViewController;
+    if (![self isGeometryLockedForController:window]) return;
+    NSValue *frameValue = [self.lockedFrames objectForKey:window];
+    NSValue *insetsValue = [self.lockedInsets objectForKey:window];
+    if (!frameValue || !insetsValue) return;
+    if (!orig_appSceneUpdateSettings) return;
+    CGRect frame = frameValue.CGRectValue;
+    UIEdgeInsets insets = insetsValue.UIEdgeInsetsValue;
+    SEL update = NSSelectorFromString(@"updateSettingsWithBlock:");
+    void (^apply)(id) = ^(id settings) {
+        @try {
+            SEL setFrame = NSSelectorFromString(@"setFrame:");
+            if ([settings respondsToSelector:setFrame]) {
+                ((void (*)(id, SEL, CGRect))objc_msgSend)(settings, setFrame, frame);
+            }
+            SEL setPeriphery = NSSelectorFromString(@"setPeripheryInsets:");
+            if ([settings respondsToSelector:setPeriphery]) {
+                ((void (*)(id, SEL, UIEdgeInsets))objc_msgSend)(settings, setPeriphery, insets);
+            }
+            SEL setSafeArea = NSSelectorFromString(@"setSafeAreaInsetsPortrait:");
+            if ([settings respondsToSelector:setSafeArea]) {
+                ((void (*)(id, SEL, UIEdgeInsets))objc_msgSend)(settings, setSafeArea, insets);
+            }
+        } @catch (NSException *exception) {}
+    };
+    @try {
+        orig_appSceneUpdateSettings(scene, update, apply);
+    } @catch (NSException *exception) {}
+}
+
+#pragma mark - Guest safe area during the zoom
+
+// 必须在 LiveContainer 自己的 UIKitFixesInit 之后安装：那时 -hook__performUpdateWithoutActivation:
+// 才指向 UIKit 的原始实现（它自己换上去的那个方法会算 62/scale）。没装成不重试，
+// 下一次 settle 还会再试一遍。
+- (void)installSceneSafeAreaHooksIfPossible {
+    if (LCOSSceneSafeAreaHooksInstalled) return;
+    Class sceneClass = NSClassFromString(@"FBScene");
+    if (!sceneClass) return;
+    SEL update = NSSelectorFromString(@"_performUpdateWithoutActivation:");
+    SEL raw = NSSelectorFromString(@"hook__performUpdateWithoutActivation:");
+    Method method = class_getInstanceMethod(sceneClass, update);
+    Method rawMethod = class_getInstanceMethod(sceneClass, raw);
+    if (!method || !rawMethod) return;
+    if (method_getImplementation(method) == (IMP)LCOSFBSceneUpdate) return;
+    orig_fbscenePerformUpdate = (void *)method_getImplementation(method);
+    orig_fbsceneRawUpdate = method_getImplementation(rawMethod);
+    LCOSFBSceneRawSelector = raw;
+    method_setImplementation(method, (IMP)LCOSFBSceneUpdate);
+    LCOSSceneSafeAreaHooksInstalled = YES;
+    [[LCOSLogManager sharedManager] forceLog:@"LCOS Window: guest scene safe-area pin installed"];
+}
+
+// 出场放大这 0.26 秒里，客进程的安全区由我们自己写：起播前定下的 62/34。
+// 这里直接调 UIKit 原始实现，跳过 LiveContainer 那段"superview 安全区 ÷ transform"，
+// 否则动画把 superview 缩到 0.164 时，应用会收到 378pt 的顶部安全区并当场重排。
+static void LCOSFBSceneUpdate(id self, SEL _cmd, id block) {
+    LCOSVirtualWindowCoordinator *coordinator = [LCOSVirtualWindowCoordinator shared];
+    if (!coordinator.appearanceZoomActive || !coordinator.pinnedSafeAreaValid) {
+        if (orig_fbscenePerformUpdate) orig_fbscenePerformUpdate(self, _cmd, block);
+        return;
+    }
+    if (!orig_fbsceneRawUpdate) {
+        if (orig_fbscenePerformUpdate) orig_fbscenePerformUpdate(self, _cmd, block);
+        return;
+    }
+    UIEdgeInsets insets = coordinator.pinnedSafeAreaInsets;
+    void (^wrapped)(id, id) = ^(id settings, id context) {
+        if (block) ((void (^)(id, id))block)(settings, context);
+        @try {
+            SEL setSafeArea = NSSelectorFromString(@"setSafeAreaInsetsPortrait:");
+            if ([settings respondsToSelector:setSafeArea]) {
+                ((void (*)(id, SEL, UIEdgeInsets))objc_msgSend)(settings, setSafeArea, insets);
+            }
+            SEL setEdge = NSSelectorFromString(@"setSafeAreaEdgeInsets:");
+            if ([settings respondsToSelector:setEdge]) {
+                ((void (*)(id, SEL, UIEdgeInsets))objc_msgSend)(settings, setEdge, insets);
+            }
+        } @catch (NSException *exception) {}
+    };
+    @try {
+        ((void (*)(id, SEL, id))orig_fbsceneRawUpdate)(self, LCOSFBSceneRawSelector, wrapped);
+    } @catch (NSException *exception) {
+        if (orig_fbscenePerformUpdate) orig_fbscenePerformUpdate(self, _cmd, block);
+        return;
+    }
+    static CFTimeInterval lastLog = 0;
+    CFTimeInterval now = CACurrentMediaTime();
+    if (now - lastLog > 1.0) {
+        lastLog = now;
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Window: appearance pinned guest safe area insets=%@",
+            NSStringFromUIEdgeInsets(insets)]];
+    }
 }
 
 // MARK: - Task lifecycle
@@ -849,12 +1115,16 @@ static void LCOSAppSceneUpdateSettings(id self, SEL _cmd, id block) {
 }
 
 - (void)taskDidExit:(UIView *)view {
-    if (view) [self.configuredTasks removeObject:view];
+    if (view) {
+        [self unlockGeometryForTaskView:view];
+        [self.configuredTasks removeObject:view];
+    }
     [self restoreHostChromeIfNoLCOSTaskRemains];
 }
 
 - (void)leaveLCOSForeground {
     self.LCOSForeground = NO;
+    [self unlockAllGeometry];
     [self setHostChromeSuppressed:NO controller:nil];
 }
 
