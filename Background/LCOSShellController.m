@@ -190,11 +190,14 @@
         [coordinator normalizeFullscreenGeometryForTaskView:task];
         CGPoint startCenter = CGPointZero;
         CGFloat startScale = 0.92;
-        CGFloat startRadius = 26.0;
+        // 圆角用屏幕自己的物理圆角（≈55pt），不再用"图标半径 ÷ 起始 scale"：
+        // 图层半径是常量，屏幕上看到的是 R × scale，起播约 9pt、落地正好等于屏幕圆角，
+        // 最后一帧没有任何变化；用 98.4 的话可见半径会一路涨到 98pt、落地再归零，
+        // 真机上就是"缩放过程在变形、到全屏上下边被补直"。
+        CGFloat startRadius = LCOSDisplayCornerRadius();
         if (iconZoom) {
             startCenter = CGPointMake(CGRectGetMidX(launchIconInHost), CGRectGetMidY(launchIconInHost));
             startScale = iconScale;
-            startRadius = MAX(6.0, launchIconInHost.size.width * 0.2237);
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
                 @"LCOS Desktop: app launch from icon=%@ scale=%.3f handoff=%d",
                 NSStringFromCGRect(launchIconInHost), iconScale, deferred ? 1 : 0]];
@@ -209,6 +212,8 @@
         // 先把起播态摆好（透明 + 图标位置），等首帧的这段时间里窗口不会露白。
         // 兜底标记每轮清零：只有等不到首帧时才会被 -beginAppearancePresentationForTask: 打开。
         self.appearanceFastFallback = NO;
+        // 圆角通知只发给这个应用：客进程靠 bundle id 判断"是不是在说我"。
+        self.appearanceBundleIdentifier = launchModel.bundleIdentifier;
         [self poseAppearanceForTask:task fromCenter:startCenter scale:startScale radius:startRadius];
         if (deferred) {
             // 新启动的窗口在首帧之前是一张白纸：等客进程报到首帧再起播（最多 0.6 秒）。
@@ -321,11 +326,10 @@
     self.appearanceBackdropHost = task.superview;
     self.appearanceFromCenter = center;
     self.appearanceFromScale = MAX(0.02, scale);
-    // 圆角必须换算到图层坐标：图层半径会跟着 transform 一起缩放，直接写图标半径
-    // 16pt，在 0.164 的起始缩放下只有 2.6pt，肉眼就是"卡片没有弧度"。
-    // 这里存"图标视觉半径 / 起始 scale"，起播时看到的就是图标那样的圆角卡片，
-    // 逐帧再收到 0（见 -appearanceTick:）。
-    self.appearanceFromRadius = radius / self.appearanceFromScale;
+    // 圆角直接用屏幕物理圆角，整段缩放一个像素都不改：图层半径是常量，屏幕上
+    // 看到的就是 R × scale——起播 ≈9pt、落地正好等于屏幕自己的圆角，落地那一帧
+    // 与屏幕圆角重合，看不出任何变化。
+    self.appearanceFromRadius = MAX(0.0, radius);
     self.appearanceToCenter = CGPointMake(task.superview.bounds.size.width / 2.0,
                                           task.superview.bounds.size.height / 2.0);
     // 计时不在这里开始：主线程接下来很可能被冷启动的工作占住，写死的起始时刻
@@ -352,7 +356,7 @@
     // 应用画面在另一个进程里、宿主遮罩裁不到，所以同时让客进程给自己的窗口设圆角
     // （App Group 通道，见 LCOSAppearanceBridge）。
     self.appearanceGeneration += 1;
-    LCOSHostSetGuestCornerRadius(self.appearanceFromRadius);
+    LCOSHostSetGuestCornerRadius(self.appearanceFromRadius, self.appearanceBundleIdentifier);
 }
 
 // 等客进程报到首帧。读到的时刻必须是这次启动前后写下的（3 秒内），
@@ -399,7 +403,7 @@
         [self poseAppearanceForTask:task
                          fromCenter:CGPointMake(size.width / 2.0, size.height / 2.0)
                               scale:0.92
-                             radius:26.0];
+                             radius:LCOSDisplayCornerRadius()];
         self.appearanceFastFallback = YES;
     }
     // 先把桌面放到任务层之下：不这么做，放大整段都播在桌面底下，
@@ -495,7 +499,7 @@
     if (alpha > 1.0) alpha = 1.0;
     task.alpha = alpha;
     // 圆角在起播前就定好了（见 -poseAppearanceForTask:），动画里一个像素都不改：
-    // 半径不变、卡片只是整体放大；归零与全屏落位同一帧完成，看不到弧度变化。
+    // 半径不变、卡片只是整体放大；屏幕上的可见半径随比例长到屏幕圆角就正好落地。
     self.appearanceTickCount += 1;
     if (t >= 1) [self finishAppearanceZoomWithReason:@"complete"];
 }
@@ -528,11 +532,13 @@
     self.appearanceTickCount = 0;
     self.appearanceDetachedCount = 0;
     self.appearanceFastFallback = NO;
+    self.appearanceBundleIdentifier = nil;
     LCOSVirtualWindowCoordinator *coordinator = [LCOSVirtualWindowCoordinator shared];
     coordinator.appearanceZoomActive = NO;
     if (host) [LCOSBackgroundView removeBackdropFromHost:host];
-    // 客进程窗口的圆角收回 0：落地后是全屏方角，跟窗口态互不影响。
-    LCOSHostSetGuestCornerRadius(0.0);
+    // 落地不再改客进程的圆角：屏幕上看到的 R × scale 在最后一帧正好等于屏幕圆角，
+    // 这一帧再改写只会让四个角"跳"一下。客进程自己的 1.5 秒自愈会在全屏状态下
+    // 把它清回 0，那时已经是全屏，看不出差别。
     if (!task || !task.superview) return;
     [UIView performWithoutAnimation:^{
         task.transform = CGAffineTransformIdentity;

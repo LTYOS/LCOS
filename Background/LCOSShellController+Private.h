@@ -80,8 +80,11 @@
 @property (nonatomic, assign) CGPoint appearanceFromCenter;
 @property (nonatomic, assign) CGPoint appearanceToCenter;
 @property (nonatomic, assign) CGFloat appearanceFromScale;
-/// 起始圆角，单位是图层坐标（= 图标视觉半径 / 起始 scale）。
+/// 出场圆角，单位是图层坐标：直接用屏幕物理圆角（≈55pt），整段缩放不再改。
+/// 屏幕上的可见半径 = 它 × scale，落地时正好等于屏幕圆角。
 @property (nonatomic, assign) CGFloat appearanceFromRadius;
+/// 这次出场的目标应用：圆角通知只发给它（客进程靠 bundle id 认领）。
+@property (nonatomic, copy) NSString *appearanceBundleIdentifier;
 /// 出场动画的代次。每段动画 +1：4 秒兜底 / 1.2 秒看门狗只许收掉自己那一代，
 /// 否则上一段动画挂的定时器会把刚起播的新动画当场收尾（真机上"点了没动画"）。
 @property (nonatomic, assign) NSUInteger appearanceGeneration;

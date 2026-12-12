@@ -137,10 +137,26 @@ NSString *LCOSAppearanceCornerPath(void) {
     return LCOSSharedStateFile(@"appearance.corner");
 }
 
-void LCOSHostSetGuestCornerRadius(CGFloat radius) {
+CGFloat LCOSDisplayCornerRadius(void) {
+    CGFloat radius = 0.0;
+    UIScreen *screen = UIScreen.mainScreen;
+    if (screen) {
+        @try {
+            id value = [screen valueForKey:@"_displayCornerRadius"];
+            if ([value isKindOfClass:NSNumber.class]) radius = [(NSNumber *)value doubleValue];
+        } @catch (NSException *exception) {}
+    }
+    // 回退值故意取小：半径比屏幕圆角小时，应用只是把四个角填得更满，多出来的部分
+    // 被屏幕自己的圆角裁掉，肉眼看不到；反过来则会在四角露出一条底色的细缝。
+    if (radius <= 1.0) radius = 44.0;
+    return radius;
+}
+
+void LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable bundleIdentifier) {
     NSString *path = LCOSAppearanceCornerPath();
     if (!path.length) return;
-    NSString *line = [NSString stringWithFormat:@"%.2f %.6f\n", radius, CACurrentMediaTime()];
+    NSString *target = bundleIdentifier.length ? bundleIdentifier : @"-";
+    NSString *line = [NSString stringWithFormat:@"%@ %.2f %.6f\n", target, radius, CACurrentMediaTime()];
     [line writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL];
     CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
         (__bridge CFStringRef)LCOSAppearanceCornerNotification, NULL, NULL, true);
@@ -148,6 +164,7 @@ void LCOSHostSetGuestCornerRadius(CGFloat radius) {
 
 @interface LCOSGuestCornerApplier : NSObject
 @property (nonatomic, assign) NSUInteger token;
+@property (nonatomic, assign) CGFloat currentRadius;
 + (instancetype)sharedApplier;
 - (void)applyFromDisk;
 - (void)applyRadius:(CGFloat)radius;
@@ -179,6 +196,10 @@ void LCOSHostSetGuestCornerRadius(CGFloat radius) {
 
 - (void)applyRadius:(CGFloat)radius {
     CGFloat value = MAX(0.0, radius);
+    // 同一个值不重复写：改 UIWindow 的 masksToBounds / cornerRadius 会让那个应用
+    // 把整窗重新渲染一遍，重复写等于白白多一次全窗渲染。
+    if (fabs(self.currentRadius - value) < 0.5) return;
+    self.currentRadius = value;
     BOOL rounded = value > 0.5;
     self.token += 1;
     NSUInteger token = self.token;
@@ -217,11 +238,20 @@ void LCOSHostSetGuestCornerRadius(CGFloat radius) {
     for (NSString *part in [text componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]) {
         if (part.length) [values addObject:part];
     }
-    if (values.count < 2) return;
-    CGFloat radius = values[0].doubleValue;
-    CFTimeInterval stamp = values[1].doubleValue;
-    // 只认 2 秒内写下的值：上一次出场没收尾就崩了的话，别把旧半径带到下一次启动。
-    if (stamp <= 0 || fabs(CACurrentMediaTime() - stamp) > 2.0) return;
+    // 格式：<bundleIdentifier 或 -（通配）> <radius> <stamp>
+    if (values.count < 3) return;
+    NSString *target = values[0];
+    CGFloat radius = values[1].doubleValue;
+    CFTimeInterval stamp = values[2].doubleValue;
+    // 只认 3 秒内写下的值：上一次出场没收尾就崩了的话，别把旧半径带到下一次启动。
+    if (stamp <= 0 || fabs(CACurrentMediaTime() - stamp) > 3.0) return;
+    // 只给"这次要打开的应用"应用：本进程就是目标（bundle 匹配），或者本进程正在前台
+    // （冷启动时宿主可能在本进程变成活跃之前就写好了值）。后台里其它在跑的应用一律
+    // 不动——否则每次出场它们都要各重渲染一遍整窗，那些全窗渲染正好压在 0.26 秒动画上。
+    NSString *mine = NSBundle.mainBundle.bundleIdentifier;
+    BOOL wildcard = [target isEqualToString:@"-"];
+    BOOL match = wildcard || (mine.length > 0 && [target isEqualToString:mine]);
+    if (!match && UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
     [self applyRadius:radius];
 }
 
@@ -246,5 +276,13 @@ void LCOSGuestInstallCornerRadiusObserver(void) {
         dispatch_async(dispatch_get_main_queue(), ^{
             [[LCOSGuestCornerApplier sharedApplier] applyFromDisk];
         });
+        // 冷启动：宿主写半径时本进程通常还没变成活跃，通知会被"目标是本应用 / 正在前台"
+        // 这条判据挡掉。活跃之后再补读一次（文件里有 3 秒时间戳，过期的值不会应用）。
+        [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification
+                                                        object:nil
+                                                         queue:NSOperationQueue.mainQueue
+                                                    usingBlock:^(NSNotification *note) {
+            [[LCOSGuestCornerApplier sharedApplier] applyFromDisk];
+        }];
     });
 }
