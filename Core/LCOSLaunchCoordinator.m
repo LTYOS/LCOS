@@ -7,6 +7,7 @@
 #import "LCOSCore.h"
 #import "LCOSVirtualWindowCoordinator.h"
 #import "LCOSAppearanceBridge.h"
+#import "LCOSLaunchCurtain.h"
 #import <objc/message.h>
 
 @interface LCOSLaunchCoordinator ()
@@ -404,6 +405,159 @@ static CFTimeInterval LCOSLaunchRequestTime = 0;
         if ([scheme isKindOfClass:NSString.class] && scheme.length > 0) return scheme;
     }
     return @"livecontainer";
+}
+
+@end
+
+#pragma mark - 冷启动占位卡
+
+// 点击那一刻自己跑一条显示链接：曲线、时长、单帧步进与 shell 的 -appearanceTick: 完全
+// 同一套（0.26 秒 / ease-out 三次 / 每帧封顶 0.055），所以 shell 接管时只要把这里的
+// 缓出进度 seed 过去，缩放与位置就能一帧不差地接上。
+@interface LCOSLaunchCurtainDriver : NSObject
+@property (nonatomic, strong, nullable) LCOSLaunchCurtain *curtain;
+@property (nonatomic, strong, nullable) CADisplayLink *link;
+@property (nonatomic, assign) CFTimeInterval startTime;
+@property (nonatomic, assign) CFTimeInterval lastTick;
+@property (nonatomic, assign) CFTimeInterval elapsed;
+@property (nonatomic, assign) CGFloat lastEased;
+@property (nonatomic, assign) CGFloat fromScale;
+@property (nonatomic, assign) CGPoint fromCenter;
+@property (nonatomic, assign) CGPoint toCenter;
++ (instancetype)sharedDriver;
+- (void)startWithCurtain:(LCOSLaunchCurtain *)curtain fromCenter:(CGPoint)fromCenter scale:(CGFloat)scale toCenter:(CGPoint)toCenter;
+- (void)stop;
+@end
+
+@implementation LCOSLaunchCurtainDriver
+
++ (instancetype)sharedDriver {
+    static LCOSLaunchCurtainDriver *driver = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        driver = [[LCOSLaunchCurtainDriver alloc] init];
+    });
+    return driver;
+}
+
+- (void)startWithCurtain:(LCOSLaunchCurtain *)curtain fromCenter:(CGPoint)fromCenter scale:(CGFloat)scale toCenter:(CGPoint)toCenter {
+    [self stop];
+    self.curtain = curtain;
+    self.fromCenter = fromCenter;
+    self.fromScale = MAX(0.02, scale);
+    self.toCenter = toCenter;
+    self.startTime = 0;
+    self.lastTick = 0;
+    self.elapsed = 0;
+    self.lastEased = 0;
+    CADisplayLink *link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
+    [link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+    if (@available(iOS 15.0, *)) {
+        link.preferredFrameRateRange = CAFrameRateRangeMake(80.0, 120.0, 120.0);
+    }
+    self.link = link;
+}
+
+- (void)stop {
+    [self.link invalidate];
+    self.link = nil;
+}
+
+- (void)tick:(CADisplayLink *)link {
+    LCOSLaunchCurtain *curtain = self.curtain;
+    if (!curtain) {
+        [self stop];
+        return;
+    }
+    static const CFTimeInterval kDuration = 0.26;
+    CFTimeInterval now = CACurrentMediaTime();
+    if (self.startTime <= 0) {
+        self.startTime = now;
+        self.lastTick = now;
+        self.elapsed = 0;
+    } else {
+        CFTimeInterval step = now - self.lastTick;
+        self.lastTick = now;
+        if (step > 0.05) step = 0.05;
+        if (step < 0) step = 0;
+        self.elapsed += step;
+    }
+    CGFloat t = (CGFloat)(self.elapsed / kDuration);
+    if (t < 0) t = 0;
+    if (t > 1) t = 1;
+    CGFloat e = 1.0 - pow(1.0 - t, 3.0);
+    if (e < self.lastEased) e = self.lastEased;
+    if (e - self.lastEased > 0.055) e = self.lastEased + 0.055;
+    self.lastEased = e;
+    CGFloat scale = self.fromScale + (1.0 - self.fromScale) * e;
+    curtain.transform = CGAffineTransformMakeScale(scale, scale);
+    curtain.center = CGPointMake(self.fromCenter.x + (self.toCenter.x - self.fromCenter.x) * e,
+                                 self.fromCenter.y + (self.toCenter.y - self.fromCenter.y) * e);
+    if (e >= 0.999) [self stop];
+}
+
+@end
+
+@implementation LCOSLaunchCoordinator (Curtain)
+
++ (void)startLaunchCurtainForModel:(LCOSAppModel *)model iconFrame:(CGRect)iconFrame {
+    [self cancelLaunchCurtain];
+    UIWindow *overlay = [LCOSCore sharedInstance].overlayWindow;
+    if (!model || !overlay || CGRectIsEmpty(iconFrame)) return;
+    CGSize hostSize = overlay.bounds.size;
+    if (hostSize.width < 1 || hostSize.height < 1) return;
+    CGFloat scale = iconFrame.size.width / hostSize.width;
+    if (scale < 0.05 || scale > 0.6) return;
+    // 只用在已经预热好的启动图上：现场渲染要 10–40ms，正好压在开场第一帧上。
+    UIImage *launch = [model cachedLaunchImage];
+    LCOSLaunchCurtain *curtain = [LCOSLaunchCurtain curtainWithIcon:model.icon launchImage:launch];
+    curtain.frame = overlay.bounds;
+    curtain.layer.cornerRadius = LCOSDisplayCornerRadius();
+    curtain.layer.masksToBounds = YES;
+    CGPoint center = CGPointMake(CGRectGetMidX(iconFrame), CGRectGetMidY(iconFrame));
+    curtain.transform = CGAffineTransformMakeScale(scale, scale);
+    curtain.center = center;
+    [overlay addSubview:curtain];
+    [[LCOSLaunchCurtainDriver sharedDriver] startWithCurtain:curtain
+                                                 fromCenter:center
+                                                      scale:scale
+                                                   toCenter:CGPointMake(hostSize.width / 2.0, hostSize.height / 2.0)];
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Launch: curtain up icon=%@ launch=%@ scale=%.3f",
+        model.icon ? @"1" : @"0", launch ? @"1" : @"0", scale]];
+    // 1.6 秒还没被 shell 接管（宿主始终没建出窗口）：自己撤掉，把桌面还回去。
+    __weak LCOSLaunchCurtain *weakCurtain = curtain;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (!weakCurtain || [LCOSLaunchCurtainDriver sharedDriver].curtain != weakCurtain) return;
+        [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: curtain timed out without a host window"];
+        [LCOSLaunchCoordinator cancelLaunchCurtain];
+        [[LCOSCore sharedInstance] setDesktopPageScale:1.0 animated:YES duration:0.20];
+    });
+}
+
++ (LCOSLaunchCurtain *)takeLaunchCurtainWithProgress:(CGFloat *)outProgress {
+    LCOSLaunchCurtainDriver *driver = [LCOSLaunchCurtainDriver sharedDriver];
+    LCOSLaunchCurtain *curtain = driver.curtain;
+    CGFloat progress = driver.lastEased;
+    if (!curtain) {
+        if (outProgress) *outProgress = 0;
+        return nil;
+    }
+    // 定格在当前视觉状态：显示链接停掉，模型值就是屏幕上那一帧，随后由 shell 逐帧接管。
+    [driver stop];
+    driver.curtain = nil;
+    if (outProgress) *outProgress = MAX(0, MIN(0.999, progress));
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Launch: curtain adopted progress=%.3f", progress]];
+    return curtain;
+}
+
++ (void)cancelLaunchCurtain {
+    LCOSLaunchCurtainDriver *driver = [LCOSLaunchCurtainDriver sharedDriver];
+    LCOSLaunchCurtain *curtain = driver.curtain;
+    [driver stop];
+    driver.curtain = nil;
+    [curtain removeFromSuperview];
 }
 
 @end
