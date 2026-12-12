@@ -12,6 +12,13 @@
 #import "LCOSCore.h"
 #import "LCOSWallpaper.h"
 
+@interface LCOSLauncherView ()
+/// 上一次真正排版用的尺寸。尺寸没变就不再重排：出场交接引起的布局原来每次都会
+/// 落在起播第 1–2 帧，把整页 grid / dock 重写一遍，是起步掉帧的来源之一。
+@property (nonatomic, assign) CGSize lastLayoutSize;
+@property (nonatomic, assign) BOOL hasLaidOutOnce;
+@end
+
 @implementation LCOSLauncherView
 
 - (instancetype)initWithNibName:(NSString *)nibNameOrNil bundle:(NSBundle *)nibBundleOrNil {
@@ -96,23 +103,29 @@
 
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
+    CGSize size = self.view.bounds.size;
+    if (self.pageContainer.layer.animationKeys.count > 0) {
+        // 判据：入场收缩期间不该有布局落进来。出现这行就说明还有别的地方在
+        // 触发重排，下一版继续收。
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Launcher: layout during page scale animation scale=%.3f", self.pageScale]];
+    }
+    // 尺寸没变就直接返回：出场交接（hideLauncherForLaunchHandoff）留下的那一轮布局
+    // 原来会把 grid / dock 的 frame 整段重写，正好落在起播第 1–2 帧上。
+    // 页面容器是全屏、绕自己中心缩放，尺寸不变时 bounds / center 也不需要更新。
+    if (self.hasLaidOutOnce && CGSizeEqualToSize(size, self.lastLayoutSize)) return;
+    self.hasLaidOutOnce = YES;
+    self.lastLayoutSize = size;
     // 布局只排"没有 transform 的那一层"：pageContainer 用 bounds + center 落位，
     // 绝不先归零 transform 再写回 pageScale——那会把正在播的 1.0→0.90 动画当场
     // 掐掉，真机上就是"桌面图标啪一下闪现到 90%"。transform 只由 updatePageScale: 改。
     UIView *container = self.pageContainer;
     if (container) {
-        if (container.layer.animationKeys.count > 0) {
-            // 判据：入场收缩期间不该有布局落进来。出现这行就说明还有别的地方在
-            // 触发重排，下一版继续收。
-            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                @"LCOS Launcher: layout during page scale animation scale=%.3f", self.pageScale]];
-        }
-        CGRect bounds = self.view.bounds;
-        container.bounds = CGRectMake(0, 0, bounds.size.width, bounds.size.height);
-        container.center = CGPointMake(bounds.size.width / 2.0, bounds.size.height / 2.0);
+        container.bounds = CGRectMake(0, 0, size.width, size.height);
+        container.center = CGPointMake(size.width / 2.0, size.height / 2.0);
     }
-    CGFloat w = self.view.bounds.size.width;
-    CGFloat h = self.view.bounds.size.height;
+    CGFloat w = size.width;
+    CGFloat h = size.height;
     CGFloat bottomInset = self.view.safeAreaInsets.bottom;
     
     // iOS 26/27 dock: ~110pt tall, 16pt side insets, floats just above home indicator
@@ -124,10 +137,6 @@
     }
     if (self.dock) {
         self.dock.frame = CGRectMake(dockSideInset, h - dockHeight - dockBottomGap, w - dockSideInset * 2, dockHeight);
-    }
-    
-    if (self.closeButton) {
-        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Launcher: closeButton frame=%@", NSStringFromCGRect(self.closeButton.frame)]];
     }
 }
 
