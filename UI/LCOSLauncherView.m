@@ -47,7 +47,10 @@
     [[LCOSLogManager sharedManager] forceLog:@"LCOS Launcher: page container stage"];
     self.pageContainer = [[UIView alloc] initWithFrame:self.view.bounds];
     self.pageContainer.backgroundColor = UIColor.clearColor;
-    self.pageContainer.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    // 不交给 autoresizing：布局时写 frame 会把正在播的缩放动画打断（transform 非
+    // identity 时写 frame 还是未定义行为）。尺寸统一在 viewDidLayoutSubviews 里
+    // 用 bounds + center 写，transform 只由 updatePageScale: 改。
+    self.pageContainer.autoresizingMask = UIViewAutoresizingNone;
     [self.view addSubview:self.pageContainer];
     _pageScale = 1.0;
     
@@ -93,10 +96,21 @@
 
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
-    // 排布局时 transform 必须先归位：transform 不是 identity 时写 frame 是未定义行为，
-    // 会被拉歪。排完再按当前 pageScale 重新设一次。
-    self.pageContainer.transform = CGAffineTransformIdentity;
-    self.pageContainer.frame = self.view.bounds;
+    // 布局只排"没有 transform 的那一层"：pageContainer 用 bounds + center 落位，
+    // 绝不先归零 transform 再写回 pageScale——那会把正在播的 1.0→0.90 动画当场
+    // 掐掉，真机上就是"桌面图标啪一下闪现到 90%"。transform 只由 updatePageScale: 改。
+    UIView *container = self.pageContainer;
+    if (container) {
+        if (container.layer.animationKeys.count > 0) {
+            // 判据：入场收缩期间不该有布局落进来。出现这行就说明还有别的地方在
+            // 触发重排，下一版继续收。
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"LCOS Launcher: layout during page scale animation scale=%.3f", self.pageScale]];
+        }
+        CGRect bounds = self.view.bounds;
+        container.bounds = CGRectMake(0, 0, bounds.size.width, bounds.size.height);
+        container.center = CGPointMake(bounds.size.width / 2.0, bounds.size.height / 2.0);
+    }
     CGFloat w = self.view.bounds.size.width;
     CGFloat h = self.view.bounds.size.height;
     CGFloat bottomInset = self.view.safeAreaInsets.bottom;
@@ -115,8 +129,6 @@
     if (self.closeButton) {
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Launcher: closeButton frame=%@", NSStringFromCGRect(self.closeButton.frame)]];
     }
-    // 布局重排后按当前缩放重新应用（缩放中旋转/改布局也不会跳）。
-    [self updatePageScale:self.pageScale];
 }
 
 - (CGRect)iconFrameForAppModel:(LCOSAppModel *)appModel inView:(UIView *)view {
