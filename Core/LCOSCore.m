@@ -281,6 +281,8 @@ static BOOL LCOSAutoRestoreEnabled(void) {
                 [[LCOSLogManager sharedManager] forceLog:@"LCOSCore: virtual-window guest dormant; host owns navigation"];
                 // 宿主出场缩放要知道"这个应用的第一帧什么时候上屏"，只有客进程自己知道。
                 LCOSGuestInstallFirstFrameReporter();
+                // 出场圆角也只能由客进程裁：宿主遮罩裁不到跨进程画面。
+                LCOSGuestInstallCornerRadiusObserver();
                 return;
             }
             [[LCOSLogManager sharedManager] forceLog:@"LCOSCore: guest app detected, enabling navigation only"];
