@@ -4,28 +4,28 @@
 //
 //  为什么需要它：冷启动一个客进程要 0.4–0.5 秒，这段时间任务窗口里只有系统白底。
 //  以前宿主必须等客进程报到首帧才敢起播（否则就是把一张白纸从图标位置放大），
-//  屏上于是出现"桌面先收缩 → 空等 → 应用放大"两段。占位卡把中间那段填上：
-//  点击当下就用图标自己的启动图起播，首帧到了再交叉淡入真画面。
+//  屏上于是出现"桌面先收缩 → 空等 → 应用放大"两段。
+//  占位卡把中间那段填上：点击当下就用**应用自己的启动图**起播，首帧到了再交叉淡入。
 //
-//  底色不是随便挑的：把图标缩到 1x1 取平均色，并夹到不会过亮/过暗的区间，
-//  这样白色图标也不会变成一张刺眼的白卡。
+//  底色不是随便挑的：把图缩到 1x1 取平均色，并夹到不会过亮/过暗的区间，
+//  这样白色启动图也不会变成一张刺眼的白卡。
 //
 
 #import "LCOSLaunchCurtain.h"
 
 static const CGFloat LCOSCurtainIconRatio = 0.26;
 
-/// 图标平均色：1x1 位图上下文 + 中等插值，一次几十微秒，只在冷启动建一次。
-static UIColor *LCOSCurtainAverageColor(UIImage *icon) {
-    CGImageRef image = icon.CGImage;
-    if (!image) return [UIColor colorWithWhite:0.11 alpha:1.0];
+/// 1x1 位图上下文取平均色：一次几十微秒，只在冷启动建卡时跑。
+static UIColor *LCOSCurtainAverageColor(UIImage *image) {
+    CGImageRef cgImage = image.CGImage;
+    if (!cgImage) return [UIColor colorWithWhite:0.11 alpha:1.0];
     unsigned char pixel[4] = {30, 30, 32, 255};
     CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
     if (space) {
         CGContextRef context = CGBitmapContextCreate(pixel, 1, 1, 8, 4, space, kCGImageAlphaPremultipliedLast);
         if (context) {
             CGContextSetInterpolationQuality(context, kCGInterpolationMedium);
-            CGContextDrawImage(context, CGRectMake(0, 0, 1, 1), image);
+            CGContextDrawImage(context, CGRectMake(0, 0, 1, 1), cgImage);
             CGContextRelease(context);
         }
         CGColorSpaceRelease(space);
@@ -36,7 +36,7 @@ static UIColor *LCOSCurtainAverageColor(UIImage *icon) {
                            alpha:1.0];
 }
 
-/// 亮度夹到 0.10–0.78：纯白图标不再是白卡，纯黑图标也还能看见边缘。
+/// 亮度夹到 0.10–0.78：纯白启动图不再是白卡，纯黑也还看得见边缘。
 static UIColor *LCOSCurtainBalancedColor(UIColor *color) {
     CGFloat red = 0.0, green = 0.0, blue = 0.0, alpha = 1.0;
     if (![color getRed:&red green:&green blue:&blue alpha:&alpha]) {
@@ -57,39 +57,53 @@ static UIColor *LCOSCurtainBalancedColor(UIColor *color) {
 }
 
 @interface LCOSLaunchCurtain ()
-@property (nonatomic, strong) UIImageView *iconView;
+@property (nonatomic, strong) UIImageView *imageView;
+/// YES = 启动图铺满整张卡（scaleAspectFill）；NO = 图标居中，留底色。
+@property (nonatomic, assign) BOOL fillsBounds;
 @end
 
 @implementation LCOSLaunchCurtain
 
-+ (instancetype)curtainWithIcon:(UIImage *)icon {
++ (instancetype)curtainWithIcon:(UIImage *)icon launchImage:(UIImage *)launchImage {
     LCOSLaunchCurtain *curtain = [[LCOSLaunchCurtain alloc] initWithFrame:CGRectZero];
     // 占位卡永远不碰触摸：它盖在应用上，任何一次漏过去的手指都会打断开场手势。
     curtain.userInteractionEnabled = NO;
-    curtain.backgroundColor = LCOSCurtainBalancedColor(LCOSCurtainAverageColor(icon));
     curtain.layer.cornerCurve = kCACornerCurveContinuous;
-    if (icon) {
-        UIImageView *iconView = [[UIImageView alloc] initWithImage:icon];
-        iconView.contentMode = UIViewContentModeScaleAspectFit;
-        iconView.userInteractionEnabled = NO;
-        iconView.layer.cornerCurve = kCACornerCurveContinuous;
-        iconView.layer.masksToBounds = YES;
-        [curtain addSubview:iconView];
-        curtain.iconView = iconView;
+    UIImage *content = launchImage ?: icon;
+    curtain.backgroundColor = LCOSCurtainBalancedColor(LCOSCurtainAverageColor(content));
+    if (content) {
+        UIImageView *imageView = [[UIImageView alloc] initWithImage:content];
+        imageView.userInteractionEnabled = NO;
+        imageView.layer.cornerCurve = kCACornerCurveContinuous;
+        imageView.layer.masksToBounds = YES;
+        [curtain addSubview:imageView];
+        curtain.imageView = imageView;
+        curtain.fillsBounds = (launchImage != nil);
+        if (curtain.fillsBounds) {
+            imageView.contentMode = UIViewContentModeScaleAspectFill;
+        } else {
+            imageView.contentMode = UIViewContentModeScaleAspectFit;
+        }
     }
     return curtain;
 }
 
 - (void)layoutSubviews {
     [super layoutSubviews];
-    UIImageView *iconView = self.iconView;
-    if (!iconView) return;
+    UIImageView *imageView = self.imageView;
+    if (!imageView) return;
     CGSize size = self.bounds.size;
+    if (self.fillsBounds) {
+        imageView.bounds = CGRectMake(0, 0, size.width, size.height);
+        imageView.center = CGPointMake(size.width / 2.0, size.height / 2.0);
+        imageView.layer.cornerRadius = 0;
+        return;
+    }
     CGFloat side = MIN(size.width, size.height) * LCOSCurtainIconRatio;
-    iconView.bounds = CGRectMake(0, 0, side, side);
-    iconView.center = CGPointMake(size.width / 2.0, size.height / 2.0);
+    imageView.bounds = CGRectMake(0, 0, side, side);
+    imageView.center = CGPointMake(size.width / 2.0, size.height / 2.0);
     // iOS 图标的圆角比例（约 22.37%），和桌面上的图标同一个观感。
-    iconView.layer.cornerRadius = side * 0.2237;
+    imageView.layer.cornerRadius = side * 0.2237;
 }
 
 @end
