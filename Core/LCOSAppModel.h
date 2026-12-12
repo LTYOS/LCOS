@@ -17,6 +17,13 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) BOOL launchFromLCOSDesktop;
 
 - (instancetype)initWithBundlePath:(NSString *)bundlePath NS_DESIGNATED_INITIALIZER;
+
+/// 应用自己的启动图（Info.plist 的 LaunchScreen storyboard / UILaunchImage）。
+/// 冷启动占位卡用它——iOS 打开应用时先看到的就是这一屏，不是我们画的图标卡。
+/// 主线程调用；渲染一次后缓存在模型里，读不到返回 nil（调用方退回图标卡）。
+- (nullable UIImage *)launchImage;
+/// 已经渲染好的启动图；没渲染过返回 nil（**不会**触发渲染）。点击那一刻只能用这个，
+/// 现场渲染的 10–40ms 会直接压掉开场第一帧。
 - (BOOL)prepareLaunch;
 - (void)finishLaunch;
 - (nullable NSURL *)launchURL;
