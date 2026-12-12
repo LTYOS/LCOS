@@ -24,6 +24,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable UIImage *)launchImage;
 /// 已经渲染好的启动图；没渲染过返回 nil（**不会**触发渲染）。点击那一刻只能用这个，
 /// 现场渲染的 10–40ms 会直接压掉开场第一帧。
+- (nullable UIImage *)cachedLaunchImage;
 - (BOOL)prepareLaunch;
 - (void)finishLaunch;
 - (nullable NSURL *)launchURL;
