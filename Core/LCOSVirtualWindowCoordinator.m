@@ -33,8 +33,12 @@
 /// 出场缩放期间写到客进程 scene 的安全区（= 起播前定下的全屏值）。
 @property (nonatomic, assign) BOOL pinnedSafeAreaValid;
 @property (nonatomic, assign) UIEdgeInsets pinnedSafeAreaInsets;
+/// 已经钉过安全区的客进程场景（弱表）。覆盖只作用于这里登记过的 FBScene：
+/// 其它正在后台的客进程仍按宿主自己的窗口化规则写，不会被误钉成全屏安全区。
+@property (nonatomic, strong) NSHashTable *pinnedGuestScenes;
 @property (nonatomic, assign) CFTimeInterval lastGeometryCorrectionLog;
 - (UIViewController *)controllerForTaskView:(UIView *)view;
+- (id)guestSceneForController:(UIViewController *)controller;
 - (BOOL)isGeometryLockedForController:(UIViewController *)controller;
 - (void)lockGeometryForTaskView:(UIView *)view;
 - (void)reassertLockedGeometryForController:(UIViewController *)controller;
@@ -140,6 +144,7 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
         _geometryLockedWindows = [NSHashTable weakObjectsHashTable];
         _lockedFrames = [NSMapTable weakToStrongObjectsMapTable];
         _lockedInsets = [NSMapTable weakToStrongObjectsMapTable];
+        _pinnedGuestScenes = [NSHashTable weakObjectsHashTable];
         [self installDockHooksIfPossible];
         [self installWindowHooksIfPossible];
     }
@@ -550,6 +555,15 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
     self.pinnedSafeAreaInsets = insets;
     self.pinnedSafeAreaValid = YES;
     [self lockGeometryForTaskView:view];
+    // 登记这个客进程的 FBScene：此后只要任务还在台上（前台或出场动画），它的安全区
+    // 一律钉成上面那份，不再走宿主 "62 ÷ transform" 的算法。
+    id guestScene = [self guestSceneForController:controller];
+    if (guestScene) {
+        [self.pinnedGuestScenes addObject:guestScene];
+    } else {
+        [[LCOSLogManager sharedManager] forceLog:
+            @"LCOS Window: guest scene pin registration failed (appearance-only cover)"];
+    }
     [self installSceneSafeAreaHooksIfPossible];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"LCOS Window: appearance scene settings settled frame=%@ insets=%@ lock=%d",
@@ -588,6 +602,8 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
 - (void)unlockGeometryForTaskView:(UIView *)view {
     UIViewController *controller = [self controllerForTaskView:view];
     if (!controller) return;
+    id guestScene = [self guestSceneForController:controller];
+    if (guestScene) [self.pinnedGuestScenes removeObject:guestScene];
     if (![self.geometryLockedWindows containsObject:controller]) return;
     [self.geometryLockedWindows removeObject:controller];
     [self.lockedFrames removeObjectForKey:controller];
@@ -599,7 +615,21 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
     [self.geometryLockedWindows removeAllObjects];
     [self.lockedFrames removeAllObjects];
     [self.lockedInsets removeAllObjects];
+    [self.pinnedGuestScenes removeAllObjects];
     self.pinnedSafeAreaValid = NO;
+}
+
+/// 任务对应的客进程 FBScene（拿到才登记，拿不到就退化成"只挡动画期间"）。
+- (id)guestSceneForController:(UIViewController *)controller {
+    if (![controller isKindOfClass:UIViewController.class]) return nil;
+    id sceneVC = nil;
+    @try { sceneVC = [controller valueForKey:@"appSceneVC"]; } @catch (NSException *exception) { return nil; }
+    if (![sceneVC isKindOfClass:UIViewController.class]) return nil;
+    id presenter = nil;
+    @try { presenter = [sceneVC valueForKey:@"presenter"]; } @catch (NSException *exception) { return nil; }
+    id guestScene = nil;
+    @try { guestScene = [presenter valueForKey:@"scene"]; } @catch (NSException *exception) { return nil; }
+    return guestScene ?: nil;
 }
 
 - (NSInteger)guestPIDForTaskView:(UIView *)view {
@@ -1027,7 +1057,16 @@ static void LCOSAppSceneUpdateSettings(id self, SEL _cmd, id block) {
 // 否则动画把 superview 缩到 0.164 时，应用会收到 378pt 的顶部安全区并当场重排。
 static void LCOSFBSceneUpdate(id self, SEL _cmd, id block) {
     LCOSVirtualWindowCoordinator *coordinator = [LCOSVirtualWindowCoordinator shared];
-    if (!coordinator.appearanceZoomActive || !coordinator.pinnedSafeAreaValid) {
+    // 只覆盖"这个客进程"：登记过（settle 时把它的 FBScene 记下来）并且任务还在台上
+    // ——出场动画期间，或前台全屏几何锁定期间。宿主 "62 ÷ transform" 在缩放中会算出
+    // 378pt 这种错值，落地后（0.80s 探针、1.5s 自愈、回桌面收缩）也照样会漏过去，
+    // 以前只挡 0.26 秒，其余时间客进程每次都要按错值重排一次。
+    // 一条都没登记上时退回旧行为（只在动画期间全局覆盖），不会把后台应用也钉成全屏安全区。
+    BOOL tracking = coordinator.pinnedGuestScenes.count > 0;
+    BOOL managed = coordinator.appearanceZoomActive
+        || (tracking && [coordinator.pinnedGuestScenes containsObject:self]);
+    BOOL onStage = coordinator.appearanceZoomActive || coordinator.LCOSForeground;
+    if (!managed || !onStage || !coordinator.pinnedSafeAreaValid) {
         if (orig_fbscenePerformUpdate) orig_fbscenePerformUpdate(self, _cmd, block);
         return;
     }
@@ -1081,11 +1120,12 @@ static void LCOSFBSceneUpdate(id self, SEL _cmd, id block) {
         // host finishes its own activation pass for this task.
         [self applyStructuralFullscreenToWindow:controller allowLayout:YES];
         // 宿主自己重排时会把 Dock 又放回来：每次激活（含前置已有任务）都重申，
-        // 并在 0.15/0.6 秒各复查一次，不再只在新窗口创建时压一次。
+        // 并在 0.30/0.6 秒各复查一次。第一次复查原来在 0.15 秒——正好压在
+        // 出场缩放的中间，等于在动画里跑一遍宿主的 dock/chrome 逻辑，起步掉帧。
         [self setHostChromeSuppressed:YES controller:controller];
         __weak LCOSVirtualWindowCoordinator *weakDockSelf = self;
         __weak UIViewController *weakDockController = controller;
-        for (NSNumber *delay in @[@0.15, @0.6]) {
+        for (NSNumber *delay in @[@0.30, @0.6]) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 LCOSVirtualWindowCoordinator *strongSelf = weakDockSelf;
                 UIViewController *strongController = weakDockController;
