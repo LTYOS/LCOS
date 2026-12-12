@@ -46,6 +46,7 @@ static void (*orig_updateVerticalConstraints)(id, SEL);
 static void (*orig_windowDidLayoutSubviews)(id, SEL);
 static void (*orig_setUpAppPresenter)(id, SEL);
 static void (*orig_appSceneVCAppDidExit)(id, SEL, id);
+static void (*orig_appSceneUpdateSettings)(id, SEL, id);
 static void LCOSHideDock(id self, SEL _cmd);
 static void LCOSShowDock(id self, SEL _cmd);
 static void LCOSSetupDecoratedView(id self, SEL _cmd);
@@ -53,6 +54,7 @@ static void LCOSUpdateVerticalConstraints(id self, SEL _cmd);
 static void LCOSWindowDidLayoutSubviews(id self, SEL _cmd);
 static void LCOSSetUpAppPresenter(id self, SEL _cmd);
 static void LCOSAppSceneVCAppDidExit(id self, SEL _cmd, id scene);
+static void LCOSAppSceneUpdateSettings(id self, SEL _cmd, id block);
 
 
 // 宿主的 hideDock / toggleDockCollapse 都把真正的动画丢到下一个主队列 tick 才执行，
@@ -195,6 +197,9 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
             (IMP)LCOSWindowDidLayoutSubviews, (void **)&orig_windowDidLayoutSubviews);
         LCOSReplaceInstanceMethod(windowClass, NSSelectorFromString(@"appSceneVCAppDidExit:"),
             (IMP)LCOSAppSceneVCAppDidExit, (void **)&orig_appSceneVCAppDidExit);
+        // 客进程的布局尺寸与安全区都走 scene settings：出场期间必须挡住宿主的改写。
+        LCOSReplaceInstanceMethod(sceneClass, NSSelectorFromString(@"updateSettingsWithBlock:"),
+            (IMP)LCOSAppSceneUpdateSettings, (void **)&orig_appSceneUpdateSettings);
     }
     if (!required) {
         if (self.windowHookAttempts >= 40) {
@@ -465,6 +470,52 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
     }
 }
 
+// 出场放大前把客进程的"布局尺寸 + 安全区"一次写死：应用按 scene settings 排版，
+// 这里写成最终全屏值（frame = 任务视图尺寸，peripheryInsets / safeAreaInsetsPortrait
+// = 窗口安全区）。之后 0.26 秒里 -LCOSAppSceneUpdateSettings 会把宿主的改写全部挡掉，
+// 应用就不会在放大中途重排——真机上"上下边被重新调整"就是那次重排。
+- (void)settleSceneSettingsForTaskView:(UIView *)view {
+    if (![view isKindOfClass:UIView.class]) return;
+    UIViewController *controller = nil;
+    for (UIViewController *candidate in self.configuredWindows) {
+        if (candidate.view == view) { controller = candidate; break; }
+    }
+    if (!controller) return;
+    id scene = nil;
+    @try { scene = [controller valueForKey:@"appSceneVC"]; } @catch (NSException *exception) { return; }
+    if (![scene isKindOfClass:UIViewController.class]) return;
+    SEL update = NSSelectorFromString(@"updateSettingsWithBlock:");
+    if (![scene respondsToSelector:update]) return;
+    CGSize size = view.bounds.size;
+    if (size.width < 1 || size.height < 1) return;
+    UIView *window = view.window ?: controller.view.window;
+    UIEdgeInsets insets = window ? window.safeAreaInsets : UIEdgeInsetsZero;
+    CGRect frame = CGRectMake(0, 0, size.width, size.height);
+    void (^apply)(id) = ^(id settings) {
+        @try {
+            id target = settings;
+            SEL setFrame = NSSelectorFromString(@"setFrame:");
+            if ([target respondsToSelector:setFrame]) {
+                ((void (*)(id, SEL, CGRect))objc_msgSend)(target, setFrame, frame);
+            }
+            SEL setPeriphery = NSSelectorFromString(@"setPeripheryInsets:");
+            if ([target respondsToSelector:setPeriphery]) {
+                ((void (*)(id, SEL, UIEdgeInsets))objc_msgSend)(target, setPeriphery, insets);
+            }
+            SEL setSafeArea = NSSelectorFromString(@"setSafeAreaInsetsPortrait:");
+            if ([target respondsToSelector:setSafeArea]) {
+                ((void (*)(id, SEL, UIEdgeInsets))objc_msgSend)(target, setSafeArea, insets);
+            }
+        } @catch (NSException *exception) {}
+    };
+    @try {
+        ((void (*)(id, SEL, id))objc_msgSend)(scene, update, apply);
+    } @catch (NSException *exception) { return; }
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Window: appearance scene settings settled frame=%@ insets=%@",
+        NSStringFromCGRect(frame), NSStringFromUIEdgeInsets(insets)]];
+}
+
 // MARK: - Geometry
 
 - (void)normalizeFullscreenGeometryForTaskView:(UIView *)view {
@@ -731,6 +782,21 @@ static void LCOSAppSceneVCAppDidExit(id self, SEL _cmd, id scene) {
         [[LCOSCore sharedInstance] reassertDesktopLayerOrder];
     }
     [[LCOSLogManager sharedManager] forceLog:@"LCOS Window: hosting restored (last task)"];
+}
+
+// 出场放大期间挡住宿主对客进程 scene settings 的所有写入。
+// 应用大小（settings.frame）与安全区（peripheryInsets / safeAreaInsetsPortrait）
+// 都在这条通道上：宿主在窗口条显隐时会把它们从"912 高 / 顶部 0"改成
+// "956 高 / 顶部 62"，那一次改写会让应用在放大中途重新排一次版——屏幕上就是
+// 应用内容的上下边被重新调整、看起来不像一次缩放。起播前的值已经由
+// -settleSceneSettingsForTaskView: 写死，这 0.26 秒里谁都不许再动。
+static void LCOSAppSceneUpdateSettings(id self, SEL _cmd, id block) {
+    LCOSVirtualWindowCoordinator *coordinator = [LCOSVirtualWindowCoordinator shared];
+    if (coordinator.appearanceZoomActive) {
+        [[LCOSLogManager sharedManager] forceLog:@"LCOS Window: appearance blocked scene settings"];
+        return;
+    }
+    if (orig_appSceneUpdateSettings) orig_appSceneUpdateSettings(self, _cmd, block);
 }
 
 // MARK: - Task lifecycle

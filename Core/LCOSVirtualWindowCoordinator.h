@@ -25,6 +25,11 @@
 /// isMaximized / scaleRatio 还原过一次，客内容就会按窗口化几何画在卡片里，
 /// 表现为"卡片时而不满、画面变短"，重新进后台才被重铺一遍。
 - (BOOL)reassertFullscreenForTaskView:(UIView *)view;
+/// 出场放大前把客进程 scene 的"布局尺寸 + 安全区"一次写死（frame = 全屏，
+/// peripheryInsets / safeAreaInsetsPortrait = 窗口安全区）。应用按这份 settings
+/// 排版：宿主在窗口条显隐时会把它们从"912 高 / 顶部 0"改成"956 高 / 顶部 62"，
+/// 那一次重排如果落在 0.26 秒动画里，看到的就是内容上下边被重新调整。
+- (void)settleSceneSettingsForTaskView:(UIView *)view;
 /// 把任务视图的几何无动画地落成全屏：先归零 transform 再写 bounds/center。
 /// frame 只能在 transform 是 identity 时写，否则 UIKit 会按缩放反算 bounds。
 - (void)normalizeFullscreenGeometryForTaskView:(UIView *)view;

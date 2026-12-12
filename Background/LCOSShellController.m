@@ -173,6 +173,10 @@
         coordinator.appearanceZoomActive = NO;
         BOOL presettled = [coordinator reassertFullscreenForTaskView:task];
         [coordinator normalizeFullscreenGeometryForTaskView:task];
+        // 客进程的布局尺寸与安全区也在这里一次写死：宿主在窗口条显隐时会把它们
+        // 从"912 高 / 顶部 0"改成"956 高 / 顶部 62"，那次改写落在 0.26 秒里就是
+        // "应用上下边被重新调整"。动画期间的所有 settings 写入都会被挡掉。
+        [coordinator settleSceneSettingsForTaskView:task];
         coordinator.appearanceZoomActive = iconZoom;
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
             @"%@: appearance pre-settle %d zoom=%d", self.name, presettled ? 1 : 0, iconZoom ? 1 : 0]];
@@ -406,13 +410,12 @@
                              radius:LCOSDisplayCornerRadius()];
         self.appearanceFastFallback = YES;
     }
-    // 先把桌面放到任务层之下：不这么做，放大整段都播在桌面底下，
-    // 用户只在动画结束时看到闪一下。
+    // 桌面留在任务层之下（结构式层级，alpha 仍是 1）：出场整段要能看见桌面页
+    // 跟着 1.0→0.90 缩小，才有"从图标位置长出来"的参照。
     [[LCOSCore sharedInstance] hideLauncherForLaunchHandoff];
-    UIView *host = task.superview;
-    // 放大期间外面就是后台那一层：桌面页 90% + 模糊。
-    [LCOSBackgroundView installBackdropInHost:host];
-    [LCOSBackgroundView setBackdropAlpha:1 inHost:host duration:0];
+    // 这里不再垫模糊层。以前一上来就把整屏换成模糊，第一帧那条桌面页缩放
+    // 播在模糊层下面，用户看到的是"先变模糊再缩放"：既看不到桌面页缩放，
+    // 也看不出卡片是从图标位置出来的。
     [self startAppearanceLinkForTask:task contentReady:contentReady];
 }
 
@@ -489,12 +492,12 @@
     task.transform = CGAffineTransformMakeScale(scale, scale);
     task.center = CGPointMake(self.appearanceFromCenter.x + (self.appearanceToCenter.x - self.appearanceFromCenter.x) * e,
                               self.appearanceFromCenter.y + (self.appearanceToCenter.y - self.appearanceFromCenter.y) * e);
-    // 首帧已经就绪（contentReady=1）时用 v1.0.159 的曲线：约 61ms 就完全不透明，
-    // 之后是实心卡片一路长大。1.0.160 为了压住白色首帧改成"整段淡入"，首帧门禁
-    // 稳定生效后它就成了"不流畅"的唯一来源：真机 0.15s 时 alpha 只有 0.86，
-    // 透过去的桌面还在收缩，看起来就是"缩放中途又调整了一次"。
-    // 只有等不到首帧的兜底（fast=1）继续用"后半段才显形"，避免白纸长大。
-    CGFloat alpha = self.appearanceFastFallback ? (e - 0.25) / 0.75 : MIN(1.0, e * 1.8);
+    // 正常路径起播就实心：首帧门禁（contentReady=1）已经保证画面在了。
+    // 以前用 MIN(1, e*1.8)，e 要走到 0.556 才完全不透明，也就是 61ms 之后——
+    // 那时卡片已经从 0.164 长到 0.62（273×593），"从图标出来"的那一段全在
+    // 透明度里，真机上就是"感觉不到是从图标位置出来的"。
+    // 只有等不到首帧的兜底（fast=1）继续用后半段淡入，避免白纸长大。
+    CGFloat alpha = self.appearanceFastFallback ? (e - 0.25) / 0.75 : 1.0;
     if (alpha < 0.0) alpha = 0.0;
     if (alpha > 1.0) alpha = 1.0;
     task.alpha = alpha;
