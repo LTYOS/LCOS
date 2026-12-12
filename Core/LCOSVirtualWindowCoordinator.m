@@ -1279,16 +1279,28 @@ static void LCOSFBSceneUpdate(id self, SEL _cmd, id block) {
 
 - (void)taskDidExit:(UIView *)view {
     if (view) {
+        UIViewController *controller = [self controllerForTaskView:view];
+        BOOL wasLocked = controller && [self isGeometryLockedForController:controller];
         [self unlockGeometryForTaskView:view];
         [self.configuredTasks removeObject:view];
+        if (wasLocked) {
+            [[LCOSLogManager sharedManager] forceLog:@"LCOS Window: geometry unlocked reason=task-exit"];
+        }
     }
     [self restoreHostChromeIfNoLCOSTaskRemains];
 }
 
+// 唯一一处"整批解锁"：LCOS 把画面交回 LiveContainer 原生界面（桌面被拆掉）。
+// 回桌面**不再**走这里——任务只是被藏起来，客进程必须留在 956 / 62·34，
+// 否则下次打开又要按窗口化几何重排一次（真机的"内容跳一下"）。
 - (void)leaveLCOSForeground {
     self.LCOSForeground = NO;
+    BOOL hadLocks = self.geometryLockedWindows.count > 0;
     [self unlockAllGeometry];
     [self setHostChromeSuppressed:NO controller:nil];
+    if (hadLocks) {
+        [[LCOSLogManager sharedManager] forceLog:@"LCOS Window: geometry unlocked reason=native-exit"];
+    }
 }
 
 @end
