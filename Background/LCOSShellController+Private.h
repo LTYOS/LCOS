@@ -64,7 +64,6 @@
 /// 只有每帧自己重写目标值才不会被顶掉（UIView 动画块被打断就停在最后一帧）。
 @property (nonatomic, strong) CADisplayLink *appearanceLink;
 @property (nonatomic, weak) UIView *appearanceTask;
-@property (nonatomic, weak) UIView *appearanceBackdropHost;
 @property (nonatomic, assign) CFTimeInterval appearanceStartTime;
 /// 上一帧的时刻。主线程被冷启动的工作占满时，用它算出卡顿时长。
 @property (nonatomic, assign) CFTimeInterval appearanceLastTick;
@@ -72,6 +71,12 @@
 @property (nonatomic, assign) CFTimeInterval appearanceElapsed;
 /// 真正画过的帧数（判据日志用：0 表示一帧都没播）。
 @property (nonatomic, assign) NSUInteger appearanceTickCount;
+/// 这一段的帧间隔判据：最差单帧间隔，以及超过 20ms（丢了至少一帧）的帧数。
+/// 收尾时一起写日志——只有它能把"系统把显示链接按在 60Hz"和"主线程没跟上"分开。
+@property (nonatomic, assign) CFTimeInterval appearanceWorstGap;
+@property (nonatomic, assign) NSUInteger appearanceSlowFrames;
+/// 上一帧的缓出进度 e。单帧步进封顶从这里算，60Hz 下每帧最多推进 0.055。
+@property (nonatomic, assign) CGFloat appearanceLastEased;
 /// 这一次是"等不到首帧"的兜底：从 0.92 居中快速淡入（0.18 秒），
 /// 不再把一张白纸从图标位置放大。
 @property (nonatomic, assign) BOOL appearanceFastFallback;
@@ -100,7 +105,6 @@
 /// 起播后挂 1.2 秒看门狗：显示链接被系统停掉时强制收尾，不留半透明半尺寸。
 - (void)armAppearanceWatchdogForTask:(UIView *)task;
 - (void)stopAppearanceZoom;
-- (void)finishAppearanceZoom;
 /// 带判据的收尾：reason 写进日志，用来定位"动画只播了几帧就结束"这类异常。
 - (void)finishAppearanceZoomWithReason:(NSString *)reason;
 /// "Home" 在 LCOS 里就是桌面：任务隐藏后必须重新挂回，否则落点是宿主原生界面。
