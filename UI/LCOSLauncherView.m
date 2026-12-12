@@ -76,6 +76,10 @@
         }
         [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"LCOSLauncherVisible"];
         [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"LCOSLaunchFromDesktop"];
+        // 点击当下就让桌面页开始收缩：冷启动要等客进程起来（0.5–1.5 秒），
+        // 这段时间屏幕上必须马上有反馈，否则就是"点了没反应"。
+        // 出场那条显示链接会检查页面是否已经在 0.90，不会把它重起一次。
+        [[LCOSCore sharedInstance] setDesktopPageScale:0.90 animated:YES duration:0.26];
         [appModel launch];
     };
     [self.pageContainer addSubview:self.grid];
@@ -104,16 +108,16 @@
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     CGSize size = self.view.bounds.size;
-    if (self.pageContainer.layer.animationKeys.count > 0) {
-        // 判据：入场收缩期间不该有布局落进来。出现这行就说明还有别的地方在
-        // 触发重排，下一版继续收。
-        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"LCOS Launcher: layout during page scale animation scale=%.3f", self.pageScale]];
-    }
     // 尺寸没变就直接返回：出场交接（hideLauncherForLaunchHandoff）留下的那一轮布局
     // 原来会把 grid / dock 的 frame 整段重写，正好落在起播第 1–2 帧上。
     // 页面容器是全屏、绕自己中心缩放，尺寸不变时 bounds / center 也不需要更新。
     if (self.hasLaidOutOnce && CGSizeEqualToSize(size, self.lastLayoutSize)) return;
+    if (self.pageContainer.layer.animationKeys.count > 0) {
+        // 判据：真的重排了、而且正压着页面缩放动画。只在这时记，避免把每次
+        // "空跑一遍布局"都写成异常。
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Launcher: layout during page scale animation scale=%.3f", self.pageScale]];
+    }
     self.hasLaidOutOnce = YES;
     self.lastLayoutSize = size;
     // 布局只排"没有 transform 的那一层"：pageContainer 用 bounds + center 落位，

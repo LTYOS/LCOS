@@ -456,10 +456,11 @@
     self.appearanceSlowFrames = 0;
     self.appearanceLastEased = 0;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"%@: appearance start from=%@ scale=%.3f radius0=%.1f contentReady=%d fast=%d maxFPS=%ld", self.name,
+        @"%@: appearance start from=%@ scale=%.3f radius0=%.1f contentReady=%d fast=%d maxFPS=%ld tap=%.0fms", self.name,
         NSStringFromCGPoint(self.appearanceFromCenter), self.appearanceFromScale,
         self.appearanceFromRadius, contentReady ? 1 : 0, self.appearanceFastFallback ? 1 : 0,
-        (long)UIScreen.mainScreen.maximumFramesPerSecond]];
+        (long)UIScreen.mainScreen.maximumFramesPerSecond,
+        [LCOSLaunchCoordinator millisecondsSinceLaunchRequest]]];
 }
 
 - (void)appearanceTick:(CADisplayLink *)link {
@@ -510,8 +511,13 @@
                 @"%@: appearance hitch %.3fs (timeline held)", self.name, gap]];
         }
         // 第二帧：任务已经提交过一帧，这时再起播桌面页 1.0→0.90。
+        // 桌面点击那条路在点击当下就已经起播（冷启动要等客进程，屏幕上必须马上有反馈），
+        // 这里只在没人收缩过时补一次，避免同一段动画被重起两次。
         if (self.appearanceTickCount == 1) {
-            [[LCOSCore sharedInstance] setDesktopPageScale:0.90 animated:YES duration:kDuration];
+            LCOSLauncherView *pageLauncher = [LCOSCore sharedInstance].launcherView;
+            if (!pageLauncher || pageLauncher.pageScale > 0.95) {
+                [[LCOSCore sharedInstance] setDesktopPageScale:0.90 animated:YES duration:kDuration];
+            }
         }
     }
     // 等不到首帧的兜底走短版：它只是"应用淡入"，不需要 0.26 秒的放大行程。
@@ -772,9 +778,10 @@
     }
     if (self.isBackgroundVisible) return;
     self.launchingBackground = YES;
-    // 进后台：放开前台期间的几何锁定，卡片这条路的窗口化几何仍由宿主自己管
-    // （后台那一套这版不动）。锁定只在"应用全屏在前台"时生效。
-    [[LCOSVirtualWindowCoordinator shared] unlockAllGeometry];
+    // 进后台不再放开几何锁定：卡片就是这张全屏任务视图缩小后的样子，客进程在后台
+    // 也保持 956 / 62·34。以前这里解锁，宿主会用 0.3 秒动画把客进程改成 894 / 顶部 0，
+    // 于是"从后台打开"每次都要再改回来——轻的应用一帧排完看不出来，重的应用就在
+    // 放大动画里重排一次（真机上的"内容跳一下"）。解锁只留回桌面、退回原生界面两条路。
     // Standard mode and native-window tasks have no LCOS virtual switcher.
     // Never replace their real host lifecycle with an empty or borrowed view.
     NSArray<UIView *> *availableTasks = [self.tasks runningTasksFromLCOS:self.fromLCOS];
@@ -882,13 +889,9 @@
         [weakSelf resetTransition];
     };
     NSMutableArray<UIView *> *tasks = [[self.tasks tasksByRecencyFromLCOS:self.fromLCOS] mutableCopy];
-    // 进后台前把每张任务的全屏几何重铺一次。宿主只要在某个时刻还原过
-    // isMaximized / scaleRatio，客内容就会按窗口化几何画在卡片里（"卡片有时变短、
-    // 重新进后台又正常"）。这一步幂等，代价只有一次布局。
-    LCOSVirtualWindowCoordinator *geometryCoordinator = [LCOSVirtualWindowCoordinator shared];
-    for (UIView *task in tasks) {
-        [geometryCoordinator reassertFullscreenForTaskView:task];
-    }
+    // 这里原来每张任务都跑一遍 reassertFullscreenForTaskView（8 个任务就是 8 次布局）。
+    // 它防的是"宿主把客进程还原成窗口化几何"，而几何现在整段锁着、宿主写不进去，
+    // 只剩进后台时的一次无用开销——删掉。
     if (presentedTask && [self.tasks isTaskRunning:presentedTask] && ![tasks containsObject:presentedTask]) [tasks addObject:presentedTask];
     // 桌面进入：3 张、从左侧滑入；应用进入：4 张、焦点是上一个应用。
     self.switcher.desktopEntry = desktopEntry;
