@@ -16,6 +16,8 @@ FOUNDATION_EXPORT void LCOSGuestInstallFirstFrameReporter(void);
 /// 宿主：读客进程写下的首帧时刻（CACurrentMediaTime 同一个系统时钟）。
 /// 读不到、或文件里的时刻比现在早太多，返回 0。50ms 内复用上次结果。
 FOUNDATION_EXPORT CFTimeInterval LCOSHostAppearanceFirstFrameStamp(void);
+/// 不走 50ms 缓存、每次直读文件：等首帧那一刻用它，最多省 50ms。
+FOUNDATION_EXPORT CFTimeInterval LCOSHostAppearanceFirstFrameStampFresh(void);
 
 /// 客进程窗口圆角的共享文件（App Group）。
 /// 应用画面在客进程里，宿主 view 的 cornerRadius / masksToBounds 裁不到它；
