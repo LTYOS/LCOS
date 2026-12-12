@@ -29,9 +29,16 @@ static NSUInteger LCOSPendingVirtualGeneration = 0;
 // 1 = the host previously wanted windowed launches, 0 = already maximized,
 // -1 = no preset is active. Restored as soon as the host has built its window.
 static NSInteger LCOSPreviousMaximizePreference = -1;
+/// 手指点下应用的那一刻。冷启动的体感延迟只能靠它量出来（点 → dispatch → 宿主回调 → 起播）。
+static CFTimeInterval LCOSLaunchRequestTime = 0;
 
 + (BOOL)pendingVirtualLaunchActive {
     return LCOSPendingVirtualApp != nil;
+}
+
++ (double)millisecondsSinceLaunchRequest {
+    if (LCOSLaunchRequestTime <= 0) return -1;
+    return (CACurrentMediaTime() - LCOSLaunchRequestTime) * 1000.0;
 }
 
 + (LCOSAppModel *)pendingVirtualApp {
@@ -87,6 +94,8 @@ static NSInteger LCOSPreviousMaximizePreference = -1;
 }
 
 + (void)showLaunchFailure:(NSString *)message {
+    // 点击那一刻就把桌面页压到了 90%；启动失败要还原，否则用户看到的是"缩放没恢复"。
+    [[LCOSCore sharedInstance] setDesktopPageScale:1.0 animated:YES duration:0.20];
     UIViewController *presenter = LCOSCore.sharedInstance.overlayWindow.rootViewController;
     if (!presenter || presenter.presentedViewController) return;
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"无法打开应用" message:message preferredStyle:UIAlertControllerStyleAlert];
@@ -137,6 +146,7 @@ static NSInteger LCOSPreviousMaximizePreference = -1;
 }
 
 + (void)launchApp:(LCOSAppModel *)app {
+    LCOSLaunchRequestTime = CACurrentMediaTime();
     if (![app prepareLaunch]) return;
     NSString *uuid = app.containerFolderName;
     BOOL fromLCOS = app.launchFromLCOSDesktop;
@@ -216,7 +226,8 @@ static NSInteger LCOSPreviousMaximizePreference = -1;
                 multitask:(BOOL)multitask virtualLaunch:(BOOL)virtualLaunch {
     NSString *uuid = app.containerFolderName;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launch: deep link dispatch %@ UUID=%@ desktop=%d", app.displayName, uuid ?: @"host-will-create", fromLCOS]];
+        @"LCOS Launch: deep link dispatch %@ UUID=%@ desktop=%d tap=%.0fms", app.displayName,
+        uuid ?: @"host-will-create", fromLCOS, [self millisecondsSinceLaunchRequest]]];
     [self logLaunchWindowStateWithReason:@"before dispatch"];
     if (virtualLaunch) {
         [LCOSCore beginLaunchDispatch];
