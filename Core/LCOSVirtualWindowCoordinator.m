@@ -905,6 +905,10 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
     }
 }
 
+- (void)restoreHostChromeIfNoLCOSTaskRemains {
+    if (self.configuredTasks.count == 0) [self setHostChromeSuppressed:NO controller:nil];
+}
+
 static void LCOSShowDock(id self, SEL _cmd) {
     LCOSVirtualWindowCoordinator *coordinator = [LCOSVirtualWindowCoordinator shared];
     // 抑制期间直接不显示。先让宿主的 showDock 播一遍入场弹簧、再把它藏回去，
