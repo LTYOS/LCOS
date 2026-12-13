@@ -2,108 +2,182 @@
 //  LCOSLaunchCurtain.m
 //  LCOS
 //
-//  为什么需要它：冷启动一个客进程要 0.4–0.5 秒，这段时间任务窗口里只有系统白底。
-//  以前宿主必须等客进程报到首帧才敢起播（否则就是把一张白纸从图标位置放大），
-//  屏上于是出现"桌面先收缩 → 空等 → 应用放大"两段。
-//  占位卡把中间那段填上：点击当下就用**应用自己的启动图**起播，首帧到了再交叉淡入。
+//  为什么是"拉伸"而不是等比：参考 iOS 26 录像逐帧看下来，卡片里的画面从头到尾
+//  就是**一个图标被非等比拉伸**成卡片的形状（37% 时卡 163×354，图标也被拉成
+//  163×354），长大过程中图标跟着卡一起变形，2–3 帧后淡成黑底。
+//  等比 aspectFill 的观感完全不同（卡片越大图标越"正常"，像一张缩略图）。
 //
-//  底色不是随便挑的：把图缩到 1x1 取平均色，并夹到不会过亮/过暗的区间，
-//  这样白色启动图也不会变成一张刺眼的白卡。
+//  为什么用 contents 而不用子视图：见头文件。子视图在 CA 动画期间不重排，
+//  小卡里只会露出图标的一块裁切；contents + kCAGravityResize 是渲染服务器直接拉伸。
 //
 
 #import "LCOSLaunchCurtain.h"
 
-static const CGFloat LCOSCurtainIconRatio = 0.26;
-
-/// 1x1 位图上下文取平均色：一次几十微秒，只在冷启动建卡时跑。
-static UIColor *LCOSCurtainAverageColor(UIImage *image) {
-    CGImageRef cgImage = image.CGImage;
-    if (!cgImage) return [UIColor colorWithWhite:0.11 alpha:1.0];
-    unsigned char pixel[4] = {30, 30, 32, 255};
-    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
-    if (space) {
-        CGContextRef context = CGBitmapContextCreate(pixel, 1, 1, 8, 4, space, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
-        if (context) {
-            CGContextSetInterpolationQuality(context, kCGInterpolationMedium);
-            CGContextDrawImage(context, CGRectMake(0, 0, 1, 1), cgImage);
-            CGContextRelease(context);
-        }
-        CGColorSpaceRelease(space);
-    }
-    return [UIColor colorWithRed:pixel[0] / 255.0
-                           green:pixel[1] / 255.0
-                            blue:pixel[2] / 255.0
-                           alpha:1.0];
-}
-
-/// 亮度夹到 0.10–0.78：纯白启动图不再是白卡，纯黑也还看得见边缘。
-static UIColor *LCOSCurtainBalancedColor(UIColor *color) {
-    CGFloat red = 0.0, green = 0.0, blue = 0.0, alpha = 1.0;
-    if (![color getRed:&red green:&green blue:&blue alpha:&alpha]) {
-        return [UIColor colorWithWhite:0.11 alpha:1.0];
-    }
-    CGFloat luminance = 0.299 * red + 0.587 * green + 0.114 * blue;
-    if (luminance < 0.10) {
-        CGFloat lift = 0.10 - luminance;
-        red += lift; green += lift; blue += lift;
-    } else if (luminance > 0.78) {
-        CGFloat drop = luminance - 0.78;
-        red -= drop; green -= drop; blue -= drop;
-    }
-    return [UIColor colorWithRed:MIN(1.0, MAX(0.0, red))
-                           green:MIN(1.0, MAX(0.0, green))
-                            blue:MIN(1.0, MAX(0.0, blue))
-                           alpha:1.0];
-}
+static NSString *const LCOSCurtainBoundsKey = @"lcos.curtain.bounds";
+static NSString *const LCOSCurtainPositionKey = @"lcos.curtain.position";
+static NSString *const LCOSCurtainRadiusKey = @"lcos.curtain.radius";
+static NSString *const LCOSCurtainIconBoundsKey = @"lcos.curtain.icon.bounds";
+static NSString *const LCOSCurtainIconPositionKey = @"lcos.curtain.icon.position";
+static NSString *const LCOSCurtainIconFadeKey = @"lcos.curtain.icon.fade";
 
 @interface LCOSLaunchCurtain ()
-@property (nonatomic, strong) UIImageView *imageView;
-/// YES = 启动图铺满整张卡（scaleAspectFill）；NO = 图标居中，留底色。
-@property (nonatomic, assign) BOOL fillsBounds;
+/// 图标层：contents = 图标，gravity = resize（非等比铺满）。
+@property (nonatomic, strong, nullable) CALayer *iconLayer;
 @end
 
 @implementation LCOSLaunchCurtain
 
-+ (instancetype)curtainWithIcon:(UIImage *)icon launchImage:(UIImage *)launchImage {
++ (instancetype)curtainWithIcon:(UIImage *)icon {
     LCOSLaunchCurtain *curtain = [[LCOSLaunchCurtain alloc] initWithFrame:CGRectZero];
     // 占位卡永远不碰触摸：它盖在应用上，任何一次漏过去的手指都会打断开场手势。
     curtain.userInteractionEnabled = NO;
+    curtain.clipsToBounds = YES;
     curtain.layer.cornerCurve = kCACornerCurveContinuous;
-    UIImage *content = launchImage ?: icon;
-    curtain.backgroundColor = LCOSCurtainBalancedColor(LCOSCurtainAverageColor(content));
-    if (content) {
-        UIImageView *imageView = [[UIImageView alloc] initWithImage:content];
-        imageView.userInteractionEnabled = NO;
-        imageView.layer.cornerCurve = kCACornerCurveContinuous;
-        imageView.layer.masksToBounds = YES;
-        [curtain addSubview:imageView];
-        curtain.imageView = imageView;
-        curtain.fillsBounds = (launchImage != nil);
-        if (curtain.fillsBounds) {
-            imageView.contentMode = UIViewContentModeScaleAspectFill;
-        } else {
-            imageView.contentMode = UIViewContentModeScaleAspectFit;
-        }
+    // 黑底是 iOS 的行为：图标淡掉之后、真画面接上之前，屏上就是一块黑卡。
+    curtain.backgroundColor = UIColor.blackColor;
+    if (icon.CGImage) {
+        CALayer *iconLayer = [CALayer layer];
+        iconLayer.contents = (__bridge id)icon.CGImage;
+        iconLayer.contentsGravity = kCAGravityResize;      // 非等比：跟着卡片变形
+        iconLayer.contentsScale = UIScreen.mainScreen.scale;
+        iconLayer.masksToBounds = NO;
+        [curtain.layer addSublayer:iconLayer];
+        curtain.iconLayer = iconLayer;
     }
     return curtain;
 }
 
-- (void)layoutSubviews {
-    [super layoutSubviews];
-    UIImageView *imageView = self.imageView;
-    if (!imageView) return;
-    CGSize size = self.bounds.size;
-    if (self.fillsBounds) {
-        imageView.bounds = CGRectMake(0, 0, size.width, size.height);
-        imageView.center = CGPointMake(size.width / 2.0, size.height / 2.0);
-        imageView.layer.cornerRadius = 0;
-        return;
+#pragma mark - 逐帧
+
+// 卡片层与图标层永远同一个矩形：圆的角只由卡片层裁，图标层铺满它。
+- (void)applyRect:(CGRect)rect radius:(CGFloat)radius {
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.layer.bounds = CGRectMake(0, 0, rect.size.width, rect.size.height);
+    self.layer.position = CGPointMake(CGRectGetMidX(rect), CGRectGetMidY(rect));
+    self.layer.cornerRadius = MAX(0.0, radius);
+    self.iconLayer.bounds = CGRectMake(0, 0, rect.size.width, rect.size.height);
+    self.iconLayer.position = CGPointMake(rect.size.width / 2.0, rect.size.height / 2.0);
+    [CATransaction commit];
+}
+
+- (void)setIconAlpha:(CGFloat)alpha {
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.iconLayer.opacity = MAX(0.0f, MIN(1.0f, (float)alpha));
+    [CATransaction commit];
+}
+
+#pragma mark - 起播（CA 关键帧）
+
+- (void)startGeometryAnimationFromRect:(CGRect)fromRect
+                                toRect:(CGRect)toRect
+                            fromRadius:(CGFloat)fromRadius
+                              toRadius:(CGFloat)toRadius
+                              duration:(CFTimeInterval)duration
+                                 steps:(NSInteger)steps
+                          iconFadeTime:(CFTimeInterval)iconFadeTime {
+    if (steps < 2 || duration <= 0) return;
+    NSMutableArray *bounds = [NSMutableArray arrayWithCapacity:steps + 1];
+    NSMutableArray *positions = [NSMutableArray arrayWithCapacity:steps + 1];
+    NSMutableArray *radii = [NSMutableArray arrayWithCapacity:steps + 1];
+    NSMutableArray *times = [NSMutableArray arrayWithCapacity:steps + 1];
+    CGPoint fromCenter = CGPointMake(CGRectGetMidX(fromRect), CGRectGetMidY(fromRect));
+    CGPoint toCenter = CGPointMake(CGRectGetMidX(toRect), CGRectGetMidY(toRect));
+    for (NSInteger i = 0; i <= steps; i++) {
+        CGFloat t = (CGFloat)i / (CGFloat)steps;
+        // ease-out 三次方：和显示链接那条曲线同一条，交接时进度才对得上。
+        CGFloat e = 1.0 - pow(1.0 - t, 3.0);
+        [times addObject:@(t)];
+        // 宽高各自插值：正方形图标 → 全屏矩形，中间就是"变形拉伸"。
+        [bounds addObject:[NSValue valueWithCGRect:CGRectMake(0, 0,
+            fromRect.size.width + (toRect.size.width - fromRect.size.width) * e,
+            fromRect.size.height + (toRect.size.height - fromRect.size.height) * e)]];
+        // （上面这行是多行写法：CGRectMake 的 ")"、NSValue 的 "]"、addObject 的 "]"。
+        [positions addObject:[NSValue valueWithCGPoint:
+            CGPointMake(fromCenter.x + (toCenter.x - fromCenter.x) * e,
+                        fromCenter.y + (toCenter.y - fromCenter.y) * e)]];
+        [radii addObject:@(fromRadius + (toRadius - fromRadius) * e)];
     }
-    CGFloat side = MIN(size.width, size.height) * LCOSCurtainIconRatio;
-    imageView.bounds = CGRectMake(0, 0, side, side);
-    imageView.center = CGPointMake(size.width / 2.0, size.height / 2.0);
-    // iOS 图标的圆角比例（约 22.37%），和桌面上的图标同一个观感。
-    imageView.layer.cornerRadius = side * 0.2237;
+    CAKeyframeAnimation *(^keyframe)(NSString *, NSArray *) = ^CAKeyframeAnimation *(NSString *key, NSArray *values) {
+        CAKeyframeAnimation *animation = [CAKeyframeAnimation animationWithKeyPath:key];
+        animation.values = values;
+        animation.keyTimes = times;
+        animation.duration = duration;
+        animation.fillMode = kCAFillModeForwards;
+        animation.removedOnCompletion = NO;
+        return animation;
+    };
+    // 图标层的 bounds/position 与卡片层完全相同（只是相对卡片自己），
+    // 这样动画里每一帧图标都正好铺满卡片，不会露出裁切。
+    NSMutableArray *iconPositions = [NSMutableArray arrayWithCapacity:steps + 1];
+    for (NSValue *value in bounds) {
+        CGSize size = value.CGRectValue.size;
+        [iconPositions addObject:[NSValue valueWithCGPoint:CGPointMake(size.width / 2.0, size.height / 2.0)]];
+    }
+    // 必须在同一个事务里提交并立刻 flush：宿主开窗那段同步代码就在下一行开始，
+    // 晚一帧提交，动画的起点就晚一帧（卡片会先定住一下再走）。
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.layer.bounds = CGRectMake(0, 0, toRect.size.width, toRect.size.height);
+    self.layer.position = toCenter;
+    self.layer.cornerRadius = toRadius;
+    [self.layer addAnimation:keyframe(@"bounds", bounds) forKey:LCOSCurtainBoundsKey];
+    [self.layer addAnimation:keyframe(@"position", positions) forKey:LCOSCurtainPositionKey];
+    [self.layer addAnimation:keyframe(@"cornerRadius", radii) forKey:LCOSCurtainRadiusKey];
+    if (self.iconLayer) {
+        CGSize toSize = toRect.size;
+        self.iconLayer.bounds = CGRectMake(0, 0, toSize.width, toSize.height);
+        self.iconLayer.position = CGPointMake(toSize.width / 2.0, toSize.height / 2.0);
+        [self.iconLayer addAnimation:keyframe(@"bounds", bounds) forKey:LCOSCurtainIconBoundsKey];
+        [self.iconLayer addAnimation:keyframe(@"position", iconPositions) forKey:LCOSCurtainIconPositionKey];
+        // 图标 2–3 帧就淡掉（参考录像 33ms 还亮、67ms 全黑），后面整段是黑卡。
+        CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
+        fade.fromValue = @(1.0);
+        fade.toValue = @(0.0);
+        fade.duration = MAX(0.01, iconFadeTime);
+        fade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseIn];
+        fade.fillMode = kCAFillModeForwards;
+        fade.removedOnCompletion = NO;
+        self.iconLayer.opacity = 0.0f;
+        [self.iconLayer addAnimation:fade forKey:LCOSCurtainIconFadeKey];
+    }
+    [CATransaction commit];
+}
+
+- (CGRect)stopGeometryAnimationFreezingRect:(CGRect)fromRect
+                                     toRect:(CGRect)toRect
+                                     radius:(CGFloat *)outRadius
+                                   progress:(CGFloat *)outProgress {
+    CALayer *cardPresentation = self.layer.presentationLayer ?: self.layer;
+    CALayer *iconPresentation = self.iconLayer.presentationLayer ?: self.iconLayer;
+    CGRect visualBounds = cardPresentation.bounds;
+    CGPoint visualCenter = cardPresentation.position;
+    CGFloat visualRadius = cardPresentation.cornerRadius;
+    CGFloat visualIconOpacity = iconPresentation ? iconPresentation.opacity : 1.0f;
+    CGFloat span = toRect.size.width - fromRect.size.width;
+    CGFloat progress = span > 1.0
+        ? (visualBounds.size.width - fromRect.size.width) / span
+        : 1.0;
+    progress = MAX(0.0, MIN(0.999, progress));
+    [self.layer removeAnimationForKey:LCOSCurtainBoundsKey];
+    [self.layer removeAnimationForKey:LCOSCurtainPositionKey];
+    [self.layer removeAnimationForKey:LCOSCurtainRadiusKey];
+    [self.iconLayer removeAnimationForKey:LCOSCurtainIconBoundsKey];
+    [self.iconLayer removeAnimationForKey:LCOSCurtainIconPositionKey];
+    [self.iconLayer removeAnimationForKey:LCOSCurtainIconFadeKey];
+    // 停动画后模型层会立刻回到终态，所以同一个 runloop 里马上写回眼前这一帧：
+    // 交接那一帧既不会闪一张全屏黑卡，也不会闪一下"图标已经没了"。
+    [self applyRect:CGRectMake(CGRectGetMidX(visualCenter) - visualBounds.size.width / 2.0,
+                               CGRectGetMidY(visualCenter) - visualBounds.size.height / 2.0,
+                               visualBounds.size.width, visualBounds.size.height)
+             radius:visualRadius];
+    [self setIconAlpha:visualIconOpacity];
+    if (outRadius) *outRadius = visualRadius;
+    if (outProgress) *outProgress = progress;
+    return CGRectMake(visualCenter.x - visualBounds.size.width / 2.0,
+                      visualCenter.y - visualBounds.size.height / 2.0,
+                      visualBounds.size.width, visualBounds.size.height);
 }
 
 @end
