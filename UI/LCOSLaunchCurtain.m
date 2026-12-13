@@ -168,8 +168,8 @@ static NSString *const LCOSCurtainIconFadeKey = @"lcos.curtain.icon.fade";
     [self.iconLayer removeAnimationForKey:LCOSCurtainIconFadeKey];
     // 停动画后模型层会立刻回到终态，所以同一个 runloop 里马上写回眼前这一帧：
     // 交接那一帧既不会闪一张全屏黑卡，也不会闪一下"图标已经没了"。
-    [self applyRect:CGRectMake(CGRectGetMidX(visualCenter) - visualBounds.size.width / 2.0,
-                               CGRectGetMidY(visualCenter) - visualBounds.size.height / 2.0,
+    [self applyRect:CGRectMake(visualCenter.x - visualBounds.size.width / 2.0,
+                               visualCenter.y - visualBounds.size.height / 2.0,
                                visualBounds.size.width, visualBounds.size.height)
              radius:visualRadius];
     [self setIconAlpha:visualIconOpacity];
