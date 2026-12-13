@@ -136,7 +136,7 @@
             // 只缩放桌面页：和进后台同一个进度，但不装背景层、不进后台。
             CGFloat travel = MAX(0, -translation.x);
             CGFloat progress = MIN(1.0, travel / MAX(20.0, self.overlay.bounds.size.width * 0.105));
-            [[LCOSCore sharedInstance] setDesktopPageScale:(1.0 - 0.15 * progress) animated:NO duration:0];
+            [[LCOSCore sharedInstance] setDesktopPageScale:(1.0 - 0.04 * progress) animated:NO duration:0];
             return;
         }
         if (self.edgeStartedInBackground) {
@@ -168,7 +168,7 @@
                 [LCOSBackgroundView setBackdropAlpha:progress inHost:self.edgeBackdropHost duration:0];
             }
             // 桌面页和模糊同步：100% → 85%（progress=1），松手由 showBackground 收回到 90%。
-            [[LCOSCore sharedInstance] setDesktopPageScale:(1.0 - 0.15 * progress) animated:NO duration:0];
+            [[LCOSCore sharedInstance] setDesktopPageScale:(1.0 - 0.04 * progress) animated:NO duration:0];
             return;
         }
         if (self.launchingBackground) return;
@@ -352,7 +352,7 @@
     // 原生界面（fromLCOS=NO）回的是 LiveContainer，不属于桌面页这一套。
     if (self.fromLCOS) {
         [[LCOSCore sharedInstance] showDesktopBehindBackground];
-        [[LCOSCore sharedInstance] setDesktopPageScale:0.90 animated:NO duration:0];
+        [[LCOSCore sharedInstance] setDesktopPageScale:0.96 animated:NO duration:0];
         [[LCOSCore sharedInstance] setDesktopPageScale:1.0 animated:YES duration:0.24];
     }
     // 结构式层级：桌面就在任务层下面，任务缩小、淡出时露出的是桌面。
@@ -377,6 +377,7 @@
     if (iconShrink) {
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
             @"LCOSShell: home shrink icon=%@ scale=%.3f", NSStringFromCGRect(homeIcon), homeIconScale]];
+        LCOSAppModel *homeModel = [self.tasks appModelForTask:self.activeTask];
         self.activeTask.layer.masksToBounds = YES;
         // 这段是我们自己在缩任务视图：原生回弹看门狗必须让路，收尾时再放开。
         [[LCOSVirtualWindowCoordinator shared] beginHostTransformHold];
@@ -391,6 +392,8 @@
             [[LCOSVirtualWindowCoordinator shared] endHostTransformHold];
             [self clearEdgeBackdrop];
             [self returnHome];
+            // 图标落地那一下：桌面已经回来了，再让图标先缩一点、弹回原尺寸。
+            if (homeModel) [[LCOSCore sharedInstance].launcherView bounceIconForAppModel:homeModel];
         }];
         return;
     }

@@ -32,10 +32,10 @@
 @property (nonatomic, strong) NSTimer *hostTransformTimer;
 /// 首帧前被整层藏起来的、由桌面启动的任务视图（等任务登记后由 shell 淡入）。
 @property (nonatomic, strong) NSHashTable<UIView *> *deferredAppearanceTasks;
-@property (nonatomic, assign) BOOL savedHostCollapseValid;
-@property (nonatomic, assign) BOOL savedHostCollapse;
 @property (nonatomic, assign) BOOL chromeSuppressed;
-@property (nonatomic, assign) BOOL hostCollapsePrepared;
+/// 启动请求一发出就立起来的抑制旗标：宿主在建窗口时自己会 showDock，
+/// 必须在那之前挡住（冷启动第一个应用漏 Dock 就是它没立起来）。
+@property (nonatomic, assign) BOOL launchChromeSuppressed;
 @property (nonatomic, assign) BOOL LCOSForeground;
 @property (nonatomic, assign) NSUInteger transitionGeneration;
 /// 前台期间被锁定的任务（装饰控制器）。宿主每次写 settings / 约束之后，
@@ -70,7 +70,9 @@
 - (void)reapplyLockedSettingsForSceneController:(UIViewController *)scene;
 - (void)installSceneSafeAreaHooksIfPossible;
 - (void)setHostChromeSuppressed:(BOOL)suppressed controller:(UIViewController *)controller;
-- (void)waitForHostDockCollapseAttempt:(NSUInteger)attempt completion:(void (^)(BOOL collapsed))completion;
+- (BOOL)isHostDockVisible;
+- (BOOL)hideHostDockImmediately;
+- (void)waitForHostDockHideAttempt:(NSUInteger)attempt completion:(void (^)(BOOL hidden))completion;
 - (void)installWindowHooksIfPossible;
 + (UIView *)hostViewForKey:(NSString *)key onController:(UIViewController *)controller;
 - (BOOL)applyStructuralFullscreenToWindow:(id)window allowLayout:(BOOL)allowLayout;
@@ -355,9 +357,9 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
         if (!self.appearanceZoomActive && !animating && bounds.size.width > 0 && bounds.size.height > 0 &&
             !CGRectEqualToRect(view.frame, bounds)) {
             // 这里以前直接写 frame。视图上只要还有一个非 identity 的 transform
-            // （桌面启动时这里有 0.92 的 deferred 缩放），UIKit 就会按缩放反算 bounds：
-            // 440 宽的窗口写一次就变成 476.8，出场缩放的起点随之偏掉
-            // （1.0.157 日志 iconScale=0.151，正确值 72/440=0.164）。先归零再落几何。
+            // （v1.0.172 及以前桌面启动时会有 0.92 的 deferred 缩放，v1.0.173 已删），
+            // UIKit 就会按缩放反算 bounds：440 宽的窗口写一次变成 476.8，出场缩放的
+            // 起点随之偏掉（1.0.157 日志 iconScale=0.151，正确值 68.5/440）。先归零再落几何。
             [self normalizeFullscreenGeometryForTaskView:view];
         }
     }
@@ -411,10 +413,11 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
     //    不动：宿主自己已经用 animateViewAppearance 包了出场。
     if (first && !self.appearanceZoomActive && [LCOSLaunchCoordinator pendingVirtualLaunchActive]) {
         [self.deferredAppearanceTasks addObject:view];
+        // 只藏起来。以前这里还写了 transform 0.92 / cornerRadius 26 / masksToBounds=YES，
+        // 而出场动画结束时没人撤这一组（只有 shell 拿不到客进程标识时才清遮罩），
+        // 真机日志里每条收尾都是 mask=1——落地那一刻渲染服务器还在做离屏遮罩合成。
+        // 起播态由 shell 的 -poseAppearanceForTask: 一次性摆好，这里不要再写几何。
         view.alpha = 0;
-        view.transform = CGAffineTransformMakeScale(0.92, 0.92);
-        view.layer.cornerRadius = 26;
-        view.layer.masksToBounds = YES;
         __weak UIView *weakView = view;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             [self revealDeferredAppearanceForView:weakView animated:YES];
@@ -450,18 +453,14 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
     // shell 正在播图标放大：兜底也不许把 transform 提前掰回 identity。
     if (self.appearanceZoomActive) return;
     [self.deferredAppearanceTasks removeObject:view];
-    void (^apply)(void) = ^{
-        view.alpha = 1;
-        view.transform = CGAffineTransformIdentity;
-        view.layer.cornerRadius = 0;
-    };
+    // 兜底只负责"别让它永远藏着"：几何与圆角归 shell 的出场动画管，这里不碰。
+    void (^apply)(void) = ^{ view.alpha = 1; };
     if (animated) {
-        [UIView animateWithDuration:0.2 delay:0 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState animations:apply completion:^(BOOL finished) {
-            if (finished) view.layer.masksToBounds = NO;
-        }];
+        [UIView animateWithDuration:0.2 delay:0
+             options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState
+                          animations:apply completion:nil];
     } else {
         apply();
-        view.layer.masksToBounds = NO;
     }
     [[LCOSLogManager sharedManager] forceLog:@"LCOS Window: task appearance auto-revealed"];
 }
@@ -816,105 +815,82 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
 
 // MARK: - Dock / chrome
 
-- (BOOL)isHostDockCollapsed {
+- (BOOL)isHostDockVisible {
     id manager = [self dockManager];
-    SEL getCollapsed = NSSelectorFromString(@"isCollapsed");
-    if (!manager || ![manager respondsToSelector:getCollapsed]) return NO;
-    return ((BOOL (*)(id, SEL))objc_msgSend)(manager, getCollapsed);
+    if (!manager) return NO;
+    // Swift 的 @Published var isVisible 暴露成 isVisible；老一点的写法是 isDockHidden。
+    SEL visible = NSSelectorFromString(@"isVisible");
+    if ([manager respondsToSelector:visible]) {
+        return ((BOOL (*)(id, SEL))objc_msgSend)(manager, visible);
+    }
+    SEL hidden = NSSelectorFromString(@"isDockHidden");
+    if ([manager respondsToSelector:hidden]) {
+        return !((BOOL (*)(id, SEL))objc_msgSend)(manager, hidden);
+    }
+    return NO;
 }
 
-- (void)prepareHostForFullscreenCreationWithCompletion:(void (^)(BOOL collapsed))completion {
+// 立刻把宿主 Dock 收起来（不等动画、不等它自己收）：返回是否已经确认不可见。
+// v1.0.173 之前这里读的是 isCollapsed——那是 Dock 的"展开/折叠形状"，不是可见性，
+// 冷启动时它恒为真，于是整段 hideDock 被跳过，开窗那 140–160ms 里宿主 Dock
+// 就露在屏上（真机"冷启动第一个应用漏 Dock"）。
+- (BOOL)hideHostDockImmediately {
+    id manager = [self dockManager];
+    if (!manager) return NO;
+    SEL hide = NSSelectorFromString(@"hideDock");
+    if ([manager respondsToSelector:hide]) {
+        LCOSRunHostAnimationFree(^{
+            ((void (*)(id, SEL))objc_msgSend)(manager, hide);
+        });
+    }
+    return ![self isHostDockVisible];
+}
+
+- (void)prepareHostForFullscreenCreationWithCompletion:(void (^)(BOOL hidden))completion {
     if (!completion) return;
-    id manager = [self dockManager];
-    SEL getCollapsed = NSSelectorFromString(@"isCollapsed");
-    SEL toggleCollapsed = NSSelectorFromString(@"toggleDockCollapse");
-    if (!manager || ![manager respondsToSelector:getCollapsed]) {
-        completion(NO);
-        return;
-    }
-    if (!self.savedHostCollapseValid) {
-        self.savedHostCollapse = [self isHostDockCollapsed];
-        self.savedHostCollapseValid = YES;
-    }
-    if ([self isHostDockCollapsed]) {
-        completion(YES);
-        return;
-    }
-    if (![manager respondsToSelector:toggleCollapsed]) {
-        completion(NO);
-        return;
-    }
-    self.hostCollapsePrepared = YES;
-    LCOSRunHostAnimationFree(^{
-        ((void (*)(id, SEL))objc_msgSend)(manager, toggleCollapsed);
-    });
-    [self waitForHostDockCollapseAttempt:0 completion:completion];
+    BOOL hidden = [self hideHostDockImmediately];
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Launch: host dock hidden before creation=%d visible=%d",
+        hidden ? 1 : 0, [self isHostDockVisible] ? 1 : 0]];
+    [self waitForHostDockHideAttempt:0 completion:completion];
 }
 
-- (void)waitForHostDockCollapseAttempt:(NSUInteger)attempt completion:(void (^)(BOOL collapsed))completion {
-    if ([self isHostDockCollapsed]) {
-        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"LCOS Launch: host dock collapsed before creation waits=%lu", (unsigned long)attempt]];
+- (void)waitForHostDockHideAttempt:(NSUInteger)attempt completion:(void (^)(BOOL hidden))completion {
+    if (![self isHostDockVisible]) {
+        if (attempt > 0) {
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"LCOS Launch: host dock hidden before creation waits=%lu", (unsigned long)attempt]];
+        }
         completion(YES);
         return;
     }
     if (attempt >= 10) {
-        [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: host dock did not report collapsed before creation"];
+        [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: host dock still visible before creation"];
         completion(NO);
         return;
     }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-        [self waitForHostDockCollapseAttempt:attempt + 1 completion:completion];
+        [self hideHostDockImmediately];
+        [self waitForHostDockHideAttempt:attempt + 1 completion:completion];
     });
 }
 
 - (void)setHostChromeSuppressed:(BOOL)suppressed controller:(UIViewController *)controller {
     id manager = [self dockManager];
-    if (self.chromeSuppressed == suppressed) {
+    if (self.chromeSuppressed == suppressed && self.launchChromeSuppressed == suppressed) {
         // 已经抑制过：只在宿主真的又把 Dock 放回来时才再收一次。以前这里无条件
         // hideDock，而 -activateTask: 一次打开会跑两遍、每遍再复查两次——落地后
         // 0.06–0.36 秒里宿主被反复要求隐藏悬浮条，那就是"落地后又动一下"的来源。
-        if (suppressed && ![self isHostDockCollapsed]) {
-            SEL hide = NSSelectorFromString(@"hideDock");
-            if ([manager respondsToSelector:hide]) {
-                LCOSRunHostAnimationFree(^{
-                    ((void (*)(id, SEL))objc_msgSend)(manager, hide);
-                });
-            }
-        }
+        if (suppressed) [self hideHostDockImmediately];
         return;
     }
     self.chromeSuppressed = suppressed;
-    SEL getCollapsed = NSSelectorFromString(@"isCollapsed");
-    SEL toggleCollapsed = NSSelectorFromString(@"toggleDockCollapse");
-    if (suppressed) {
-        if (!self.savedHostCollapseValid && [manager respondsToSelector:getCollapsed]) {
-            self.savedHostCollapse = ((BOOL (*)(id, SEL))objc_msgSend)(manager, getCollapsed);
-            self.savedHostCollapseValid = YES;
-        }
-        if (!self.hostCollapsePrepared && self.savedHostCollapseValid && !self.savedHostCollapse && [manager respondsToSelector:toggleCollapsed]) {
-            // 折叠动画同样是"dock 图标在动"，抑制阶段不允许被看见。
-            LCOSRunHostAnimationFree(^{
-                ((void (*)(id, SEL))objc_msgSend)(manager, toggleCollapsed);
-            });
-        }
-    } else if (self.savedHostCollapseValid && [manager respondsToSelector:toggleCollapsed]) {
-        if (!self.savedHostCollapse) ((void (*)(id, SEL))objc_msgSend)(manager, toggleCollapsed);
-        self.savedHostCollapseValid = NO;
-        self.hostCollapsePrepared = NO;
-        SEL notify = NSSelectorFromString(@"notifyDockCollapseChanged");
-        if ([manager respondsToSelector:notify]) ((void (*)(id, SEL))objc_msgSend)(manager, notify);
-    }
+    self.launchChromeSuppressed = suppressed;
     SEL visibility = NSSelectorFromString(suppressed ? @"hideDock" : @"showDock");
-    self.chromeSuppressed = suppressed;
     self.transitionGeneration++;
     NSUInteger generation = self.transitionGeneration;
     if (suppressed) {
-        if ([manager respondsToSelector:visibility]) {
-            LCOSRunHostAnimationFree(^{
-                ((void (*)(id, SEL))objc_msgSend)(manager, visibility);
-            });
-        }
+        [self hideHostDockImmediately];
     } else {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             if (generation != self.transitionGeneration || self.chromeSuppressed || self.LCOSForeground) return;
@@ -937,7 +913,7 @@ static void LCOSShowDock(id self, SEL _cmd) {
     LCOSVirtualWindowCoordinator *coordinator = [LCOSVirtualWindowCoordinator shared];
     // 抑制期间直接不显示。先让宿主的 showDock 播一遍入场弹簧、再把它藏回去，
     // 用户看到的就是"dock 图标隐藏动画"——原生列表启动应用时尤其明显。
-    if (coordinator.LCOSForeground || coordinator.chromeSuppressed) return;
+    if (coordinator.LCOSForeground || coordinator.chromeSuppressed || coordinator.launchChromeSuppressed) return;
     if (orig_showDock) orig_showDock(self, _cmd);
 }
 
@@ -1317,8 +1293,8 @@ static void LCOSFBSceneUpdate(id self, SEL _cmd, id block) {
             BOOL wasSuppressed = strongSelf.chromeSuppressed;
             [strongSelf setHostChromeSuppressed:YES controller:strongController];
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                @"LCOS Window: chrome re-asserted after %.2fs dock=%d changed=%d",
-                0.35, strongSelf.isHostDockCollapsed ? 1 : 0, wasSuppressed ? 0 : 1]];
+                @"LCOS Window: chrome re-asserted after %.2fs dockVisible=%d changed=%d",
+                0.35, strongSelf.isHostDockVisible ? 1 : 0, wasSuppressed ? 0 : 1]];
         });
         __weak LCOSVirtualWindowCoordinator *weakSelf = self;
         dispatch_async(dispatch_get_main_queue(), ^{

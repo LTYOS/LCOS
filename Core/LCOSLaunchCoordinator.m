@@ -8,6 +8,7 @@
 #import "LCOSVirtualWindowCoordinator.h"
 #import "LCOSAppearanceBridge.h"
 #import "LCOSLaunchCurtain.h"
+#import "LCOSLayout.h"
 #import <QuartzCore/QuartzCore.h>
 #import <objc/message.h>
 
@@ -15,7 +16,6 @@
 + (UIWindowScene *)foregroundWindowScene;
 + (UIWindow *)keyWindowForLaunch;
 + (UIWindow *)hostMainWindowForScene:(UIWindowScene *)windowScene;
-+ (UIView *)dockWindowHostingView;
 + (BOOL)isHostWindowKey:(UIWindow *)host;
 + (void)logLaunchWindowStateWithReason:(NSString *)reason;
 + (BOOL)restoreHostWindowKeyBeforeDispatch;
@@ -96,8 +96,10 @@ static CFTimeInterval LCOSLaunchRequestTime = 0;
 }
 
 + (void)showLaunchFailure:(NSString *)message {
-    // 点击那一刻就把桌面页压到了 90%；启动失败要还原，否则用户看到的是"缩放没恢复"。
+    // 点击那一刻就把桌面页压到 0.96、整页失焦；启动失败要还原，否则用户看到的
+    // 是一张缩着且模糊的桌面。
     [[LCOSCore sharedInstance] setDesktopPageScale:1.0 animated:YES duration:0.20];
+    [[LCOSCore sharedInstance] setDesktopBackdropBlurProgress:0 animated:YES duration:0.20];
     UIViewController *presenter = LCOSCore.sharedInstance.overlayWindow.rootViewController;
     if (!presenter || presenter.presentedViewController) return;
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"无法打开应用" message:message preferredStyle:UIAlertControllerStyleAlert];
@@ -167,9 +169,9 @@ static CFTimeInterval LCOSLaunchRequestTime = 0;
         // An already running task still needs the host's chrome state settled
         // before the desktop uncovers it, otherwise its old window bar shows for
         // the 0.3s the host spends collapsing the Dock.
-        [[LCOSVirtualWindowCoordinator shared] prepareHostForFullscreenCreationWithCompletion:^(BOOL collapsed) {
-            if (!collapsed) {
-                [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: host Dock not collapsed for existing task; window bar may appear"];
+        [[LCOSVirtualWindowCoordinator shared] prepareHostForFullscreenCreationWithCompletion:^(BOOL hidden) {
+            if (!hidden) {
+                [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: host Dock still visible for existing task; window bar may appear"];
             }
             if ([[LCOSTaskRegistry shared] activateTaskWithUUID:uuid fromLCOS:fromLCOS]) {
                 [app finishLaunch];
@@ -212,9 +214,9 @@ static CFTimeInterval LCOSLaunchRequestTime = 0;
         // The host's own rule is hideWindowBar = isCollapsed && isMaximized,
         // evaluated in the new window's first layout. Collapse and wait for the
         // published state before dispatching, then let the host hide its bar.
-        [[LCOSVirtualWindowCoordinator shared] prepareHostForFullscreenCreationWithCompletion:^(BOOL collapsed) {
-            if (!collapsed) {
-                [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: host Dock not collapsed at dispatch; window bar may appear"];
+        [[LCOSVirtualWindowCoordinator shared] prepareHostForFullscreenCreationWithCompletion:^(BOOL hidden) {
+            if (!hidden) {
+                [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: host Dock still visible at dispatch; window bar may appear"];
             }
             [self suppressHostChromeForLaunch];
             [self dispatchLaunchURL:url app:app fromLCOS:fromLCOS multitask:multitask virtualLaunch:YES];
@@ -324,20 +326,6 @@ static CFTimeInterval LCOSLaunchRequestTime = 0;
     return nil;
 }
 
-// Only logging: tells whether MultitaskDockManager's hosting view sits in a
-// window, which is the view hierarchy the host decorates during a launch.
-+ (UIView *)dockWindowHostingView {
-    Class dockClass = NSClassFromString(@"MultitaskDockManager");
-    if (!dockClass) return nil;
-    SEL sharedSelector = NSSelectorFromString(@"shared");
-    if (![dockClass respondsToSelector:sharedSelector]) return nil;
-    id dock = ((id (*)(id, SEL))objc_msgSend)(dockClass, sharedSelector);
-    SEL hostingSelector = NSSelectorFromString(@"windowHostingView");
-    if (!dock || ![dock respondsToSelector:hostingSelector]) return nil;
-    id view = ((id (*)(id, SEL))objc_msgSend)(dock, hostingSelector);
-    return [view isKindOfClass:UIView.class] ? view : nil;
-}
-
 + (BOOL)isHostWindowKey:(UIWindow *)host {
     UIWindow *key = [self keyWindowForLaunch];
     return host && key == host && host.rootViewController != nil;
@@ -348,16 +336,12 @@ static CFTimeInterval LCOSLaunchRequestTime = 0;
     UIWindow *overlay = LCOSCore.sharedInstance.overlayWindow;
     UIWindow *host = [LCOSCore capturedHostMainWindow];
     UIWindow *scan = [self hostMainWindowForScene:[self foregroundWindowScene]];
-    UIView *hosting = [self dockWindowHostingView];
-    NSString *hostingState = !hosting ? @"null" :
-        (hosting.window ? NSStringFromClass(hosting.window.class) : @"no-window");
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launch: window state %@ key=%@ root=%@ overlayKey=%d hostKey=%d host=%@ hostScan=%@ dockHosting=%@",
+        @"LCOS Launch: window state %@ key=%@ root=%@ overlayKey=%d hostKey=%d host=%@ hostScan=%@",
         reason, NSStringFromClass(key.class), NSStringFromClass(key.rootViewController.class),
         overlay.isKeyWindow ? 1 : 0, host.isKeyWindow ? 1 : 0,
         host ? NSStringFromClass(host.class) : @"null",
-        scan ? NSStringFromClass(scan.class) : @"null",
-        hostingState]];
+        scan ? NSStringFromClass(scan.class) : @"null"]];
 }
 
 // LiveContainer's multitask launcher decorates the key window's root controller
@@ -410,26 +394,29 @@ static CFTimeInterval LCOSLaunchRequestTime = 0;
 
 @end
 
-#pragma mark - 冷启动占位卡
+#pragma mark - 打开应用的占位卡
 
-// 点击那一刻起播的占位卡由 **CA 动画**驱动，不用显示链接。
-// 原因（v1.0.172 冷启动日志）：点击之后的 140–160ms 里主线程在宿主开窗上
-// （deep link dispatch → openWindow → presenter ready），显示链接一帧都不会走，
-// 卡片定在图标位置不动、然后突然加速（tap=178ms 时进度本该 0.968，实际只有 0.212）。
-// CA 动画在渲染服务器上执行，主线程被占住照样走；shell 接管时读 presentationLayer
-// 反算真实进度，几何一帧不差地接上。
-static const CFTimeInterval kLCOSCurtainDuration = 0.26;
-static const NSInteger kLCOSCurtainSteps = 26;   // 10ms 一个采样，比 120Hz 还密
+// 点击那一刻起播的卡由 **CA 关键帧**驱动（不是显示链接、也不是 transform）：
+//   1. 主线程在宿主开窗上被占住 140–160ms，显示链接那段一帧都不走；
+//   2. 参考 iOS 26 录像，卡片的矩形是从图标那个**正方形**一路插值到全屏矩形的
+//      （37% 时 163×354），圆角同时从图标的 20pt 长到屏幕的 62pt。用 transform
+//      等比放大做不到：那只会得到一个 72×157 的竖条 + 10pt 圆角（v1.0.172 真机）。
+// 关键帧、图标拉伸、定格都在 LCOSLaunchCurtain 里；这里只负责起播与交接。
+static const CFTimeInterval kLCOSCurtainDuration = 0.29;
+static const NSInteger kLCOSCurtainSteps = 30;   // 10ms 一个采样，比 120Hz 还密
+// 图标在录像里 2–3 帧就淡掉了（33ms 时还很亮、67ms 已全黑），后面整段是黑卡。
+static const CFTimeInterval kLCOSCurtainIconFade = 0.10;
 
 @interface LCOSLaunchCurtainDriver : NSObject
 @property (nonatomic, strong, nullable) LCOSLaunchCurtain *curtain;
-@property (nonatomic, assign) CGFloat fromScale;
-@property (nonatomic, assign) CGPoint fromCenter;
-@property (nonatomic, assign) CGPoint toCenter;
+@property (nonatomic, assign) CGRect fromRect;
+@property (nonatomic, assign) CGRect toRect;
 + (instancetype)sharedDriver;
-- (void)startWithCurtain:(LCOSLaunchCurtain *)curtain fromCenter:(CGPoint)fromCenter scale:(CGFloat)scale toCenter:(CGPoint)toCenter;
-/// 卡此刻在屏幕上的真实缓出进度（读 presentationLayer，不是自己记的账）。
-- (CGFloat)currentProgress;
+- (void)startWithCurtain:(LCOSLaunchCurtain *)curtain
+                fromRect:(CGRect)fromRect
+                  toRect:(CGRect)toRect
+              fromRadius:(CGFloat)fromRadius
+                toRadius:(CGFloat)toRadius;
 - (void)stop;
 @end
 
@@ -444,70 +431,25 @@ static const NSInteger kLCOSCurtainSteps = 26;   // 10ms 一个采样，比 120H
     return driver;
 }
 
-- (void)startWithCurtain:(LCOSLaunchCurtain *)curtain fromCenter:(CGPoint)fromCenter scale:(CGFloat)scale toCenter:(CGPoint)toCenter {
+- (void)startWithCurtain:(LCOSLaunchCurtain *)curtain
+                fromRect:(CGRect)fromRect
+                  toRect:(CGRect)toRect
+              fromRadius:(CGFloat)fromRadius
+                toRadius:(CGFloat)toRadius {
     [self stop];
     self.curtain = curtain;
-    self.fromCenter = fromCenter;
-    self.fromScale = MAX(0.02, scale);
-    self.toCenter = toCenter;
-    [self installCurtainAnimations];
-}
-
-// 与 -appearanceTick: 同一条曲线：0.26 秒、ease-out 三次方、26 个采样点做关键帧。
-// 模型层直接落到终态：动画跑完不撤（fillMode forwards），谁把它摘掉时卡片不会弹回复位。
-- (void)installCurtainAnimations {
-    CALayer *layer = self.curtain.layer;
-    if (!layer) return;
-    NSMutableArray *scales = [NSMutableArray arrayWithCapacity:kLCOSCurtainSteps + 1];
-    NSMutableArray *positions = [NSMutableArray arrayWithCapacity:kLCOSCurtainSteps + 1];
-    NSMutableArray *times = [NSMutableArray arrayWithCapacity:kLCOSCurtainSteps + 1];
-    for (NSInteger i = 0; i <= kLCOSCurtainSteps; i++) {
-        CGFloat t = (CGFloat)i / (CGFloat)kLCOSCurtainSteps;
-        CGFloat e = 1.0 - pow(1.0 - t, 3.0);
-        [times addObject:@(t)];
-        [scales addObject:@(self.fromScale + (1.0 - self.fromScale) * e)];
-        [positions addObject:[NSValue valueWithCGPoint:
-            CGPointMake(self.fromCenter.x + (self.toCenter.x - self.fromCenter.x) * e,
-                        self.fromCenter.y + (self.toCenter.y - self.fromCenter.y) * e)]];
-    }
-    CAKeyframeAnimation *scaleAnim = [CAKeyframeAnimation animationWithKeyPath:@"transform.scale"];
-    scaleAnim.values = scales;
-    scaleAnim.keyTimes = times;
-    scaleAnim.duration = kLCOSCurtainDuration;
-    scaleAnim.fillMode = kCAFillModeForwards;
-    scaleAnim.removedOnCompletion = NO;
-    CAKeyframeAnimation *positionAnim = [CAKeyframeAnimation animationWithKeyPath:@"position"];
-    positionAnim.values = positions;
-    positionAnim.keyTimes = times;
-    positionAnim.duration = kLCOSCurtainDuration;
-    positionAnim.fillMode = kCAFillModeForwards;
-    positionAnim.removedOnCompletion = NO;
-    // 必须在同一个事务里提交并立刻 flush：宿主开窗那段同步代码就在下一行开始，
-    // 晚一帧提交，动画的起点就晚一帧（卡片会先定住一下再走）。
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    layer.transform = CATransform3DIdentity;
-    layer.position = self.toCenter;
-    [layer addAnimation:scaleAnim forKey:@"lcos.curtain.scale"];
-    [layer addAnimation:positionAnim forKey:@"lcos.curtain.position"];
-    [CATransaction commit];
-}
-
-- (CGFloat)currentProgress {
-    LCOSLaunchCurtain *curtain = self.curtain;
-    if (!curtain) return 0;
-    CALayer *presentation = curtain.layer.presentationLayer ?: curtain.layer;
-    CGFloat scale = presentation.transform.m11;
-    CGFloat span = 1.0 - self.fromScale;
-    if (span < 0.001) return 1.0;
-    CGFloat progress = (scale - self.fromScale) / span;
-    return MAX(0.0, MIN(0.999, progress));
+    self.fromRect = fromRect;
+    self.toRect = toRect;
+    [curtain startGeometryAnimationFromRect:fromRect
+                                     toRect:toRect
+                                 fromRadius:fromRadius
+                                   toRadius:toRadius
+                                   duration:kLCOSCurtainDuration
+                                      steps:kLCOSCurtainSteps
+                               iconFadeTime:kLCOSCurtainIconFade];
 }
 
 - (void)stop {
-    LCOSLaunchCurtain *curtain = self.curtain;
-    [curtain.layer removeAnimationForKey:@"lcos.curtain.scale"];
-    [curtain.layer removeAnimationForKey:@"lcos.curtain.position"];
     self.curtain = nil;
 }
 
@@ -519,27 +461,29 @@ static const NSInteger kLCOSCurtainSteps = 26;   // 10ms 一个采样，比 120H
     [self cancelLaunchCurtain];
     UIWindow *overlay = [LCOSCore sharedInstance].overlayWindow;
     if (!model || !overlay || CGRectIsEmpty(iconFrame)) return;
-    CGSize hostSize = overlay.bounds.size;
-    if (hostSize.width < 1 || hostSize.height < 1) return;
-    CGFloat scale = iconFrame.size.width / hostSize.width;
-    if (scale < 0.05 || scale > 0.6) return;
-    // 只用在已经预热好的启动图上：现场渲染要 10–40ms，正好压在开场第一帧上。
-    UIImage *launch = [model cachedLaunchImage];
-    LCOSLaunchCurtain *curtain = [LCOSLaunchCurtain curtainWithIcon:model.icon launchImage:launch];
-    curtain.frame = overlay.bounds;
+    CGRect hostRect = overlay.bounds;
+    if (hostRect.size.width < 1 || hostRect.size.height < 1) return;
+    // 起点必须是图标本体那个正方形（不是含标签的整格）：图标格 68.5×91.5 的中心
+    // 比图标中心低 11.5pt，卡片会从标签底下长出来。
+    CGFloat iconSide = MIN(iconFrame.size.width, iconFrame.size.height);
+    if (iconSide < 20.0 || iconSide > hostRect.size.width * 0.6) return;
+    CGRect fromRect = CGRectMake(CGRectGetMidX(iconFrame) - iconSide / 2.0,
+                                 CGRectGetMidY(iconFrame) - iconSide / 2.0,
+                                 iconSide, iconSide);
+    LCOSLaunchCurtain *curtain = [LCOSLaunchCurtain curtainWithIcon:model.icon];
+    curtain.frame = hostRect;
     curtain.layer.cornerRadius = LCOSDisplayCornerRadius();
-    curtain.layer.masksToBounds = YES;
-    CGPoint center = CGPointMake(CGRectGetMidX(iconFrame), CGRectGetMidY(iconFrame));
-    curtain.transform = CGAffineTransformMakeScale(scale, scale);
-    curtain.center = center;
     [overlay addSubview:curtain];
+    CGFloat fromRadius = MIN([LCOSLayout value:@"cornerRadius"], iconSide / 2.0);
+    CGFloat toRadius = LCOSDisplayCornerRadius();
     [[LCOSLaunchCurtainDriver sharedDriver] startWithCurtain:curtain
-                                                 fromCenter:center
-                                                      scale:scale
-                                                   toCenter:CGPointMake(hostSize.width / 2.0, hostSize.height / 2.0)];
+                                                    fromRect:fromRect
+                                                      toRect:hostRect
+                                                  fromRadius:fromRadius
+                                                    toRadius:toRadius];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launch: curtain up icon=%@ launch=%@ scale=%.3f",
-        model.icon ? @"1" : @"0", launch ? @"1" : @"0", scale]];
+        @"LCOS Launch: curtain up icon=%@ from=%@ radius=%.1f->%.1f duration=%.2f",
+        model.icon ? @"1" : @"0", NSStringFromCGRect(fromRect), fromRadius, toRadius, kLCOSCurtainDuration]];
     // 1.6 秒还没被 shell 接管（宿主始终没建出窗口）：自己撤掉，把桌面还回去。
     __weak LCOSLaunchCurtain *weakCurtain = curtain;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -547,9 +491,12 @@ static const NSInteger kLCOSCurtainSteps = 26;   // 10ms 一个采样，比 120H
         [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: curtain timed out without a host window"];
         [LCOSLaunchCoordinator cancelLaunchCurtain];
         [[LCOSCore sharedInstance] setDesktopPageScale:1.0 animated:YES duration:0.20];
+        [[LCOSCore sharedInstance] setDesktopBackdropBlurProgress:0 animated:YES duration:0.20];
     });
 }
 
+// 把卡交给壳：按屏幕上那一帧的真实矩形定格，再返回它已经走到的进度。
+// 壳的显示链接拿到同一个进度，从这一刻起逐帧接管，一帧都不会错位。
 + (LCOSLaunchCurtain *)takeLaunchCurtainWithProgress:(CGFloat *)outProgress {
     LCOSLaunchCurtainDriver *driver = [LCOSLaunchCurtainDriver sharedDriver];
     LCOSLaunchCurtain *curtain = driver.curtain;
@@ -557,21 +504,16 @@ static const NSInteger kLCOSCurtainSteps = 26;   // 10ms 一个采样，比 120H
         if (outProgress) *outProgress = 0;
         return nil;
     }
-    // 读屏幕上那一帧的真实进度（CA 动画的 presentationLayer）：主线程被开窗占住的
-    // 那 150ms 里 CA 已经走了一大半，这里必须按"视觉实际在哪"交接，不能按自己记的账。
-    CGFloat progress = [driver currentProgress];
-    // 定格：把当前视觉状态写回模型层，再撤掉 CA 动画，随后由 shell 逐帧接管。
-    CALayer *presentation = curtain.layer.presentationLayer;
-    CGAffineTransform visual = presentation
-        ? CATransform3DGetAffineTransform(presentation.transform)
-        : curtain.transform;
-    CGPoint visualCenter = presentation ? presentation.position : curtain.center;
+    CGFloat radius = 0, progress = 0;
+    CGRect visual = [curtain stopGeometryAnimationFreezingRect:driver.fromRect
+                                                       toRect:driver.toRect
+                                                       radius:&radius
+                                                     progress:&progress];
     [driver stop];
-    curtain.transform = visual;
-    curtain.center = visualCenter;
-    if (outProgress) *outProgress = MAX(0, MIN(0.999, progress));
+    if (outProgress) *outProgress = progress;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launch: curtain adopted progress=%.3f", progress]];
+        @"LCOS Launch: curtain adopted progress=%.3f rect=%@ radius=%.1f",
+        progress, NSStringFromCGRect(visual), radius]];
     return curtain;
 }
 

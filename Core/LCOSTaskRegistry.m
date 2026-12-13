@@ -364,7 +364,7 @@ static void LCOSPresenterReady(id self, SEL _cmd) {
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"LCOS Task: activating verified task UUID=%@ shell=%@",
         record.uuid ?: @"pending", record.fromLCOS ? @"LCOSShell" : @"NativeShell"]];
-    ((void (*)(id, SEL, UIView *))objc_msgSend)(shell, @selector(presentTask:), view);
+    ((void (*)(id, SEL, UIView *))objc_msgSend)(shell, @selector(presentTaskAlreadyActivated:), view);
     [LCOSLaunchCoordinator completeLaunchIfTaskReady:view];
 }
 

@@ -12,9 +12,6 @@
 static NSString *const kLCOSAppsDirectory = @"Applications";
 
 @interface LCOSAppModel ()
-- (NSDictionary *)bundleInfo;
-- (nullable UIImage *)renderLaunchStoryboard;
-- (nullable UIImage *)loadLaunchImageFile;
 @end
 
 @implementation LCOSAppModel {
@@ -23,8 +20,6 @@ static NSString *const kLCOSAppsDirectory = @"Applications";
     NSString *_bundlePath;
     NSString *_containerFolderName;
     UIImage *_icon;
-    UIImage *_launchImage;
-    BOOL _launchImageResolved;
 }
 
 - (instancetype)initWithBundlePath:(NSString *)bundlePath {
@@ -85,149 +80,6 @@ static NSString *const kLCOSAppsDirectory = @"Applications";
         }
     }
     return self;
-}
-
-#pragma mark - 启动图
-
-// 应用自己的启动屏。四种来源，按 iOS 的优先级：
-//   1. UILaunchStoryboardName（默认 LaunchScreen）→ <bundle>/LaunchScreen.storyboardc，宿主编译不了它，
-//      但可以按"读 bundle"的方式实例化并渲染成一张图；
-//   2. UILaunchScreen 字典（iOS 14 起 Xcode 模板的默认写法：UIColorName / UIImageName）；
-//   3. UILaunchImageFile 指定的旧式启动图（bundle 根目录的 png）；
-//   4. 都没有 → nil，调用方退回图标卡。
-// v1.0.172：以前只认 1 和 3，侧载应用绝大多数走的是 2，所以实测四个应用全是
-// "none (icon fallback)"，换画面时展开的是一张大图标而不是应用自己的启动屏。
-// 渲染必须在主线程（UIKit），一次约 10–40ms；模型里缓存，同一进程只做一次。
-- (nullable UIImage *)launchImage {
-    if (_launchImageResolved) return _launchImage;
-    _launchImageResolved = YES;
-    UIImage *image = nil;
-    @try {
-        image = [self renderLaunchStoryboard];
-    } @catch (NSException *exception) {
-        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"LCOS LaunchScreen: %@ storyboard threw %@", _displayName ?: @"?", exception.name ?: @"?"]];
-    }
-    if (!image) {
-        @try {
-            image = [self renderLaunchScreenDictionary];
-        } @catch (NSException *exception) {
-            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                @"LCOS LaunchScreen: %@ launchScreen dict threw %@",
-                _displayName ?: @"?", exception.name ?: @"?"]];
-        }
-    }
-    if (!image) {
-        @try {
-            image = [self loadLaunchImageFile];
-        } @catch (NSException *exception) {}
-    }
-    _launchImage = image;
-    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS LaunchScreen: %@ %@", _displayName ?: @"?",
-        image ? [NSString stringWithFormat:@"rendered %.0fx%.0f", image.size.width, image.size.height] : @"none (icon fallback)"]];
-    return image;
-}
-
-- (nullable UIImage *)cachedLaunchImage {
-    return _launchImageResolved ? _launchImage : nil;
-}
-
-- (NSDictionary *)bundleInfo {
-    static NSMutableDictionary<NSString *, NSDictionary *> *cache = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{ cache = [NSMutableDictionary dictionary]; });
-    NSString *key = _bundlePath ?: @"";
-    if (!key.length) return @{};
-    NSDictionary *cached = cache[key];
-    if (cached) return cached;
-    NSDictionary *plist = [NSDictionary dictionaryWithContentsOfFile:
-        [_bundlePath stringByAppendingPathComponent:@"Info.plist"]] ?: @{};
-    cache[key] = plist;
-    return plist;
-}
-
-- (UIImage *)renderLaunchStoryboard {
-    NSDictionary *info = [self bundleInfo];
-    NSString *name = info[@"UILaunchStoryboardName"];
-    if (![name isKindOfClass:NSString.class] || !name.length) name = @"LaunchScreen";
-    NSString *storyboardPath = [_bundlePath stringByAppendingPathComponent:
-        [name stringByAppendingPathExtension:@"storyboardc"]];
-    if (![[NSFileManager defaultManager] fileExistsAtPath:storyboardPath]) return nil;
-    NSBundle *bundle = [NSBundle bundleWithPath:_bundlePath];
-    if (!bundle) return nil;
-    UIStoryboard *storyboard = [UIStoryboard storyboardWithName:name bundle:bundle];
-    if (!storyboard) return nil;
-    UIViewController *controller = [storyboard instantiateInitialViewController];
-    UIView *view = controller.view;
-    if (!view) return nil;
-    // 启动屏是按屏幕尺寸排的：按当前屏幕给一次 frame，再强制排一次。
-    CGSize size = UIScreen.mainScreen.bounds.size;
-    if (size.width < 1 || size.height < 1) return nil;
-    view.frame = CGRectMake(0, 0, size.width, size.height);
-    [view setNeedsLayout];
-    [view layoutIfNeeded];
-    UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat defaultFormat];
-    format.opaque = YES;
-    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:size format:format];
-    return [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
-        [view.layer renderInContext:context.CGContext];
-    }];
-}
-
-// iOS 14 起 Xcode 模板默认写的是 UILaunchScreen 字典（不是一个 storyboard）。
-// 只认真正配置过颜色或图片的那些：空字典等于"一张纯背景色"，那还不如图标卡。
-- (UIImage *)renderLaunchScreenDictionary {
-    NSDictionary *info = [self bundleInfo];
-    id screen = info[@"UILaunchScreen"];
-    if (![screen isKindOfClass:NSDictionary.class]) return nil;
-    NSDictionary *dict = (NSDictionary *)screen;
-    NSString *colorName = [dict[@"UIColorName"] isKindOfClass:NSString.class] ? dict[@"UIColorName"] : nil;
-    NSString *imageName = [dict[@"UIImageName"] isKindOfClass:NSString.class] ? dict[@"UIImageName"] : nil;
-    if (!colorName.length && !imageName.length) return nil;
-    NSBundle *bundle = [NSBundle bundleWithPath:_bundlePath];
-    if (!bundle) return nil;
-    CGSize size = UIScreen.mainScreen.bounds.size;
-    if (size.width < 1 || size.height < 1) return nil;
-    UIColor *background = UIColor.systemBackgroundColor;
-    if (colorName.length) {
-        UIColor *named = [UIColor colorNamed:colorName inBundle:bundle compatibleWithTraitCollection:nil];
-        if (named) background = named;
-    }
-    UIImage *mark = imageName.length
-        ? [UIImage imageNamed:imageName inBundle:bundle compatibleWithTraitCollection:nil]
-        : nil;
-    UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat defaultFormat];
-    format.opaque = YES;
-    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:size format:format];
-    return [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
-        CGContextRef cg = context.CGContext;
-        CGContextSetFillColorWithColor(cg, background.CGColor);
-        CGContextFillRect(cg, CGRectMake(0, 0, size.width, size.height));
-        if (mark) {
-            // iOS 按图片原始尺寸居中放；只有在超过屏宽 80% 时才按比例缩。
-            CGSize natural = mark.size;
-            if (natural.width > 0 && natural.height > 0) {
-                CGFloat scale = MIN(1.0, (size.width * 0.8) / natural.width);
-                CGSize drawSize = CGSizeMake(natural.width * scale, natural.height * scale);
-                [mark drawInRect:CGRectMake((size.width - drawSize.width) / 2.0,
-                                            (size.height - drawSize.height) / 2.0,
-                                            drawSize.width, drawSize.height)];
-            }
-        }
-    }];
-}
-
-- (UIImage *)loadLaunchImageFile {
-    NSDictionary *info = [self bundleInfo];
-    NSString *base = info[@"UILaunchImageFile"];
-    if (![base isKindOfClass:NSString.class] || !base.length) base = @"LaunchImage";
-    for (NSString *suffix in @[@"@3x.png", @"@2x.png", @".png"]) {
-        NSString *path = [_bundlePath stringByAppendingPathComponent:[base stringByAppendingString:suffix]];
-        UIImage *image = [UIImage imageWithContentsOfFile:path];
-        if (image) return image;
-    }
-    return nil;
 }
 
 - (NSURL *)launchURL {

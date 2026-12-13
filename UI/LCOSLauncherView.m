@@ -15,16 +15,20 @@
 #import "LCOSVirtualWindowCoordinator.h"
 #import "LCOSWallpaper.h"
 
+// 纯高斯模糊、不带系统灰色调（和 dock 用的是同一个私有类）。
+@interface UICustomBlurEffect : UIBlurEffect
++ (instancetype)effectWithBlurRadius:(CGFloat)radius;
+@end
+
 @interface LCOSLauncherView ()
+/// 打开应用 / 进后台时盖在整页之上的模糊层。只模糊、不压暗：
+/// 参考录像里桌面在开场那 0.3 秒只掉了一点点亮度，而且全部来自页面缩小露出的黑边。
+@property (nonatomic, strong) UIVisualEffectView *backdropBlurView;
+- (void)installBackdropBlurIfNeeded;
 /// 上一次真正排版用的尺寸。尺寸没变就不再重排：出场交接引起的布局原来每次都会
 /// 落在起播第 1–2 帧，把整页 grid / dock 重写一遍，是起步掉帧的来源之一。
 @property (nonatomic, assign) CGSize lastLayoutSize;
 @property (nonatomic, assign) BOOL hasLaidOutOnce;
-/// 启动图预渲染队列（v1.0.172）：先当前页，每 150ms 一张，出场动画期间暂停。
-@property (nonatomic, strong) NSMutableArray<LCOSAppModel *> *launchImagePrewarmQueue;
-- (void)scheduleLaunchImagePrewarm:(NSArray<LCOSAppModel *> *)apps;
-- (void)prewarmNextLaunchImage;
-- (void)rescheduleLaunchImagePrewarmAfter:(CFTimeInterval)delay;
 @end
 
 @implementation LCOSLauncherView
@@ -94,8 +98,11 @@
         }
         // 点击当下就让桌面页开始收缩：冷启动要等客进程起来（0.5–1.5 秒），
         // 这段时间屏幕上必须马上有反馈，否则就是"点了没反应"。
-        // 出场那条显示链接会检查页面是否已经在 0.90，不会把它重起一次。
-        [[LCOSCore sharedInstance] setDesktopPageScale:0.90 animated:YES duration:0.26];
+        // 出场那条显示链接会检查页面是否已经在 0.96，不会把它重起一次。
+        [[LCOSCore sharedInstance] setDesktopPageScale:0.96 animated:YES duration:0.29];
+        // 模糊跟着手指落下的那一帧就起：参考录像里 33ms 的桌面已经失焦，页面缩放
+        // 和模糊是同时发生的两件事，不是先缩再糊。
+        [[LCOSCore sharedInstance] setDesktopBackdropBlurProgress:1.0 animated:YES duration:0.10];
         [appModel launch];
     };
     [self.pageContainer addSubview:self.grid];
@@ -104,60 +111,15 @@
     NSArray<LCOSAppModel *> *installedApps = [LCOSAppModel allInstalledApps];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Launcher: grid population stage, apps=%lu", (unsigned long)installedApps.count]];
     [self.grid setApps:installedApps];
-    // 启动图预渲染：点击那一刻只能用已经缓存的图（现场渲染 10–40ms 会压掉开场帧）。
-    // v1.0.172：不再一上来就全量渲染——以前 55 个应用 × 每 80ms 一张，进桌面后
-    // 整整 5 秒都在压主线程，用户点图标正好落在这串里（冷启动日志 07:24:18–23）。
-    [self scheduleLaunchImagePrewarm:installedApps];
-
     [[LCOSLogManager sharedManager] forceLog:@"LCOS Launcher: dock allocation stage"];
     self.dock = [[LCOSDock alloc] initWithFrame:CGRectZero];
     [self.pageContainer addSubview:self.dock];
+    [self installBackdropBlurIfNeeded];
     
     // The shared floating button remains above the launcher and acts as its
     // close button. Do not create a second button with a different position.
 
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Launcher UI loaded, view bounds: %@", NSStringFromCGRect(self.view.bounds)]];
-}
-
-// 预热顺序：当前页优先（用户最可能点的就是这一页），其余排在后面。
-// 桌面刚上屏的 0.6 秒先不渲，避开"进桌面"那几帧。
-- (void)scheduleLaunchImagePrewarm:(NSArray<LCOSAppModel *> *)apps {
-    NSArray *currentPage = [self.grid modelsForCurrentPage];
-    NSMutableArray *ordered = [NSMutableArray arrayWithCapacity:apps.count];
-    NSMutableSet *seen = [NSMutableSet set];
-    for (LCOSAppModel *model in currentPage) {
-        if (![model isKindOfClass:LCOSAppModel.class] || [seen containsObject:model]) continue;
-        [ordered addObject:model];
-        [seen addObject:model];
-    }
-    for (LCOSAppModel *model in apps) {
-        if (![model isKindOfClass:LCOSAppModel.class] || [seen containsObject:model]) continue;
-        [ordered addObject:model];
-        [seen addObject:model];
-    }
-    self.launchImagePrewarmQueue = ordered;
-    [self rescheduleLaunchImagePrewarmAfter:0.60];
-}
-
-- (void)prewarmNextLaunchImage {
-    if (self.launchImagePrewarmQueue.count == 0) return;
-    // 出场/回桌面动画期间一张都不渲：单张 10–40ms，正好能压掉一帧。
-    if ([LCOSLaunchCoordinator pendingVirtualLaunchActive] ||
-        [LCOSVirtualWindowCoordinator shared].appearanceZoomActive) {
-        [self rescheduleLaunchImagePrewarmAfter:0.20];
-        return;
-    }
-    LCOSAppModel *model = self.launchImagePrewarmQueue.firstObject;
-    [self.launchImagePrewarmQueue removeObjectAtIndex:0];
-    (void)[model launchImage];   // 渲染一次，缓存在模型里
-    [self rescheduleLaunchImagePrewarmAfter:0.15];
-}
-
-- (void)rescheduleLaunchImagePrewarmAfter:(CFTimeInterval)delay {
-    __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [weakSelf prewarmNextLaunchImage];
-    });
 }
 
 - (void)reloadWallpaper {
@@ -182,8 +144,8 @@
     self.hasLaidOutOnce = YES;
     self.lastLayoutSize = size;
     // 布局只排"没有 transform 的那一层"：pageContainer 用 bounds + center 落位，
-    // 绝不先归零 transform 再写回 pageScale——那会把正在播的 1.0→0.90 动画当场
-    // 掐掉，真机上就是"桌面图标啪一下闪现到 90%"。transform 只由 updatePageScale: 改。
+    // 绝不先归零 transform 再写回 pageScale——那会把正在播的 1.0→0.96 动画当场
+    // 掐掉，真机上就是"桌面图标啪一下闪现到 0.96"。transform 只由 updatePageScale: 改。
     UIView *container = self.pageContainer;
     if (container) {
         container.bounds = CGRectMake(0, 0, size.width, size.height);
@@ -205,12 +167,49 @@
     }
 }
 
+- (void)bounceIconForAppModel:(LCOSAppModel *)appModel {
+    [self.grid bounceIconForAppModel:appModel];
+}
+
 - (CGRect)iconFrameForAppModel:(LCOSAppModel *)appModel inView:(UIView *)view {
     return [self.grid iconFrameForAppModel:appModel inView:view];
 }
 
 - (CGRect)iconFrameForAppModel:(LCOSAppModel *)appModel onCurrentPageInView:(UIView *)view {
     return [self.grid iconFrameForAppModel:appModel onCurrentPageInView:view];
+}
+
+// 整页失焦用的模糊层：挂在最上面，盖住壁纸、图标、dock；不接收触摸。
+- (void)installBackdropBlurIfNeeded {
+    if (self.backdropBlurView) return;
+    Class customBlur = NSClassFromString(@"UICustomBlurEffect");
+    UIBlurEffect *effect = nil;
+    if (customBlur && [customBlur respondsToSelector:@selector(effectWithBlurRadius:)]) {
+        effect = [customBlur effectWithBlurRadius:26.0];
+    }
+    if (!effect) effect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial];
+    UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:effect];
+    blur.userInteractionEnabled = NO;
+    blur.accessibilityElementsHidden = YES;
+    blur.frame = self.view.bounds;
+    blur.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    blur.alpha = 0.0;
+    [self.view insertSubview:blur aboveSubview:self.pageContainer];
+    self.backdropBlurView = blur;
+}
+
+- (void)setBackdropBlurProgress:(CGFloat)progress animated:(BOOL)animated duration:(NSTimeInterval)duration {
+    CGFloat clamped = MAX(0.0, MIN(1.0, progress));
+    UIVisualEffectView *blur = self.backdropBlurView;
+    if (!blur) return;
+    if (animated && duration > 0.001) {
+        [UIView animateWithDuration:duration delay:0
+             options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
+                          animations:^{ blur.alpha = clamped; }
+                          completion:nil];
+    } else {
+        blur.alpha = clamped;
+    }
 }
 
 - (void)updatePageScale:(CGFloat)scale {

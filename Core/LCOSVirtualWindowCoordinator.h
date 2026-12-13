@@ -13,11 +13,13 @@
 /// 任务正在播"从图标放大"的出场动画：期间不要写 frame / 圆角，
 /// 否则 transform 会被掰回全屏，用户只看到最后一帧闪一下。
 @property (nonatomic, assign) BOOL appearanceZoomActive;
-/// 折叠/恢复宿主 Dock。只用于 guest 安全区，窗口栏已由结构式全屏接管。
+/// 隐藏/恢复宿主 Dock。只用于 guest 安全区，窗口栏已由结构式全屏接管。
 - (void)setHostChromeSuppressed:(BOOL)suppressed controller:(UIViewController *)controller;
-/// 派发前折叠宿主 Dock，并等到 isCollapsed 真正翻转。
-- (void)prepareHostForFullscreenCreationWithCompletion:(void (^)(BOOL collapsed))completion;
-- (BOOL)isHostDockCollapsed;
+/// 派发前把宿主 Dock 收起来，并等到 isVisible 真正变成不可见。
+- (void)prepareHostForFullscreenCreationWithCompletion:(void (^)(BOOL hidden))completion;
+/// 宿主 Dock 此刻是否可见（isVisible / isDockHidden）。以前读的是 isCollapsed——
+/// 那是 Dock 的折叠形状，不是可见性。
+- (BOOL)isHostDockVisible;
 /// 诊断用：结构式全屏是否已落到该任务视图上、guest 内容是否有尺寸。
 /// 启动交接不再等待它——桌面在宿主窗口里位于任务之下，撤桌面已不存在。
 - (BOOL)isFullscreenSettledForView:(UIView *)view;

@@ -57,6 +57,10 @@
     return self;
 }
 
+- (CGRect)iconBodyFrame {
+    return self.iconImageView.frame;
+}
+
 - (void)layoutSubviews {
     [super layoutSubviews];
     CGFloat w = self.bounds.size.width;
