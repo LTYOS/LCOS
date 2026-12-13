@@ -12,6 +12,7 @@
 #import "LCOSCore.h"
 #import "LCOSTaskRegistry.h"
 #import "LCOSLaunchCoordinator.h"
+#import "LCOSVirtualWindowCoordinator.h"
 #import "LCOSWallpaper.h"
 
 @interface LCOSLauncherView ()
@@ -19,8 +20,11 @@
 /// 落在起播第 1–2 帧，把整页 grid / dock 重写一遍，是起步掉帧的来源之一。
 @property (nonatomic, assign) CGSize lastLayoutSize;
 @property (nonatomic, assign) BOOL hasLaidOutOnce;
-/// 启动图预渲染：顺次、每隔 80ms 一张，避开开场帧。
-- (void)prewarmLaunchImages:(NSArray<LCOSAppModel *> *)apps index:(NSUInteger)index;
+/// 启动图预渲染队列（v1.0.172）：先当前页，每 150ms 一张，出场动画期间暂停。
+@property (nonatomic, strong) NSMutableArray<LCOSAppModel *> *launchImagePrewarmQueue;
+- (void)scheduleLaunchImagePrewarm:(NSArray<LCOSAppModel *> *)apps;
+- (void)prewarmNextLaunchImage;
+- (void)rescheduleLaunchImagePrewarmAfter:(CFTimeInterval)delay;
 @end
 
 @implementation LCOSLauncherView
@@ -100,9 +104,10 @@
     NSArray<LCOSAppModel *> *installedApps = [LCOSAppModel allInstalledApps];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Launcher: grid population stage, apps=%lu", (unsigned long)installedApps.count]];
     [self.grid setApps:installedApps];
-    // 启动图在这里就预渲染好（每张 10–40ms，顺次相隔 80ms 放）：点击那一刻只能用
-    // 已经缓存的图，现场渲染会直接压掉开场第一帧。
-    [self prewarmLaunchImages:installedApps index:0];
+    // 启动图预渲染：点击那一刻只能用已经缓存的图（现场渲染 10–40ms 会压掉开场帧）。
+    // v1.0.172：不再一上来就全量渲染——以前 55 个应用 × 每 80ms 一张，进桌面后
+    // 整整 5 秒都在压主线程，用户点图标正好落在这串里（冷启动日志 07:24:18–23）。
+    [self scheduleLaunchImagePrewarm:installedApps];
 
     [[LCOSLogManager sharedManager] forceLog:@"LCOS Launcher: dock allocation stage"];
     self.dock = [[LCOSDock alloc] initWithFrame:CGRectZero];
@@ -114,15 +119,44 @@
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Launcher UI loaded, view bounds: %@", NSStringFromCGRect(self.view.bounds)]];
 }
 
-- (void)prewarmLaunchImages:(NSArray<LCOSAppModel *> *)apps index:(NSUInteger)index {
-    if (index >= apps.count) return;
-    LCOSAppModel *model = apps[index];
-    if ([model isKindOfClass:LCOSAppModel.class]) {
-        (void)[model launchImage];   // 渲染一次，缓存在模型里
+// 预热顺序：当前页优先（用户最可能点的就是这一页），其余排在后面。
+// 桌面刚上屏的 0.6 秒先不渲，避开"进桌面"那几帧。
+- (void)scheduleLaunchImagePrewarm:(NSArray<LCOSAppModel *> *)apps {
+    NSArray *currentPage = [self.grid modelsForCurrentPage];
+    NSMutableArray *ordered = [NSMutableArray arrayWithCapacity:apps.count];
+    NSMutableSet *seen = [NSMutableSet set];
+    for (LCOSAppModel *model in currentPage) {
+        if (![model isKindOfClass:LCOSAppModel.class] || [seen containsObject:model]) continue;
+        [ordered addObject:model];
+        [seen addObject:model];
     }
+    for (LCOSAppModel *model in apps) {
+        if (![model isKindOfClass:LCOSAppModel.class] || [seen containsObject:model]) continue;
+        [ordered addObject:model];
+        [seen addObject:model];
+    }
+    self.launchImagePrewarmQueue = ordered;
+    [self rescheduleLaunchImagePrewarmAfter:0.60];
+}
+
+- (void)prewarmNextLaunchImage {
+    if (self.launchImagePrewarmQueue.count == 0) return;
+    // 出场/回桌面动画期间一张都不渲：单张 10–40ms，正好能压掉一帧。
+    if ([LCOSLaunchCoordinator pendingVirtualLaunchActive] ||
+        [LCOSVirtualWindowCoordinator shared].appearanceZoomActive) {
+        [self rescheduleLaunchImagePrewarmAfter:0.20];
+        return;
+    }
+    LCOSAppModel *model = self.launchImagePrewarmQueue.firstObject;
+    [self.launchImagePrewarmQueue removeObjectAtIndex:0];
+    (void)[model launchImage];   // 渲染一次，缓存在模型里
+    [self rescheduleLaunchImagePrewarmAfter:0.15];
+}
+
+- (void)rescheduleLaunchImagePrewarmAfter:(CFTimeInterval)delay {
     __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [weakSelf prewarmLaunchImages:apps index:index + 1];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [weakSelf prewarmNextLaunchImage];
     });
 }
 

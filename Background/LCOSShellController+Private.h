@@ -110,6 +110,13 @@
 /// 点击那一刻占位卡已经走过的缓出进度（0–1）。显示链接第一帧把它 seed 进时间轴，
 /// 冷启动的放大就能从"点击后 175ms 该在的位置"无缝接上，不会重新起一次动画。
 @property (nonatomic, assign) CGFloat appearanceSeedEased;
+/// v1.0.172：这一段出场用了宿主 layer 遮罩（只有拿不到客进程标识、圆角通道发不出去时
+/// 才会用）。收尾时只清自己加的那一份，绝不碰客进程自己管的圆角。
+@property (nonatomic, assign) BOOL appearanceHostMaskUsed;
+/// 首帧已经到了、但缩放还没走完：先记下来，落地那一帧再换画面。
+/// 在 85% 的位置把图标卡换成真画面，屏幕上是"半空中换一下、落地又变一下"。
+@property (nonatomic, assign) BOOL appearancePendingReveal;
+- (void)scheduleNativeGeometryLockForTask:(UIView *)task;
 - (void)poseAppearanceForTask:(UIView *)task fromCenter:(CGPoint)center scale:(CGFloat)scale radius:(CGFloat)radius;
 - (void)awaitAppearanceFirstFrameForTask:(UIView *)task;
 /// 占位卡这条路：等真画面（首帧戳）到了再交叉淡入，兜底 2 秒。

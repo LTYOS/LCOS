@@ -71,6 +71,8 @@
     }
     self.navigationBar.transform = CGAffineTransformIdentity;
     self.navigationBar.alpha = 1;
+    // 接下来这 0.26 秒是我们自己在改任务 transform：让原生回弹看门狗让路。
+    [[LCOSVirtualWindowCoordinator shared] noteInteractiveTransition];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: navigation began", self.name]];
 }
 
@@ -288,6 +290,8 @@
     if (!self.taskState || !self.activeTask) return;
     // 后台已经展示：卡片是截图，任何尾巴事件都不许再改活视图的尺寸和圆角。
     if (self.isBackgroundVisible || self.launchingBackground) return;
+    // 跟手全程都让看门狗让路，否则它每 50ms 把我们刚缩好的视图掰回 1.0。
+    [[LCOSVirtualWindowCoordinator shared] noteInteractiveTransition];
     self.lastTaskIsBackground = self.dwellTimer != nil || self.dwellReached;
     // 跟手缩放：进度只由位移决定。以前 dwell 一到就整段 return，视图会先弹回
     // 1.0 再进后台，看起来像"按了没反应，然后突然跳一下"。

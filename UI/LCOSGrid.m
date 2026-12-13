@@ -229,6 +229,13 @@
     return [self iconFrameForAppModel:appModel page:pageView inView:view];
 }
 
+- (NSArray<LCOSAppModel *> *)modelsForCurrentPage {
+    if (self.currentPageItems.count == 0) return @[];
+    NSInteger page = MAX(0, MIN((NSInteger)self.currentPageItems.count - 1, self.currentPage));
+    NSArray *items = self.currentPageItems[(NSUInteger)page];
+    return [items isKindOfClass:NSArray.class] ? items : @[];
+}
+
 - (void)scrollToPage:(NSInteger)page animated:(BOOL)animated {
     if (page < 0 || page >= self.pages.count) return;
     self.currentPage = page;

@@ -22,6 +22,10 @@
 @property (nonatomic, assign) BOOL switcherActive;
 /// 我们自己的收尾动画（回桌面缩进图标）期间 +1：看门狗也要让路。
 @property (nonatomic, assign) NSInteger hostTransformHold;
+/// 我们自己的跟手转场（边缘拖动）到期时刻：看门狗在这之前一律让路。
+/// 用时间窗而不是计数——手势被系统打断时 reset 可能不跑，计数会把看门狗永久关掉；
+/// 时间窗最多挡 0.35 秒，自己会过期。
+@property (nonatomic, assign) CFTimeInterval interactiveTransitionUntil;
 /// 原生回弹看门狗。宿主 bringMultitaskViewToFront 对"已经在跑的应用"会先缩到
 /// bringToFrontScale 再弹回（Swift private func，swizzle 不到），这里只做善后：
 /// 发现登记过的任务视图被缩放就直接归位。
@@ -867,7 +871,10 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
 - (void)setHostChromeSuppressed:(BOOL)suppressed controller:(UIViewController *)controller {
     id manager = [self dockManager];
     if (self.chromeSuppressed == suppressed) {
-        if (suppressed) {
+        // 已经抑制过：只在宿主真的又把 Dock 放回来时才再收一次。以前这里无条件
+        // hideDock，而 -activateTask: 一次打开会跑两遍、每遍再复查两次——落地后
+        // 0.06–0.36 秒里宿主被反复要求隐藏悬浮条，那就是"落地后又动一下"的来源。
+        if (suppressed && ![self isHostDockCollapsed]) {
             SEL hide = NSSelectorFromString(@"hideDock");
             if ([manager respondsToSelector:hide]) {
                 LCOSRunHostAnimationFree(^{
@@ -1300,25 +1307,27 @@ static void LCOSFBSceneUpdate(id self, SEL _cmd, id block) {
         [self setHostChromeSuppressed:YES controller:controller];
         __weak LCOSVirtualWindowCoordinator *weakDockSelf = self;
         __weak UIViewController *weakDockController = controller;
-        for (NSNumber *delay in @[@0.30, @0.6]) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                LCOSVirtualWindowCoordinator *strongSelf = weakDockSelf;
-                UIViewController *strongController = weakDockController;
-                if (!strongSelf || !strongController) return;
-                [strongSelf setHostChromeSuppressed:YES controller:strongController];
-                [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                    @"LCOS Window: chrome re-asserted after %.2fs dock=%d",
-                    delay.doubleValue, strongSelf.isHostDockCollapsed ? 1 : 0]];
-            });
-        }
+        // v1.0.172：以前是 0.30 / 0.60 两次复查，而且 -activateTask: 一次打开会被调用两次
+        // （LaunchCoordinator 与 shell 各一次），落地后 0.06–0.36 秒里宿主被反复要求
+        // hideDock 四遍——那就是"落地后又动一下"。现在只留一次，且在已经抑制时不再动手。
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            LCOSVirtualWindowCoordinator *strongSelf = weakDockSelf;
+            UIViewController *strongController = weakDockController;
+            if (!strongSelf || !strongController) return;
+            BOOL wasSuppressed = strongSelf.chromeSuppressed;
+            [strongSelf setHostChromeSuppressed:YES controller:strongController];
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"LCOS Window: chrome re-asserted after %.2fs dock=%d changed=%d",
+                0.35, strongSelf.isHostDockCollapsed ? 1 : 0, wasSuppressed ? 0 : 1]];
+        });
         __weak LCOSVirtualWindowCoordinator *weakSelf = self;
         dispatch_async(dispatch_get_main_queue(), ^{
             LCOSVirtualWindowCoordinator *coordinator = weakSelf;
             if (!coordinator || !view.superview || !view.window) return;
-            [coordinator applyStructuralFullscreenToWindow:controller allowLayout:NO];
+            BOOL applied = [coordinator applyStructuralFullscreenToWindow:controller allowLayout:NO];
             BOOL settled = [coordinator isFullscreenSettledForView:view];
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                @"LCOS Window: fullscreen re-asserted settled=%d", settled]];
+                @"LCOS Window: fullscreen re-asserted settled=%d applied=%d", settled, applied]];
         });
         return YES;
     } @catch (NSException *exception) {
@@ -1354,6 +1363,12 @@ static void LCOSFBSceneUpdate(id self, SEL _cmd, id block) {
 - (void)beginHostTransformHold { self.hostTransformHold += 1; }
 - (void)endHostTransformHold { if (self.hostTransformHold > 0) self.hostTransformHold -= 1; }
 
+// 跟手转场：每次拖动更新都刷新一个 0.35 秒的短路窗口。看门狗只认"这个窗口已经过期"，
+// 所以漏调 end 也只是多挡 0.35 秒，不会把原生回弹的善后永久关掉。
+- (void)noteInteractiveTransition {
+    self.interactiveTransitionUntil = CACurrentMediaTime() + 0.35;
+}
+
 - (void)setSwitcherActive:(BOOL)active {
     _switcherActive = active;
     [self refreshHostTransformWatchdog];
@@ -1378,6 +1393,10 @@ static void LCOSFBSceneUpdate(id self, SEL _cmd, id block) {
 
 - (void)hostTransformWatchdogTick:(NSTimer *)timer {
     if (self.appearanceZoomActive || self.switcherActive || self.hostTransformHold > 0) return;
+    // v1.0.172：边缘拖动（应用跟着手指缩小）写的就是这个 transform，以前这里没门，
+    // 每 50ms 把手指缩好的视图掰回 1.0——真机上就是拖动全程一抽一抽，
+    // 也就是日志里"紧跟 navigation began 的 host transform cancelled"（5/5 全是我们自己）。
+    if (CACurrentMediaTime() < self.interactiveTransitionUntil) return;
     if ([LCOSCore sharedInstance].isLauncherVisible) return;
     static CFTimeInterval lastCancelLog = 0;
     for (UIView *view in self.configuredTasks.allObjects) {

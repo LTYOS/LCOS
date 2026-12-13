@@ -8,6 +8,7 @@
 #import "LCOSVirtualWindowCoordinator.h"
 #import "LCOSAppearanceBridge.h"
 #import "LCOSLaunchCurtain.h"
+#import <QuartzCore/QuartzCore.h>
 #import <objc/message.h>
 
 @interface LCOSLaunchCoordinator ()
@@ -411,21 +412,24 @@ static CFTimeInterval LCOSLaunchRequestTime = 0;
 
 #pragma mark - 冷启动占位卡
 
-// 点击那一刻自己跑一条显示链接：曲线、时长、单帧步进与 shell 的 -appearanceTick: 完全
-// 同一套（0.26 秒 / ease-out 三次 / 每帧封顶 0.055），所以 shell 接管时只要把这里的
-// 缓出进度 seed 过去，缩放与位置就能一帧不差地接上。
+// 点击那一刻起播的占位卡由 **CA 动画**驱动，不用显示链接。
+// 原因（v1.0.172 冷启动日志）：点击之后的 140–160ms 里主线程在宿主开窗上
+// （deep link dispatch → openWindow → presenter ready），显示链接一帧都不会走，
+// 卡片定在图标位置不动、然后突然加速（tap=178ms 时进度本该 0.968，实际只有 0.212）。
+// CA 动画在渲染服务器上执行，主线程被占住照样走；shell 接管时读 presentationLayer
+// 反算真实进度，几何一帧不差地接上。
+static const CFTimeInterval kLCOSCurtainDuration = 0.26;
+static const NSInteger kLCOSCurtainSteps = 26;   // 10ms 一个采样，比 120Hz 还密
+
 @interface LCOSLaunchCurtainDriver : NSObject
 @property (nonatomic, strong, nullable) LCOSLaunchCurtain *curtain;
-@property (nonatomic, strong, nullable) CADisplayLink *link;
-@property (nonatomic, assign) CFTimeInterval startTime;
-@property (nonatomic, assign) CFTimeInterval lastTick;
-@property (nonatomic, assign) CFTimeInterval elapsed;
-@property (nonatomic, assign) CGFloat lastEased;
 @property (nonatomic, assign) CGFloat fromScale;
 @property (nonatomic, assign) CGPoint fromCenter;
 @property (nonatomic, assign) CGPoint toCenter;
 + (instancetype)sharedDriver;
 - (void)startWithCurtain:(LCOSLaunchCurtain *)curtain fromCenter:(CGPoint)fromCenter scale:(CGFloat)scale toCenter:(CGPoint)toCenter;
+/// 卡此刻在屏幕上的真实缓出进度（读 presentationLayer，不是自己记的账）。
+- (CGFloat)currentProgress;
 - (void)stop;
 @end
 
@@ -446,54 +450,65 @@ static CFTimeInterval LCOSLaunchRequestTime = 0;
     self.fromCenter = fromCenter;
     self.fromScale = MAX(0.02, scale);
     self.toCenter = toCenter;
-    self.startTime = 0;
-    self.lastTick = 0;
-    self.elapsed = 0;
-    self.lastEased = 0;
-    CADisplayLink *link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
-    [link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
-    if (@available(iOS 15.0, *)) {
-        link.preferredFrameRateRange = CAFrameRateRangeMake(80.0, 120.0, 120.0);
+    [self installCurtainAnimations];
+}
+
+// 与 -appearanceTick: 同一条曲线：0.26 秒、ease-out 三次方、26 个采样点做关键帧。
+// 模型层直接落到终态：动画跑完不撤（fillMode forwards），谁把它摘掉时卡片不会弹回复位。
+- (void)installCurtainAnimations {
+    CALayer *layer = self.curtain.layer;
+    if (!layer) return;
+    NSMutableArray *scales = [NSMutableArray arrayWithCapacity:kLCOSCurtainSteps + 1];
+    NSMutableArray *positions = [NSMutableArray arrayWithCapacity:kLCOSCurtainSteps + 1];
+    NSMutableArray *times = [NSMutableArray arrayWithCapacity:kLCOSCurtainSteps + 1];
+    for (NSInteger i = 0; i <= kLCOSCurtainSteps; i++) {
+        CGFloat t = (CGFloat)i / (CGFloat)kLCOSCurtainSteps;
+        CGFloat e = 1.0 - pow(1.0 - t, 3.0);
+        [times addObject:@(t)];
+        [scales addObject:@(self.fromScale + (1.0 - self.fromScale) * e)];
+        [positions addObject:[NSValue valueWithCGPoint:
+            CGPointMake(self.fromCenter.x + (self.toCenter.x - self.fromCenter.x) * e,
+                        self.fromCenter.y + (self.toCenter.y - self.fromCenter.y) * e)]];
     }
-    self.link = link;
+    CAKeyframeAnimation *scaleAnim = [CAKeyframeAnimation animationWithKeyPath:@"transform.scale"];
+    scaleAnim.values = scales;
+    scaleAnim.keyTimes = times;
+    scaleAnim.duration = kLCOSCurtainDuration;
+    scaleAnim.fillMode = kCAFillModeForwards;
+    scaleAnim.removedOnCompletion = NO;
+    CAKeyframeAnimation *positionAnim = [CAKeyframeAnimation animationWithKeyPath:@"position"];
+    positionAnim.values = positions;
+    positionAnim.keyTimes = times;
+    positionAnim.duration = kLCOSCurtainDuration;
+    positionAnim.fillMode = kCAFillModeForwards;
+    positionAnim.removedOnCompletion = NO;
+    // 必须在同一个事务里提交并立刻 flush：宿主开窗那段同步代码就在下一行开始，
+    // 晚一帧提交，动画的起点就晚一帧（卡片会先定住一下再走）。
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    layer.transform = CATransform3DIdentity;
+    layer.position = self.toCenter;
+    [layer addAnimation:scaleAnim forKey:@"lcos.curtain.scale"];
+    [layer addAnimation:positionAnim forKey:@"lcos.curtain.position"];
+    [CATransaction commit];
+}
+
+- (CGFloat)currentProgress {
+    LCOSLaunchCurtain *curtain = self.curtain;
+    if (!curtain) return 0;
+    CALayer *presentation = curtain.layer.presentationLayer ?: curtain.layer;
+    CGFloat scale = presentation.transform.m11;
+    CGFloat span = 1.0 - self.fromScale;
+    if (span < 0.001) return 1.0;
+    CGFloat progress = (scale - self.fromScale) / span;
+    return MAX(0.0, MIN(0.999, progress));
 }
 
 - (void)stop {
-    [self.link invalidate];
-    self.link = nil;
-}
-
-- (void)tick:(CADisplayLink *)link {
     LCOSLaunchCurtain *curtain = self.curtain;
-    if (!curtain) {
-        [self stop];
-        return;
-    }
-    static const CFTimeInterval kDuration = 0.26;
-    CFTimeInterval now = CACurrentMediaTime();
-    if (self.startTime <= 0) {
-        self.startTime = now;
-        self.lastTick = now;
-        self.elapsed = 0;
-    } else {
-        CFTimeInterval step = now - self.lastTick;
-        self.lastTick = now;
-        if (step > 0.05) step = 0.05;
-        if (step < 0) step = 0;
-        self.elapsed += step;
-    }
-    CGFloat t = (CGFloat)(self.elapsed / kDuration);
-    if (t < 0) t = 0;
-    if (t > 1) t = 1;
-    CGFloat e = 1.0 - pow(1.0 - t, 3.0);
-    if (e < self.lastEased) e = self.lastEased;
-    if (e - self.lastEased > 0.055) e = self.lastEased + 0.055;
-    self.lastEased = e;
-    CGFloat scale = self.fromScale + (1.0 - self.fromScale) * e;
-    curtain.transform = CGAffineTransformMakeScale(scale, scale);
-    curtain.center = CGPointMake(self.fromCenter.x + (self.toCenter.x - self.fromCenter.x) * e,
-                                 self.fromCenter.y + (self.toCenter.y - self.fromCenter.y) * e);
-    if (e >= 0.999) [self stop];
+    [curtain.layer removeAnimationForKey:@"lcos.curtain.scale"];
+    [curtain.layer removeAnimationForKey:@"lcos.curtain.position"];
+    self.curtain = nil;
 }
 
 @end
@@ -538,14 +553,22 @@ static CFTimeInterval LCOSLaunchRequestTime = 0;
 + (LCOSLaunchCurtain *)takeLaunchCurtainWithProgress:(CGFloat *)outProgress {
     LCOSLaunchCurtainDriver *driver = [LCOSLaunchCurtainDriver sharedDriver];
     LCOSLaunchCurtain *curtain = driver.curtain;
-    CGFloat progress = driver.lastEased;
     if (!curtain) {
         if (outProgress) *outProgress = 0;
         return nil;
     }
-    // 定格在当前视觉状态：显示链接停掉，模型值就是屏幕上那一帧，随后由 shell 逐帧接管。
+    // 读屏幕上那一帧的真实进度（CA 动画的 presentationLayer）：主线程被开窗占住的
+    // 那 150ms 里 CA 已经走了一大半，这里必须按"视觉实际在哪"交接，不能按自己记的账。
+    CGFloat progress = [driver currentProgress];
+    // 定格：把当前视觉状态写回模型层，再撤掉 CA 动画，随后由 shell 逐帧接管。
+    CALayer *presentation = curtain.layer.presentationLayer;
+    CGAffineTransform visual = presentation
+        ? CATransform3DGetAffineTransform(presentation.transform)
+        : curtain.transform;
+    CGPoint visualCenter = presentation ? presentation.position : curtain.center;
     [driver stop];
-    driver.curtain = nil;
+    curtain.transform = visual;
+    curtain.center = visualCenter;
     if (outProgress) *outProgress = MAX(0, MIN(0.999, progress));
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"LCOS Launch: curtain adopted progress=%.3f", progress]];

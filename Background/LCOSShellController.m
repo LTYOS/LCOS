@@ -262,6 +262,13 @@
         task.userInteractionEnabled = YES;
         task.alpha = 1;
     }
+    // v1.0.172：原生列表启动的任务以前完全不进几何锁（没有 settle / lock / pin）。
+    // 回桌面收缩时宿主的场景写入没人校正，客进程被按 1/transform 反算成 598×1300
+    // （= 440×956 ÷ 0.735，正是收缩比例），再打开看到的就是放大画面。
+    // 等宿主自己的 animateViewAppearance 弹簧走完再落几何并锁住，避免和它的动画抢。
+    if (!self.fromLCOS && task) {
+        [self scheduleNativeGeometryLockForTask:task];
+    }
     // 桌面页的 0.90 只由出场那条显示链接负责（第二帧起播、0.26 秒收尾正好落在 0.90）。
     // 原来这里还挂了一个 0.34 秒后"补写 0.90 animated:NO"的块：它检查的是**任务**的
     // transform，条件恒成立，等于在桌面动画快收尾时把动画取消、直接拍成 90%——
@@ -346,6 +353,26 @@
 
 #pragma mark - 出场放大（逐帧驱动）
 
+// 原生列表启动的任务：等宿主的出场弹簧走完，再把几何落成全屏并锁住。
+// 锁上之后宿主任何 settings 写入都会被 LCOSAppSceneUpdateSettings 就地改回
+// 440×956 / 62·34，客进程的 FBScene 也会被 pin，回桌面/进后台都不再重排。
+- (void)scheduleNativeGeometryLockForTask:(UIView *)task {
+    __weak typeof(self) weakSelf = self;
+    __weak UIView *weakTask = task;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        LCOSShellController *strongSelf = weakSelf;
+        UIView *live = weakTask;
+        if (!strongSelf || !live || !live.superview) return;
+        if (![strongSelf.tasks isTaskRunning:live]) return;
+        LCOSVirtualWindowCoordinator *coordinator = [LCOSVirtualWindowCoordinator shared];
+        [coordinator normalizeFullscreenGeometryForTaskView:live];
+        [coordinator settleSceneSettingsForTaskView:live];
+        BOOL applied = [coordinator reassertFullscreenForTaskView:live];
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"%@: native geometry locked after host appearance applied=%d", strongSelf.name, applied]];
+    });
+}
+
 // 摆好起播态：透明、按图标矩形缩小。此时还没有显示链接，窗口不会露出来。
 - (void)poseAppearanceForTask:(UIView *)task fromCenter:(CGPoint)center scale:(CGFloat)scale radius:(CGFloat)radius {
     if (!task || !task.superview) return;
@@ -372,11 +399,19 @@
     task.transform = CGAffineTransformMakeScale(self.appearanceFromScale, self.appearanceFromScale);
     task.center = center;
     task.alpha = 0.0f;
-    // 第一轮新窗口、第二轮已在后台的真实画面，一律裁切到圆角卡片里：
-    // 不裁切就没有卡片边缘（v1.0.160 为了帧率把这条关了，真机上就是方角）。
-    task.layer.cornerRadius = self.appearanceFromRadius;
-    task.layer.cornerCurve = kCACornerCurveContinuous;
-    task.layer.masksToBounds = YES;
+    // v1.0.172：圆角只留一个 owner —— 客进程自己的窗口。
+    // 以前这里在起播时给任务视图加 masksToBounds / cornerRadius、落地时再撤掉：
+    // 这个视图里装的是**另一个进程的窗口图层**，加/撤遮罩等于让渲染服务器在
+    // "直接合成 / 离屏遮罩合成"之间切换两次，第二次正好落在落地那一帧（真机
+    // "落地跳一下"、以及那次 25ms 缺口）。而且宿主遮罩根本裁不到客进程的画面
+    // （v1.0.171 注释已证），这两次切换没有任何视觉收益。
+    // 只有拿不到客进程标识、圆角通道发不出去时才退回宿主遮罩，否则卡片会是方角。
+    self.appearanceHostMaskUsed = (self.appearanceGuestIdentifier.length == 0);
+    if (self.appearanceHostMaskUsed) {
+        task.layer.cornerRadius = self.appearanceFromRadius;
+        task.layer.cornerCurve = kCACornerCurveContinuous;
+        task.layer.masksToBounds = YES;
+    }
     // 卡片底色先清空：客进程窗口的圆角是透明的，底下这一层要是还留着宿主的
     // systemBackground，四个角就会是白块（或黑色块），看起来像"没有弧度"。
     // 清空后角上透出来的是放大期间的后台层（桌面 90% + 模糊），和 iOS 一致。
@@ -441,6 +476,15 @@
     LCOSLaunchCurtain *curtain = self.appearanceCurtainView;
     if (!curtain) return;
     if (self.appearanceCurtainRevealed) return;
+    // v1.0.172：缩放没走完就不许换画面。以前真画面在 85% 的位置就揭开，
+    // 屏幕上就是"半空中换一下、落地又变一下"；iOS 是走到全屏之后再淡入。
+    // 先记下来，落地那一帧（finish 里的 complete 分支）再来换。
+    if (self.appearanceLink || self.appearanceTask) {
+        self.appearancePendingReveal = YES;
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"%@: appearance reveal deferred to landing", self.name]];
+        return;
+    }
     self.appearanceCurtainRevealed = YES;
     CFTimeInterval shown = self.appearanceCurtainShownAt;
     self.appearanceCurtainTask = nil;
@@ -465,6 +509,7 @@
 
 // 立刻撤掉（新一段出场、回桌面、进后台、任务退出、动画异常收尾都要调）。
 - (void)removeAppearanceCurtain {
+    self.appearancePendingReveal = NO;
     LCOSLaunchCurtain *curtain = self.appearanceCurtainView;
     self.appearanceCurtainView = nil;
     self.appearanceCurtainTask = nil;
@@ -725,6 +770,7 @@
     // 收尾前先把遮罩状态记下来：mask=0 说明中途被谁关掉过（要去挡）。
     // 画面圆角由客进程窗口自己裁，宿主这一层只做兜底。
     BOOL hadMask = task.layer.masksToBounds;
+    BOOL usedHostMask = self.appearanceHostMaskUsed;
     CGFloat endRadius = task.layer.cornerRadius;
     [self stopAppearanceZoom];
     self.appearanceTask = nil;
@@ -747,8 +793,13 @@
             [coordinator normalizeFullscreenGeometryForTaskView:task];
         }
         task.alpha = 1.0;
-        task.layer.cornerRadius = 0;
-        task.layer.masksToBounds = NO;
+        // 只撤自己加的那一份遮罩。客进程自己管圆角时这里什么都不动 ——
+        // 落地那一帧改图层属性就是"落地跳一下"的第二次合成切换。
+        if (self.appearanceHostMaskUsed) {
+            task.layer.cornerRadius = 0;
+            task.layer.masksToBounds = NO;
+            self.appearanceHostMaskUsed = NO;
+        }
         // 恢复宿主原本的窗口底色（DecoratedAppSceneViewController 用 systemBackground）。
         task.backgroundColor = UIColor.systemBackgroundColor;
         task.userInteractionEnabled = YES;
@@ -757,14 +808,19 @@
     // 动画期间宿主的重排也被挡住了。这里再落一遍，就是"落地后又缩一次"的第二次运动。
     // 真正需要重排的时机交给下一次进后台 / 回桌面（那两条路本来就会 reassert）。
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"%@: task appearance animated scale=%.3f frame=%@ frames=%lu duration=%.3fs mask=%d radius0=%.1f endRadius=%.1f corner=guest reason=%@ fps=%.1f worst=%.3fs slow=%lu", self.name,
+        @"%@: task appearance animated scale=%.3f frame=%@ frames=%lu duration=%.3fs mask=%d hostMask=%d radius0=%.1f endRadius=%.1f corner=guest reason=%@ fps=%.1f worst=%.3fs slow=%lu", self.name,
         task.transform.a, NSStringFromCGRect(task.frame), (unsigned long)frames,
         started > 0 ? (CACurrentMediaTime() - started) : 0.0,
-        hadMask ? 1 : 0, self.appearanceFromRadius, endRadius,
+        hadMask ? 1 : 0, usedHostMask ? 1 : 0, self.appearanceFromRadius, endRadius,
         self.appearanceFinishReason ?: @"unspecified",
         (started > 0 && frames > 0) ? (double)frames / (CACurrentMediaTime() - started) : 0.0,
         self.appearanceWorstGap, (unsigned long)self.appearanceSlowFrames]];
     self.appearanceFinishReason = nil;
+    // 首帧早到了、但被"等落地"挡下来的那次：现在已经在全屏，换画面。
+    if (self.appearancePendingReveal) {
+        self.appearancePendingReveal = NO;
+        [self revealAppearanceContentForTask:task];
+    }
 }
 
 // 真正起播之后才挂的看门狗：显示链接被系统停掉（应用被盖住、切后台）时必须在

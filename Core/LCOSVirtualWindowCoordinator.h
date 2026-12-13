@@ -49,6 +49,10 @@
 /// 我们自己在做任务视图的收尾动画（回桌面缩进图标）时 +1 / -1，让看门狗让路。
 - (void)beginHostTransformHold;
 - (void)endHostTransformHold;
+/// 我们自己的跟手转场（边缘拖动把应用缩小）正在改任务 transform：刷新一个 0.35 秒的
+/// 短路窗口，让原生回弹看门狗在这段时间里让路。用时间窗而不是计数：手势被打断、
+/// reset 漏调时它会自己过期，不会把看门狗永久关掉。
+- (void)noteInteractiveTransition;
 /// 桌面启动时宿主窗口在首帧之前是空的：先整层藏起来，任务登记后再由 shell 淡入。
 /// 这两条必须成对使用，避免某个应用永远不可见。
 - (BOOL)isAppearanceDeferredForView:(UIView *)view;

@@ -75,21 +75,26 @@ NSString *LCOSAppearanceFirstFramePath(void) {
     // 并且应用自己的根视图已经建出来，再报；1.5 秒还没满足就无论怎样都报，
     // 绝不让宿主一直等一个永远不会来的戳。
     CFTimeInterval elapsed = CACurrentMediaTime() - self.armedAt;
-    // v1.0.171：占位卡（应用自己的启动图）已经盖在应用上，白纸这一帧用户看不到，
-    // 门禁从 3 帧/0.12 秒放宽到 2 帧/0.08 秒，少等 40–60ms。
-    if (self.frames < 2 || elapsed < 0.08) return;
+    // v1.0.172：0.08 秒的"2 帧"只证明窗口上屏了，不证明应用画了东西。
+    // 冷启动日志里四个应用全是 frames=2 / 0.082–0.128s，正好是白纸那一帧——
+    // 宿主拿着这个戳在缩放 85% 的位置揭开占位卡，屏幕上就是"换一下、又变一下"。
+    // 现在真画面要等到全屏之后才淡入（见 -revealAppearanceContentForTask:），
+    // 所以这里可以把门禁收紧到"应用真的开始画内容"：0.30 秒 + 根视图有子视图。
+    if (self.frames < 2 || elapsed < 0.30) return;
     if (elapsed < 1.5 && ![self rootViewIsReady]) return;
     [self finish];
 }
 
-// 应用的根控制器建出来、根视图有尺寸，才算"这个应用开始画自己的东西"。
-// 在那之前窗口里画的是系统白底或启动图，正是白卡/闪白的来源。
+// 应用的根控制器建出来、根视图有尺寸、而且真的挂了子视图，才算"这个应用开始画
+// 自己的东西"。在那之前窗口里画的是系统白底或启动图，正是白卡/闪白的来源。
 - (BOOL)rootViewIsReady {
     UIWindow *key = LCOSGuestSceneKeyWindow();
     UIViewController *root = key.rootViewController;
     if (!root || !root.isViewLoaded) return NO;
     UIView *view = root.view;
-    return view && view.bounds.size.width > 1 && view.bounds.size.height > 1;
+    if (!view || view.bounds.size.width <= 1 || view.bounds.size.height <= 1) return NO;
+    // 只建了根视图、还没挂内容：这一帧仍然是白的（v1.0.172 新增）。
+    return view.subviews.count > 0;
 }
 
 - (void)finish {
