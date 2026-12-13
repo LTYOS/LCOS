@@ -87,6 +87,15 @@
     if (fromLCOS) {
         if (![[LCOSVirtualWindowCoordinator shared] activateTask:view controller:[self controllerForTask:view] fromLCOS:YES]) return;
     }
+    [self recordTaskActivation:view fromLCOS:fromLCOS];
+}
+
+// 只登记"这个任务现在是活动任务"：活动指针、最近使用顺序、把其它任务藏起来。
+// 不碰宿主的窗口（协调器那一段）。presentTask 走到这里时，宿主的激活通常已经由
+// -presentTaskIfReady: 做过了——那时候再调一次协调器，一次打开就会跑两遍
+// activateTask（46 条 fullscreen re-asserted / chrome re-asserted 就是这么来的）。
+- (void)recordTaskActivation:(UIView *)view fromLCOS:(BOOL)fromLCOS {
+    if (!view) return;
     if (fromLCOS) self.activeLCOSTask = view;
     else self.activeNativeTask = view;
     // 最近使用顺序：每次激活都把记录移到末尾，后台卡片因此能区分"当前应用"
