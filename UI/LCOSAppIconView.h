@@ -14,6 +14,10 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (instancetype)initWithAppModel:(LCOSAppModel *)appModel NS_DESIGNATED_INITIALIZER;
 
+/// 图标本体（不含下方名称标签）在自己坐标里的正方形，68.5×68.5。
+/// 打开应用的卡片就从这里长出来：用整个图标格 68.5×91.5 当起点，卡片会从名称底下冒出来。
+- (CGRect)iconBodyFrame;
+
 @end
 
 NS_ASSUME_NONNULL_END
