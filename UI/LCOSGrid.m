@@ -37,7 +37,6 @@
         self.itemWidth = 60.0;
         self.itemHeight = 80.0;
         self.pages = [NSMutableArray array];
-        self.currentPageItems = [NSMutableArray array];
 
         self.scrollView = [[UIScrollView alloc] initWithFrame:self.bounds];
         self.scrollView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -87,7 +86,6 @@
     _allApps = [apps copy];
     for (UIView *page in self.pages) [page removeFromSuperview];
     [self.pages removeAllObjects];
-    [self.currentPageItems removeAllObjects];
     self.lastLayoutSize = CGSizeZero;
     self.lastLayoutValues = nil;
 
@@ -105,15 +103,12 @@
 
         NSInteger start = pageIndex * self.itemsPerPage;
         NSInteger end = MIN(start + self.itemsPerPage, apps.count);
-        NSMutableArray *pageItems = [NSMutableArray array];
         for (NSInteger index = start; index < end; index++) {
             LCOSAppModel *app = apps[index];
             LCOSAppIconView *iconView = [[LCOSAppIconView alloc] initWithAppModel:app];
             [pageView addSubview:iconView];
             iconView.translatesAutoresizingMaskIntoConstraints = YES;
-            [pageItems addObject:app];
         }
-        [self.currentPageItems addObject:pageItems];
     }
 
     [self layoutPagesIfNeeded:YES];
@@ -207,10 +202,36 @@
         LCOSAppIconView *icon = (LCOSAppIconView *)subview;
         if (icon.appModel != appModel && ![icon.appModel.bundleIdentifier isEqualToString:appModel.bundleIdentifier]) continue;
         if (!icon.superview) return CGRectZero;
-        CGRect rect = [view convertRect:icon.frame fromView:icon.superview];
+        // 只取图标本体：整格是 68.5×91.5（带名称），中心比图标中心低 11.5pt，
+        // 卡片会从名称底下长出来。
+        CGRect body = icon.iconBodyFrame;
+        CGRect rect = CGRectIsEmpty(body)
+            ? [view convertRect:icon.frame fromView:icon.superview]
+            : [view convertRect:body fromView:icon];
         return CGRectIsEmpty(rect) ? CGRectZero : rect;
     }
     return CGRectZero;
+}
+
+// 应用刚缩回桌面：图标从 0.92 弹回 1.0。参考录像里图标落地那一刻会先缩一点点再回来，
+// 少了这一下，应用"缩进去"的位置和桌面图标之间没有交接感。
+- (void)bounceIconForAppModel:(LCOSAppModel *)appModel {
+    if (!appModel) return;
+    for (UIView *page in self.pages) {
+        for (UIView *subview in page.subviews) {
+            if (![subview isKindOfClass:LCOSAppIconView.class]) continue;
+            LCOSAppIconView *icon = (LCOSAppIconView *)subview;
+            if (icon.appModel != appModel &&
+                ![icon.appModel.bundleIdentifier isEqualToString:appModel.bundleIdentifier]) continue;
+            icon.transform = CGAffineTransformMakeScale(0.92, 0.92);
+            [UIView animateWithDuration:0.30 delay:0
+                    usingSpringWithDamping:0.62 initialSpringVelocity:0.5
+                                  options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState
+                               animations:^{ icon.transform = CGAffineTransformIdentity; }
+                               completion:nil];
+            return;
+        }
+    }
 }
 
 - (CGRect)iconFrameForAppModel:(LCOSAppModel *)appModel inView:(UIView *)view {
@@ -227,13 +248,6 @@
     NSInteger page = MAX(0, MIN((NSInteger)self.pages.count - 1, self.currentPage));
     UIView *pageView = self.pages[(NSUInteger)page];
     return [self iconFrameForAppModel:appModel page:pageView inView:view];
-}
-
-- (NSArray<LCOSAppModel *> *)modelsForCurrentPage {
-    if (self.currentPageItems.count == 0) return @[];
-    NSInteger page = MAX(0, MIN((NSInteger)self.currentPageItems.count - 1, self.currentPage));
-    NSArray *items = self.currentPageItems[(NSUInteger)page];
-    return [items isKindOfClass:NSArray.class] ? items : @[];
 }
 
 - (void)scrollToPage:(NSInteger)page animated:(BOOL)animated {
