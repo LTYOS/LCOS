@@ -61,10 +61,8 @@
 
 - (NSArray<UIView *> *)runningTasksFromLCOS:(BOOL)fromLCOS {
     NSMutableArray<UIView *> *tasks = [NSMutableArray array];
-    NSUInteger retained = 0;
     for (LCOSTaskRecord *record in [self.records copy]) {
         if (record.fromLCOS != fromLCOS) continue;
-        retained++;
         UIView *view = record.view;
         if (!view) {
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Task: view unavailable, record retained UUID=%@", record.uuid ?: @"pending"]];
@@ -77,7 +75,6 @@
         if ([self isRunning:view]) [tasks addObject:view];
         else [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Task: not running yet, record retained UUID=%@", record.uuid ?: @"pending"]];
     }
-    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Task: query %@ retained=%lu running=%lu", fromLCOS ? @"LCOSShell" : @"NativeShell", (unsigned long)retained, (unsigned long)tasks.count]];
     return tasks;
 }
 
