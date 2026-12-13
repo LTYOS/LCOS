@@ -34,6 +34,12 @@ NS_ASSUME_NONNULL_BEGIN
  */
 - (CGRect)iconFrameForAppModel:(LCOSAppModel *)appModel onCurrentPageInView:(UIView *)view;
 
+/**
+ 当前页的应用模型（按图标顺序）。启动图预热只先渲这一页：
+ 全部应用一起渲要 5 秒、每 80ms 压一次主线程，正好压在"进桌面"和"点图标"上。
+ */
+- (NSArray<LCOSAppModel *> *)modelsForCurrentPage;
+
 
 @end
 
