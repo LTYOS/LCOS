@@ -841,18 +841,6 @@
     self.appearanceElapsed = 0;
     self.appearanceTickCount = 0;
     self.appearanceDetachedCount = 0;
-    // 占位卡的几何：起点 = 图标那个正方形（不是含标签的整格），终点 = 整屏。
-    // 宽度由 scale 反算（scale = 图标宽 ÷ 任务宽），中心就是图标中心。
-    CGRect hostBounds = task.superview.bounds;
-    CGFloat iconSide = (hostBounds.size.width > 1 && self.appearanceFromScale < 0.9)
-        ? hostBounds.size.width * self.appearanceFromScale
-        : MIN(hostBounds.size.width, hostBounds.size.height);
-    self.appearanceCurtainFromRect = CGRectMake(center.x - iconSide / 2.0,
-                                               center.y - iconSide / 2.0,
-                                               iconSide, iconSide);
-    self.appearanceCurtainToRect = hostBounds;
-    self.appearanceCurtainFromRadius = MIN([LCOSLayout value:@"cornerRadius"], iconSide / 2.0);
-    self.appearanceCurtainToRadius = LCOSDisplayCornerRadius();
     self.appearanceFastFallback = NO;
     self.appearanceGuestIdentifier = nil;
     LCOSVirtualWindowCoordinator *coordinator = [LCOSVirtualWindowCoordinator shared];
