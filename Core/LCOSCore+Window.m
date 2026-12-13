@@ -235,6 +235,13 @@ static void LCOSResetGuestBridge(void);
     }
 }
 
+// 整页失焦：调用方只管给进度（0 清晰 / 1 全模糊），模糊层与时长由桌面自己管。
+- (void)setDesktopBackdropBlurProgress:(CGFloat)progress animated:(BOOL)animated duration:(NSTimeInterval)duration {
+    LCOSLauncherView *launcher = self.launcherView;
+    if (!launcher || !launcher.isViewLoaded) return;
+    [launcher setBackdropBlurProgress:progress animated:animated duration:duration];
+}
+
 // 后台背景 = 桌面页本身的模糊。应用在前台时桌面是 hidden 的，进后台必须把它显示回来，
 // 否则背景层模糊到的是一层空窗口，看上去就是一块深色材质。
 - (void)showDesktopBehindBackground {
