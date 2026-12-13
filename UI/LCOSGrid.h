@@ -10,7 +10,6 @@ NS_ASSUME_NONNULL_BEGIN
 @interface LCOSGrid : UIView
 
 @property (nonatomic, strong) NSMutableArray *pages;
-@property (nonatomic, strong) NSMutableArray *currentPageItems;
 @property (nonatomic, strong, readonly) UIPanGestureRecognizer *pagingGestureRecognizer;
 
 /** 设置要显示的应用模型数组（会自动分页） */
@@ -28,17 +27,14 @@ NS_ASSUME_NONNULL_BEGIN
  */
 - (CGRect)iconFrameForAppModel:(LCOSAppModel *)appModel inView:(UIView *)view;
 
+/** 应用回到桌面时图标的那一下回弹（参考 iOS 26：图标先缩一点再弹回原尺寸）。 */
+- (void)bounceIconForAppModel:(LCOSAppModel *)appModel;
+
 /**
  应用图标在**当前页**的矩形（换算到 view 坐标）。用于从应用缩回桌面图标。
  当前页没有该应用、或应用在别的页时返回 CGRectZero。
  */
 - (CGRect)iconFrameForAppModel:(LCOSAppModel *)appModel onCurrentPageInView:(UIView *)view;
-
-/**
- 当前页的应用模型（按图标顺序）。启动图预热只先渲这一页：
- 全部应用一起渲要 5 秒、每 80ms 压一次主线程，正好压在"进桌面"和"点图标"上。
- */
-- (NSArray<LCOSAppModel *> *)modelsForCurrentPage;
 
 
 @end
