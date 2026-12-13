@@ -116,7 +116,18 @@
 /// 首帧已经到了、但缩放还没走完：先记下来，落地那一帧再换画面。
 /// 在 85% 的位置把图标卡换成真画面，屏幕上是"半空中换一下、落地又变一下"。
 @property (nonatomic, assign) BOOL appearancePendingReveal;
+/// 占位卡自己的几何（宿主坐标）：起点是图标那个正方形，终点是任务父视图的整屏矩形。
+/// 卡片按"矩形插值"长大（宽高各自线性），不是任务的等比 transform——参考 iOS 26 的卡
+/// 在 37% 时是 163×354 而不是 72×157。
+@property (nonatomic, assign) CGRect appearanceCurtainFromRect;
+@property (nonatomic, assign) CGRect appearanceCurtainToRect;
+/// 卡片圆角：图标的 20pt → 屏幕的 62pt，和矩形同一条曲线。
+@property (nonatomic, assign) CGFloat appearanceCurtainFromRadius;
+@property (nonatomic, assign) CGFloat appearanceCurtainToRadius;
 - (void)scheduleNativeGeometryLockForTask:(UIView *)task;
+/// 这一次 presentTask 的宿主激活已经在别处做过（注册表的 presentTaskIfReady）。
+@property (nonatomic, assign) BOOL presentedAfterActivation;
+- (void)presentTaskAlreadyActivated:(UIView *)task;
 - (void)poseAppearanceForTask:(UIView *)task fromCenter:(CGPoint)center scale:(CGFloat)scale radius:(CGFloat)radius;
 - (void)awaitAppearanceFirstFrameForTask:(UIView *)task;
 /// 占位卡这条路：等真画面（首帧戳）到了再交叉淡入，兜底 2 秒。
@@ -124,11 +135,16 @@
 /// 按图标建占位卡，挂在任务同一父视图、任务的上一层，几何先对齐任务起播态。
 - (void)attachAppearanceCurtainForTask:(UIView *)task model:(LCOSAppModel *)model;
 /// 接管点击那一刻起播的占位卡：动画从它的进度接着走（overlay 里的卡由 tick 接过来）。
-- (void)adoptAppearanceCurtain:(LCOSLaunchCurtain *)curtain forTask:(UIView *)task progress:(CGFloat)progress;
+- (void)adoptAppearanceCurtain:(LCOSLaunchCurtain *)curtain
+                       forTask:(UIView *)task
+                      progress:(CGFloat)progress;
 /// 首帧到：任务露出来，占位卡 0.12 秒淡出后移除。
 - (void)revealAppearanceContentForTask:(UIView *)task;
 /// 立刻撤掉占位卡（每一段新出场、回桌面、进后台、动画异常收尾都要调）。
 - (void)removeAppearanceCurtain;
+/// 按缓出值摆占位卡：宽高各自插值（正方形图标 → 全屏矩形），圆角 20→62，
+/// 图标在前半段淡成黑底。0 = 起播态，1 = 全屏。
+- (void)applyAppearanceCurtainGeometryEased:(CGFloat)e;
 - (void)pollAppearanceFirstFrameForTask:(UIView *)task deadline:(CFTimeInterval)deadline polls:(NSUInteger)polls;
 - (void)beginAppearancePresentationForTask:(UIView *)task contentReady:(BOOL)contentReady;
 - (void)startAppearanceLinkForTask:(UIView *)task contentReady:(BOOL)contentReady;
