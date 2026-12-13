@@ -24,6 +24,9 @@
 - (void)prepareAppIndex;
 - (UIView *)activeTaskFromLCOS:(BOOL)fromLCOS;
 - (void)activateTask:(UIView *)view fromLCOS:(BOOL)fromLCOS;
+/// 只做登记（活动任务、最近使用顺序、藏起其它任务），不碰宿主窗口。
+/// 宿主激活已经发生时（presentTaskIfReady 那条路）用它，避免同一次打开跑两遍。
+- (void)recordTaskActivation:(UIView *)view fromLCOS:(BOOL)fromLCOS;
 - (BOOL)activateTaskWithUUID:(NSString *)uuid fromLCOS:(BOOL)fromLCOS;
 - (BOOL)hasRunningTaskWithUUID:(NSString *)uuid;
 - (BOOL)closeTask:(UIView *)view;
