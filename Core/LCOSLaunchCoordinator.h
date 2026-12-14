@@ -22,8 +22,9 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// 点击那一刻就把占位卡建好、摆到图标位，但**先不显示**（按压反馈那 70ms 里屏幕上
 /// 还是桌面自己的图标）。几何固定：客进程窗口比例 440×956、圆角恒为 62，从图标中心、
-/// 宽 = 图标宽等比放大到全屏；卡里的图标同时被拉伸铺满并淡出。
-/// 冷启动 opaqueBase=YES（启动图或黑卡），热启动 opaqueBase=NO（透明底，底下是活画面）。
+/// 宽 = 图标宽等比放大到全屏；卡内是正方形图标（圆角按桌面比例遮罩、不拉伸），
+/// 卡底是图标主色（冷启动）。
+/// 冷启动 opaqueBase=YES（主色底或启动图），热启动 opaqueBase=NO（透明底，底下是活画面）。
 /// 宿主窗口建好后由 shell 用 -takeLaunchCurtainWithProgress: 接管（连"还没起播"也接管）。
 + (void)prepareLaunchCurtainForModel:(LCOSAppModel *)model
                           iconFrame:(CGRect)iconFrame

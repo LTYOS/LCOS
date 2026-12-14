@@ -84,6 +84,10 @@
     }
     BOOL mounted = [[LCOSDesktopMount shared] mountView:desktop hostWindow:host];
     self.desktopInHostWindow = mounted;
+    if (mounted) {
+        // 桌面真的上屏了 = 这次启动没崩：立刻清零熔断计数（不用等 3 秒兜底）。
+        LCOSBootStepFinish();
+    }
     if (!mounted) {
         [[LCOSLogManager sharedManager] forceLog:@"LCOS Desktop: mount failed, staying in overlay"];
     } else {

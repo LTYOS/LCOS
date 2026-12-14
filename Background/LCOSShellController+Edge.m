@@ -398,7 +398,7 @@ static CGRect LCOSRectMappedToFullPage(CGRect rect, CGPoint center, CGFloat scal
             @"LCOSShell: home shrink icon=%@ scale=%.3f pageScale=%.3f",
             NSStringFromCGRect(finalIcon), homeIconScale, pageScale]];
         // 回桌面 = 出场卡反向：同一张卡（同比例、同 62 圆角）等比缩回图标位。
-        // 应用内容淡出、卡里的拉伸图标淡入铺满，最后图标在卡内收成正方形交棒给桌面图标。
+        // 应用内容淡出、卡里的正方形图标淡入；卡缩到图标位时它正好叠在桌面图标上。
         [self.activeTask.layer removeAllAnimations];
         self.activeTask.backgroundColor = UIColor.clearColor;
         LCOSLaunchCurtain *card = [LCOSLaunchCurtain curtainWithBaseImage:nil
@@ -431,13 +431,10 @@ static CGRect LCOSRectMappedToFullPage(CGRect rect, CGPoint center, CGFloat scal
             if (homeModel) [[LCOSCore sharedInstance].launcherView bounceIconForAppModel:homeModel];
         }];
         // 出场的反向：全屏 → 卡2 → 卡1 → 图标淡入。
-        // v1.0.175：图标不能在第一帧就淡入（那样整段缩小的前 3/4 都被图标盖着，
-        // 顺序变成"先出图标、卡再缩小"）。等卡走完 0.13 秒再用 0.09 秒铺满，
-        // 0.21 秒开始切方形，0.24 秒落地正好交棒给桌面图标。
+        // 图标不能在第一帧就淡入（那样整段缩小的前 3/4 都被它盖着），等卡走完
+        // 0.13 秒再用 0.09 秒淡出来；0.24 秒落地时它正好是 68.5×68.5、圆角 20，
+        // 叠在桌面图标上，交棒不需要再改形状（v1.0.178：不再有"切成方形"这一步）。
         [card revealIconIn:0.09 delay:0.13];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.21 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [card animateIconToSquareWithDuration:0.03];
-        });
         return;
     }
     [[LCOSVirtualWindowCoordinator shared] beginHostTransformHold];
