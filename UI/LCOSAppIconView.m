@@ -76,7 +76,7 @@ static const CGFloat kLCOSIconPressAlpha = 0.18;
 
 #pragma mark - 按压反馈
 
-- (void)setPressed:(BOOL)pressed {
+- (void)updatePressHighlight:(BOOL)pressed {
     if (!self.highlightView) return;
     [UIView animateWithDuration:pressed ? 0.05 : 0.07
                           delay:0
@@ -88,17 +88,17 @@ static const CGFloat kLCOSIconPressAlpha = 0.18;
 
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     [super touchesBegan:touches withEvent:event];
-    [self setPressed:YES];
+    [self updatePressHighlight:YES];
 }
 
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     [super touchesEnded:touches withEvent:event];
-    [self setPressed:NO];
+    [self updatePressHighlight:NO];
 }
 
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     [super touchesCancelled:touches withEvent:event];
-    [self setPressed:NO];
+    [self updatePressHighlight:NO];
 }
 
 - (void)layoutSubviews {
