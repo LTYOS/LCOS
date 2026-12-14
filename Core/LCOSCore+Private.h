@@ -28,6 +28,11 @@ typedef NS_ENUM(NSInteger, LCOSNavigationMode) {
 FOUNDATION_EXPORT void LCOSBackgroundGateHeartbeatBegin(void);
 FOUNDATION_EXPORT void LCOSBackgroundGateHeartbeatEnd(void);
 
+
+/// 启动熔断的"这次真的起来了"信号：桌面挂载成功时立刻清零失败次数、删掉步号。
+/// 见 LCOSCore.m 里的 LCOSBootFuseCheck。
+FOUNDATION_EXPORT void LCOSBootStepFinish(void);
+
 @interface LCOSCore ()
 /// 单一导航条：桌面、LiveContainer 界面、应用内共用同一个实例。
 - (LCOSNavigationBar *)edgeBar;
