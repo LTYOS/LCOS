@@ -715,7 +715,7 @@
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
             @"%@: appearance first tick", self.name]];
         // 热启动的图标在第一帧才开始淡：点击 → 接管在同一个 runloop 里跑完，
-        // 在 -startLaunchCurtainForModel: 里淡的话，卡真正上屏时图标早没了
+        // 在 -kickoffLaunchVisualsForModel: 里淡的话，卡真正上屏时图标早没了
         // （v1.0.174 热启动"图标变形淡出"整段看不到就是这么来的）。
         LCOSLaunchCurtain *seededCurtain = self.appearanceCurtainView;
         if (seededCurtain && !seededCurtain.opaqueBase) {
