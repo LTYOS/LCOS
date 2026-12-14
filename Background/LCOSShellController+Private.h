@@ -107,7 +107,7 @@
 /// 点击那一刻占位卡已经走过的缓出进度（0–1）。显示链接第一帧把它 seed 进时间轴，
 /// 冷启动的放大就能从"点击后 175ms 该在的位置"无缝接上，不会重新起一次动画。
 @property (nonatomic, assign) CGFloat appearanceSeedEased;
-/// 首帧已经到了、但缩放还没走完：先记下来，到 85% 那一帧再换画面。
+/// 首帧已经到了、但缩放还没走完：先记下来，到 90% 那一帧再换画面。
 @property (nonatomic, assign) BOOL appearancePendingReveal;
 - (void)scheduleNativeGeometryLockForTask:(UIView *)task;
 /// 这一次 presentTask 的宿主激活已经在别处做过（注册表的 presentTaskIfReady）。
@@ -123,7 +123,7 @@
 - (void)adoptAppearanceCurtain:(LCOSLaunchCurtain *)curtain
                        forTask:(UIView *)task
                       progress:(CGFloat)progress;
-/// 首帧到：任务露出来，占位卡 0.10 秒淡出后移除（85% 之前不换，免得半空中换画面）。
+/// 首帧到：任务露出来，占位卡 0.12 秒淡出后移除（90% 之前不换，免得半空中换画面）。
 - (void)revealAppearanceContentForTask:(UIView *)task;
 /// 立刻撤掉占位卡（每一段新出场、回桌面、进后台、动画异常收尾都要调）。
 - (void)removeAppearanceCurtain;
