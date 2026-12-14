@@ -20,6 +20,9 @@
 + (instancetype)effectWithBlurRadius:(CGFloat)radius;
 @end
 
+// 点图标的按压反馈要先把 70ms 走完，再起播：卡片、桌面页缩放、模糊、launch 一起从这里开始。
+static const CFTimeInterval kLCOSLaunchKickoffDelay = 0.07;
+
 @interface LCOSLauncherView ()
 /// 打开应用 / 进后台时盖在整页之上的模糊层。只模糊、不压暗：
 /// 参考录像里桌面在开场那 0.3 秒只掉了一点点亮度，而且全部来自页面缩小露出的黑边。
@@ -28,6 +31,8 @@
 /// 上一次真正排版用的尺寸。尺寸没变就不再重排：出场交接引起的布局原来每次都会
 /// 落在起播第 1–2 帧，把整页 grid / dock 重写一遍，是起步掉帧的来源之一。
 @property (nonatomic, assign) CGSize lastLayoutSize;
+/// setBackdropBlurProgress: 的落点，收尾时读它（只读对外，内部可写）。
+@property (nonatomic, assign) CGFloat backdropBlurProgress;
 @property (nonatomic, assign) BOOL hasLaidOutOnce;
 @end
 
@@ -88,24 +93,34 @@
         }
         [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"LCOSLauncherVisible"];
         [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"LCOSLaunchFromDesktop"];
-        // 点击那一刻就起播，冷热都一样：冷启动卡里是启动图（没有就黑卡），热启动卡里
-        // 是透明底（底下就是应用活画面）。二者的几何、曲线、时长完全一致。
-        // 判据用 dataUUID：LCOSAppModel.containerFolderName 就是它，和任务记录同一个键。
-        if (launcher && launcher.view.window && appModel.containerFolderName.length > 0) {
-            BOOL running = [[LCOSTaskRegistry shared] hasRunningTaskWithUUID:appModel.containerFolderName];
-            CGRect tapIcon = [launcher.grid iconFrameForAppModel:appModel inView:launcher.view.window];
-            [LCOSLaunchCoordinator startLaunchCurtainForModel:appModel
-                                                   iconFrame:tapIcon
-                                                  opaqueBase:!running];
-        }
-        // 点击当下就让桌面页开始收缩：冷启动要等客进程起来（0.5–1.5 秒），
-        // 这段时间屏幕上必须马上有反馈，否则就是"点了没反应"。
-        // 点击这一刻就起播，出场那条显示链接不再重起它。
-        [[LCOSCore sharedInstance] setDesktopPageScale:LCOSDesktopPageScale animated:YES duration:0.29];
-        // 模糊跟着手指落下的那一帧就起：参考录像里 33ms 的桌面已经失焦，页面缩放
-        // 和模糊是同时发生的两件事，不是先缩再糊。
-        [[LCOSCore sharedInstance] setDesktopBackdropBlurProgress:1.0 animated:YES duration:0.10];
-        [appModel launch];
+        // 点图标的按压反馈（LCOSAppIconView 里：按下压到 18% 黑、松手 70ms 恢复）
+        // 先走完，再走启动——用户要的就是"图标暗一下、亮回来，然后才动"。
+        // 启动链整条后移，不拆开：卡片、桌面页缩放、模糊、以及 launch 请求都从
+        // 同一个时刻起；拆开的话热启动会出现"宿主先到、卡还没建"的竞态
+        //（v1.0.175 接管只要 35–72ms）。这 70ms 里图标正在亮回来，不是"点了没反应"。
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kLCOSLaunchKickoffDelay * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            LCOSLauncherView *liveLauncher = launcher;
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"LCOS Launcher: launch kickoff after press pulse %.0fms - %@",
+                kLCOSLaunchKickoffDelay * 1000.0, appModel.displayName]];
+            // 点击那一刻就起播，冷热都一样：冷启动卡里是启动图（没有就黑卡），热启动卡里
+            // 是透明底（底下就是应用活画面）。二者的几何、曲线、时长完全一致。
+            // 判据用 dataUUID：LCOSAppModel.containerFolderName 就是它，和任务记录同一个键。
+            if (liveLauncher && liveLauncher.view.window && appModel.containerFolderName.length > 0) {
+                BOOL running = [[LCOSTaskRegistry shared] hasRunningTaskWithUUID:appModel.containerFolderName];
+                CGRect tapIcon = [liveLauncher.grid iconFrameForAppModel:appModel inView:liveLauncher.view.window];
+                [LCOSLaunchCoordinator startLaunchCurtainForModel:appModel
+                                                       iconFrame:tapIcon
+                                                      opaqueBase:!running];
+            }
+            // 桌面页收缩：冷启动要等客进程起来（0.5–1.5 秒），这段时间屏幕上必须有反馈。
+            // 出场那条显示链接不再重起它。
+            [[LCOSCore sharedInstance] setDesktopPageScale:LCOSDesktopPageScale animated:YES duration:0.29];
+            // 模糊和页面缩放是同时发生的两件事，不是先缩再糊。
+            [[LCOSCore sharedInstance] setDesktopBackdropBlurProgress:1.0 animated:YES duration:0.10];
+            [appModel launch];
+        });
     };
     [self.pageContainer addSubview:self.grid];
     
@@ -202,6 +217,7 @@
 
 - (void)setBackdropBlurProgress:(CGFloat)progress animated:(BOOL)animated duration:(NSTimeInterval)duration {
     CGFloat clamped = MAX(0.0, MIN(1.0, progress));
+    self.backdropBlurProgress = clamped;
     UIVisualEffectView *blur = self.backdropBlurView;
     if (!blur) return;
     if (animated && duration > 0.001) {
