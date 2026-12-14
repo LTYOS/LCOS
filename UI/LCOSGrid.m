@@ -223,12 +223,19 @@
             LCOSAppIconView *icon = (LCOSAppIconView *)subview;
             if (icon.appModel != appModel &&
                 ![icon.appModel.bundleIdentifier isEqualToString:appModel.bundleIdentifier]) continue;
-            icon.transform = CGAffineTransformMakeScale(0.92, 0.92);
-            [UIView animateWithDuration:0.30 delay:0
-                    usingSpringWithDamping:0.62 initialSpringVelocity:0.5
-                                  options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState
-                               animations:^{ icon.transform = CGAffineTransformIdentity; }
-                               completion:nil];
+            // 落地这一下必须从 1.0 起弹。以前先写成 0.92 再弹回：卡片撤掉和
+            // 图标缩 8% 落在同一帧，真机上就是回桌面那下"闪"。改成 1.0 → 1.06 → 1.0，
+            // 交棒那一帧尺寸不变。
+            [UIView animateKeyframesWithDuration:0.30 delay:0
+                                         options:UIViewKeyframeAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState
+                                      animations:^{
+                [UIView addKeyframeWithRelativeStartTime:0.0 relativeDuration:0.35 animations:^{
+                    icon.transform = CGAffineTransformMakeScale(1.06, 1.06);
+                }];
+                [UIView addKeyframeWithRelativeStartTime:0.35 relativeDuration:0.65 animations:^{
+                    icon.transform = CGAffineTransformIdentity;
+                }];
+            } completion:nil];
             return;
         }
     }
