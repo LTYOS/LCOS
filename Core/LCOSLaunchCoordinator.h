@@ -20,18 +20,27 @@ NS_ASSUME_NONNULL_BEGIN
 /// 冷启动要等客进程起来，这段时间必须可量：点→dispatch→宿主回调→首帧→起播。
 + (double)millisecondsSinceLaunchRequest;
 
-/// 点击那一刻就在屏幕上起播的占位卡。几何固定：客进程窗口比例 440×956、圆角恒为 62，
-/// 从图标中心、宽 = 图标宽等比放大到全屏；卡里的图标同时被拉伸铺满并淡出。
+/// 点击那一刻就把占位卡建好、摆到图标位，但**先不显示**（按压反馈那 70ms 里屏幕上
+/// 还是桌面自己的图标）。几何固定：客进程窗口比例 440×956、圆角恒为 62，从图标中心、
+/// 宽 = 图标宽等比放大到全屏；卡里的图标同时被拉伸铺满并淡出。
 /// 冷启动 opaqueBase=YES（启动图或黑卡），热启动 opaqueBase=NO（透明底，底下是活画面）。
-/// 宿主窗口建好后由 shell 用 -takeLaunchCurtainWithProgress: 接管。
-+ (void)startLaunchCurtainForModel:(LCOSAppModel *)model
-                         iconFrame:(CGRect)iconFrame
-                        opaqueBase:(BOOL)opaqueBase;
+/// 宿主窗口建好后由 shell 用 -takeLaunchCurtainWithProgress: 接管（连"还没起播"也接管）。
++ (void)prepareLaunchCurtainForModel:(LCOSAppModel *)model
+                          iconFrame:(CGRect)iconFrame
+                         opaqueBase:(BOOL)opaqueBase;
+/// 按压反馈走完：卡出现并从图标位起播，桌面页同时收缩、整页失焦。
+/// 只有"看得见的部分"在这里——启动请求在点击那一刻就发出去了，这一段失败最多没有动画。
++ (BOOL)kickoffLaunchVisualsForModel:(LCOSAppModel *)model;
 /// 接管：停掉独立动画、按屏幕上那一帧定格，返回卡 + 它此刻的缓出进度（0–1）。
 /// 没有卡时返回 nil、进度 0。
 + (nullable LCOSLaunchCurtain *)takeLaunchCurtainWithProgress:(nullable CGFloat *)outProgress;
-/// 立刻撤掉（启动失败、被新一次启动顶掉、超时）。
+/// 立刻撤掉（启动失败、被新一次启动顶掉、超时、安全模式）。
 + (void)cancelLaunchCurtain;
+
+/// 宿主启动时调用一次：读上一轮留下的起播阶段标记（见 .m 里的说明）。
+/// 上一次死在起播块里就打开安全模式——本进程不建占位卡、不动桌面页缩放与模糊，
+/// 先保证"应用能打开"，动画下一版再说。
++ (void)auditPreviousLaunch;
 
 @end
 
