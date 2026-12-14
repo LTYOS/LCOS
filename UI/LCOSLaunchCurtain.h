@@ -12,9 +12,11 @@
 //  3. 卡里的内容分两层（都铺满整张卡）：
 //       - 底：冷启动有启动图 → 启动图（aspectFill）；没有 → 黑卡（和实时后台卡片
 //             一样的深色底）；热启动 → 透明，底下就是应用的活画面。
-//       - 顶：图标，**非等比拉伸铺满卡片**（ScaleToFill）。点击那一刻它就从
-//             图标长成卡片的形状，两帧内淡出。回桌面反过来：内容淡出、图标淡入
-//             铺满，最后在卡内收成正方形交棒给桌面图标。
+//       - 顶：图标。v1.0.175 起铺满卡片分三段：先按 alpha 包围盒裁掉透明边，
+//             中间 60% 按原比例、上下各 20% 只做纵向拉伸，再整体放大 5%（卡的
+//             圆角矩形裁掉多出来的边，图标自带的描边不会露在卡边上）。
+//             点击那一刻它就从图标位铺满卡片，两帧内淡出。回桌面反过来：内容淡出、
+//             图标淡入铺满，最后切成方形图标交棒给桌面图标。
 //
 //  为什么卡不跟着图标变形：图标变形是"卡里的一张图在拉伸"，卡本身永远是一个
 //  等比缩放的圆角矩形。以前按"正方形 → 全屏矩形"插值宽高，同时插值圆角，
@@ -37,6 +39,9 @@ NS_ASSUME_NONNULL_BEGIN
 
 @property (nonatomic, readonly) BOOL opaqueBase;
 
+/// 判据日志用：bands=3 overscan=1.05 src=… content=…；没有图标时是 bands=0。
+@property (nonatomic, readonly) NSString *iconDiagnostics;
+
 /// 启动图晚到（点击那一刻还没渲染完）：补进底层，并立刻开始图标淡出。
 - (void)setBaseImage:(nullable UIImage *)image;
 
@@ -53,17 +58,23 @@ NS_ASSUME_NONNULL_BEGIN
 /// 停掉独立动画，按屏幕上那一帧的呈现值定格。返回定格的缩放与中心。
 - (void)stopScaleAnimationFreezingCenter:(CGPoint *)outCenter scale:(CGFloat *)outScale;
 
+/// 把起播动画整个撤掉、摆回起点：卡一帧都没上过屏时用（呈现层不存在，读到的
+/// 只会是模型层的终态）。
+- (void)resetScaleAnimationToCenter:(CGPoint)center scale:(CGFloat)scale;
+
 /// 逐帧接管：写缩放与中心。图标层跟着整张卡一起缩放，不用单独写。
 - (void)applyScale:(CGFloat)scale center:(CGPoint)center;
 
-/// 回桌面收尾：卡里的图标从"铺满卡片"收成"卡内居中的正方形"（边长 = 卡宽），
+/// 回桌面收尾：卡里的图标从"三段铺满"切成"卡内居中的正方形图标"（边长 = 卡宽），
 /// 到位时正好和桌面图标同样大小、同一位置，交棒不会跳。
 - (void)animateIconToSquareWithDuration:(CFTimeInterval)duration;
 
 /// 图标可见度：0 = 只剩底，1 = 铺满整张卡。回桌面淡入用。
 - (void)setIconAlpha:(CGFloat)alpha;
-/// 回桌面：图标在这段时长里淡入（内容同时淡出），铺满整张卡。
-- (void)revealIconIn:(CFTimeInterval)duration;
+/// 回桌面：图标在 delay 之后用 duration 淡入（内容同时淡出），铺满整张卡。
+/// 延迟是"全屏 → 卡2 → 卡1 → 图标淡入"这个顺序里的那段：图标要等卡走完小半程
+/// 才开始出现，否则整段缩小的前 1/4 就被图标盖住了。
+- (void)revealIconIn:(CFTimeInterval)duration delay:(CFTimeInterval)delay;
 
 @end
 

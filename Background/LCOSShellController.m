@@ -481,30 +481,38 @@
         progress, task.transform.a]];
 }
 
-// 首帧到了：真画面露出来，占位卡 0.10 秒淡出。两者此刻同尺寸、同位、同圆角，
+// 首帧到了：真画面露出来，占位卡淡出。两者此刻同尺寸、同位、同圆角，
 // 所以这次切换只换内容，不产生位移或形状变化。
 - (void)revealAppearanceContentForTask:(UIView *)task {
     LCOSLaunchCurtain *curtain = self.appearanceCurtainView;
     if (!curtain) return;
     if (self.appearanceCurtainRevealed) return;
-    // 卡还没走到 85%：先记下来，到那一帧再换。半空中换画面会被看成
+    // 卡还没走到 90%：先记下来，到那一帧再换。半空中换画面会被看成
     // "内容先出来、卡再落地"；但也不能一直等到落地——v1.0.173 日志里
     // 内容要 0.48–0.59 秒才出来，卡在全屏上干等 0.2 秒。
-    if (self.appearanceLink && self.appearanceLastEased < 0.85) {
+    // v1.0.175：用户要"缩放到 90% 就开始淡入"，门槛从 85% 提到 90%。
+    if (self.appearanceLink && self.appearanceLastEased < 0.90) {
         self.appearancePendingReveal = YES;
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"%@: appearance reveal deferred to 85%%", self.name]];
+            @"%@: appearance reveal deferred to 90%%", self.name]];
         return;
     }
     self.appearanceCurtainRevealed = YES;
     CFTimeInterval shown = self.appearanceCurtainShownAt;
+    // 判据：客进程首帧戳有多新。"内容等太久"和"换了画面又闪一下"要靠这一条分辨：
+    // 戳很新（<60ms）还闪，就是客进程那一帧本身还是启动屏/白帧；戳很旧就不是。
+    CFTimeInterval stamp = LCOSHostAppearanceFirstFrameStampFresh();
+    CFTimeInterval now = CACurrentMediaTime();
     self.appearanceCurtainTask = nil;
     if (task) task.alpha = 1.0;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"%@: appearance content overlaid %.0fms at %.2f", self.name,
-        shown > 0 ? (CACurrentMediaTime() - shown) * 1000.0 : -1.0, self.appearanceLastEased]];
+        @"%@: appearance content overlaid %.0fms at %.2f stampAge=%.0fms icon=%@", self.name,
+        shown > 0 ? (now - shown) * 1000.0 : -1.0, self.appearanceLastEased,
+        stamp > 0 ? (now - stamp) * 1000.0 : -1.0, curtain.iconDiagnostics]];
     __weak typeof(self) weakSelf = self;
-    [UIView animateWithDuration:0.10 delay:0 options:UIViewAnimationOptionCurveEaseIn
+    // 淡出 0.12 秒（v1.0.174 是 0.10）：首帧可能才刚画出来一两帧，拉长一点，
+    // 客进程自己那颗启动屏/白帧不会一下被看成"回闪"。
+    [UIView animateWithDuration:0.12 delay:0 options:UIViewAnimationOptionCurveEaseIn
                      animations:^{ curtain.alpha = 0.0; }
                      completion:^(BOOL finished) {
         LCOSShellController *strongSelf = weakSelf;
@@ -690,6 +698,13 @@
         }
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
             @"%@: appearance first tick", self.name]];
+        // 热启动的图标在第一帧才开始淡：点击 → 接管在同一个 runloop 里跑完，
+        // 在 -startLaunchCurtainForModel: 里淡的话，卡真正上屏时图标早没了
+        // （v1.0.174 热启动"图标变形淡出"整段看不到就是这么来的）。
+        LCOSLaunchCurtain *seededCurtain = self.appearanceCurtainView;
+        if (seededCurtain && !seededCurtain.opaqueBase) {
+            [seededCurtain fadeIconOutIn:1.0 / 30.0];
+        }
         [self armAppearanceWatchdogForTask:task];
     } else {
         CFTimeInterval gap = now - self.appearanceLastTick;
@@ -737,8 +752,8 @@
         [curtain applyScale:scale
                      center:[task.superview convertPoint:task.center toView:self.overlay]];
     }
-    // 卡已经走到 85%、首帧也到了：立刻换画面，不等落地。
-    if (self.appearancePendingReveal && e >= 0.85) {
+    // 卡已经走到 90%、首帧也到了：立刻换画面，不等落地。
+    if (self.appearancePendingReveal && e >= 0.90) {
         self.appearancePendingReveal = NO;
         [self revealAppearanceContentForTask:task];
     }
