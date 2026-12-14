@@ -20,10 +20,13 @@ NS_ASSUME_NONNULL_BEGIN
 /// 冷启动要等客进程起来，这段时间必须可量：点→dispatch→宿主回调→首帧→起播。
 + (double)millisecondsSinceLaunchRequest;
 
-/// 点击那一刻就在屏幕上起播的占位卡：内容是桌面那个图标被拉伸成卡片。
-/// 矩形从图标正方形插值到全屏矩形、圆角 20→62pt，曲线与出场动画同一套；
+/// 点击那一刻就在屏幕上起播的占位卡。几何固定：客进程窗口比例 440×956、圆角恒为 62，
+/// 从图标中心、宽 = 图标宽等比放大到全屏；卡里的图标同时被拉伸铺满并淡出。
+/// 冷启动 opaqueBase=YES（启动图或黑卡），热启动 opaqueBase=NO（透明底，底下是活画面）。
 /// 宿主窗口建好后由 shell 用 -takeLaunchCurtainWithProgress: 接管。
-+ (void)startLaunchCurtainForModel:(LCOSAppModel *)model iconFrame:(CGRect)iconFrame;
++ (void)startLaunchCurtainForModel:(LCOSAppModel *)model
+                         iconFrame:(CGRect)iconFrame
+                        opaqueBase:(BOOL)opaqueBase;
 /// 接管：停掉独立动画、按屏幕上那一帧定格，返回卡 + 它此刻的缓出进度（0–1）。
 /// 没有卡时返回 nil、进度 0。
 + (nullable LCOSLaunchCurtain *)takeLaunchCurtainWithProgress:(nullable CGFloat *)outProgress;
