@@ -71,16 +71,17 @@ NSString *LCOSAppearanceFirstFramePath(void) {
 - (void)tick:(CADisplayLink *)link {
     self.frames += 1;
     // 第 2 帧只代表"第一帧提交了"：冷启动的 UIKit / Flutter 应用那时还是白屏或
-    // launch screen，宿主照着这个戳起播就是整屏闪白。要求至少 3 帧、活跃后 0.12 秒，
-    // 并且应用自己的根视图已经建出来，再报；1.5 秒还没满足就无论怎样都报，
+    // launch screen，宿主照着这个戳起播就是整屏闪白。要求至少 2 帧、活跃后 0.18 秒，
+    // 并且应用自己的根视图已经挂上子视图，再报；1.5 秒还没满足就无论怎样都报，
     // 绝不让宿主一直等一个永远不会来的戳。
     CFTimeInterval elapsed = CACurrentMediaTime() - self.armedAt;
     // v1.0.172：0.08 秒的"2 帧"只证明窗口上屏了，不证明应用画了东西。
     // 冷启动日志里四个应用全是 frames=2 / 0.082–0.128s，正好是白纸那一帧——
-    // 宿主拿着这个戳在缩放 85% 的位置揭开占位卡，屏幕上就是"换一下、又变一下"。
-    // 现在真画面要等到全屏之后才淡入（见 -revealAppearanceContentForTask:），
-    // 所以这里可以把门禁收紧到"应用真的开始画内容"：0.30 秒 + 根视图有子视图。
-    if (self.frames < 2 || elapsed < 0.30) return;
+    // 宿主拿着这个戳在半空中揭开占位卡，屏幕上就是"换一下、又变一下"。
+    // 1.5 秒的上限不变；v1.0.175 把时间门禁从 0.30 收到 0.18：真正决定"能揭开"
+    // 的是下面那条"根视图有子视图"，时间只是防"窗口刚上屏"的假帧。日志里
+    // 冷启动 0.306s 才报戳，宿主要 0.385s 才把内容淡进来——卡全屏后干等 0.2 秒。
+    if (self.frames < 2 || elapsed < 0.18) return;
     if (elapsed < 1.5 && ![self rootViewIsReady]) return;
     [self finish];
 }
@@ -106,10 +107,18 @@ NSString *LCOSAppearanceFirstFramePath(void) {
     NSString *line = [NSString stringWithFormat:@"%.6f\n", CACurrentMediaTime()];
     NSError *error = nil;
     BOOL written = [line writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&error];
+    // 判据：报戳这一帧客进程自己排成什么样。insets 从 {31,0,3} 跳到 {62,0,34}
+    // 说明它刚被按全屏重排过——宿主揭卡时看到的那一下就有可能来自这次重排。
+    UIWindow *key = LCOSGuestSceneKeyWindow();
+    UIViewController *root = key.rootViewController;
+    UIView *rootView = (root && root.isViewLoaded) ? root.view : nil;
+    UIEdgeInsets insets = rootView ? rootView.safeAreaInsets : UIEdgeInsetsZero;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Appearance: guest first frame %@ frames=%ld elapsed=%.3fs",
+        @"LCOS Appearance: guest first frame %@ frames=%ld elapsed=%.3fs rootSubviews=%lu insets={%.0f,%.0f,%.0f,%.0f}",
         written ? @"reported" : @"write failed", (long)self.frames,
-        CACurrentMediaTime() - self.armedAt]];
+        CACurrentMediaTime() - self.armedAt,
+        (unsigned long)(rootView ? rootView.subviews.count : 0),
+        insets.top, insets.left, insets.bottom, insets.right]];
 }
 
 @end
