@@ -6,8 +6,8 @@
 //  这里只有三组东西：
 //   1. 起播用的 CA 关键帧（transform.scale + position），主线程被宿主建窗占住
 //      时也照走；
-//   2. 图标怎么铺满卡：先按 alpha 包围盒裁掉透明边，再用三段（中间不变、上下
-//      拉伸）拉满，最后整体放大 5%——图标自带的描边被推到卡外裁掉；
+//   2. 图标怎么铺满卡片：先分析图标（裁掉透明四角、白描边、取主色），再用三段
+//      把中间原样、上下拉伸地拉满，卡底垫图标主色；
 //   3. 图标的进出：点击两帧淡出；回桌面淡入、最后收成正方形交棒。
 //
 
@@ -22,62 +22,87 @@ static NSString *const LCOSCurtainIconFadeKey = @"lcos.curtain.icon.fade";
 // 用户要的是"中间不变、上下部分拉伸"——整张非等比拉伸会把图标自己的白描边
 // 一起拉成两倍粗，看起来就是"没铺满 / 有黑边"。
 static const CGFloat kLCOSCurtainIconMiddleFraction = 0.6;
-// 图标在卡里再放大 5%（卡 clipsToBounds 裁掉多出来的边）：图标外围那圈白描边
-// 被推到卡边之外，卡边上看不到白线。
-static const CGFloat kLCOSCurtainIconOverscan = 1.05;
+// 白描边检测：只在图标最外 35% 里找"细的亮带"，太长太宽的亮带（白底图标）不算描边。
+static const CGFloat kLCOSCurtainRingScanLimit = 0.35;
+static const CGFloat kLCOSCurtainRingMaxThickness = 0.15;
 
-#pragma mark - 图标的 alpha 包围盒
+#pragma mark - 图标分析（透明四角 / 白描边 / 主色）
 
-// 图标图里常带一圈透明内边距（桌面图标外面那圈其实是壁纸透出来的）。直接铺满
-// 卡片时，这圈透明边会被一起放大，看起来就是"没铺满、有黑边"。
-// 这里按图标缓存一次裁边后的图：同一个 UIImage 只算一次（LCAppInfo 的图标在
-// LCOSAppModel 里是缓存的，指针稳定）。
-static UIImage *LCOSCurtainIconCroppedToContent(UIImage *icon) {
-    if (!icon || !icon.CGImage) return icon;
-    if (icon.imageOrientation != UIImageOrientationUp) return icon;
+// 图标是 iOS 那种圆角方块：四个角是透明的，不少还带一圈白描边。
+// 直接铺满卡片会得到两个结果：四角被纵向放大成黑色楔子、白描边被拉成一个大方框
+//（v1.0.175 真机截图里就是这两样）。这里一次性分析出铺满能用的三样东西：
+//   1. core  —— 裁到白描边以内；没有描边就是原图。裁完不再有会放大的贴边透明角；
+//   2. color —— 图标最外圈不透明像素的平均色，垫在卡底，保证四角一定有颜色；
+//   3. inset —— 裁掉了多少（判据日志用）。
+// 结果按 UIImage 缓存：LCAppInfo 的图标在 LCOSAppModel 里是缓存的，指针稳定。
+typedef struct {
+    UIImage *__unsafe_unretained core;
+    UIColor *__unsafe_unretained edgeColor;
+    CGFloat inset;
+} LCOSCurtainIconInfo;
+
+static BOOL LCOSCurtainPixelIsWhitish(const uint8_t *px) {
+    // 8bpc + 32Big：每像素 R,G,B,A。亮且接近中性色才算"白描边"。
+    NSInteger r = px[0], g = px[1], b = px[2];
+    NSInteger maxC = MAX(r, MAX(g, b));
+    NSInteger minC = MIN(r, MIN(g, b));
+    return maxC >= 180 && (maxC - minC) <= 60;
+}
+
+static LCOSCurtainIconInfo LCOSCurtainAnalyzeIcon(UIImage *icon) {
+    LCOSCurtainIconInfo info;
+    info.core = icon;
+    info.edgeColor = nil;
+    info.inset = 0;
+    if (!icon || !icon.CGImage) return info;
+    if (icon.imageOrientation != UIImageOrientationUp) return info;
     static NSMapTable *cache = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         cache = [NSMapTable mapTableWithKeyOptions:(NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality)
                                       valueOptions:NSPointerFunctionsStrongMemory];
     });
-    UIImage *cached = [cache objectForKey:icon];
-    if (cached) return cached;
+    NSArray *cached = [cache objectForKey:icon];
+    if (cached.count == 3) {
+        info.core = cached[0];
+        info.edgeColor = [cached[1] isKindOfClass:UIColor.class] ? cached[1] : nil;
+        info.inset = [cached[2] doubleValue];
+        return info;
+    }
 
     CGImageRef source = icon.CGImage;
     size_t width = CGImageGetWidth(source);
     size_t height = CGImageGetHeight(source);
-    if (width < 4 || height < 4 || width > 2048 || height > 2048) return icon;
+    if (width < 8 || height < 8 || width > 2048 || height > 2048) return info;
 
     size_t bytesPerRow = width * 4;
     uint8_t *buffer = calloc(height, bytesPerRow);
-    if (!buffer) return icon;
+    if (!buffer) return info;
     CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
     CGContextRef context = CGBitmapContextCreate(buffer, width, height, 8, bytesPerRow, space,
                                                  kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
     CGColorSpaceRelease(space);
     if (!context) {
         free(buffer);
-        return icon;
+        return info;
     }
     CGContextDrawImage(context, CGRectMake(0, 0, width, height), source);
-    // 先把像素拷成 CGImage 自己的数据，再释放上下文和那份临时 buffer：
-    // 这样读到的行序就是图的行序（第 0 行 = 图上边），不会把 bbox 上下判断反。
+    // 先拷成 CGImage 自己的数据，再释放上下文和临时 buffer：读到的行序就是图的行序
+    //（第 0 行 = 图上边），和 -CGImageCreateWithImageInRect: 的坐标一致。
     CGImageRef flattened = CGBitmapContextCreateImage(context);
     CFDataRef data = flattened ? CGDataProviderCopyData(CGImageGetDataProvider(flattened)) : NULL;
     size_t rowBytes = flattened ? CGImageGetBytesPerRow(flattened) : 0;
     CGImageRelease(flattened);
     CGContextRelease(context);
     free(buffer);
-    if (!data) return icon;
+    if (!data) return info;
+    const uint8_t *bytes = CFDataGetBytePtr(data);
 
-    const UInt8 *bytes = CFDataGetBytePtr(data);
     size_t minX = width, minY = height, maxX = 0, maxY = 0;
     BOOL any = NO;
     for (size_t y = 0; y < height; y++) {
-        const UInt8 *row = bytes + y * rowBytes;
+        const uint8_t *row = bytes + y * rowBytes;
         for (size_t x = 0; x < width; x++) {
-            // 8bpc + 32Big：每像素 R,G,B,A。
             if (row[x * 4 + 3] < 8) continue;
             any = YES;
             if (x < minX) minX = x;
@@ -86,19 +111,89 @@ static UIImage *LCOSCurtainIconCroppedToContent(UIImage *icon) {
             if (y > maxY) maxY = y;
         }
     }
-    CFRelease(data);
-    // 整张都不透明、或者整张都透明：没有可裁的边，直接用原图。
-    if (!any) return icon;
-    if (minX == 0 && minY == 0 && maxX == width - 1 && maxY == height - 1) return icon;
+    if (!any) {
+        CFRelease(data);
+        return info;
+    }
+    const size_t boxW = maxX - minX + 1;
+    const size_t boxH = maxY - minY + 1;
+    const size_t minSide = MIN(boxW, boxH);
 
-    CGRect crop = CGRectMake((CGFloat)minX, (CGFloat)minY,
-                             (CGFloat)(maxX - minX + 1), (CGFloat)(maxY - minY + 1));
-    CGImageRef cropped = CGImageCreateWithImageInRect(source, crop);
-    if (!cropped) return icon;
-    UIImage *result = [UIImage imageWithCGImage:cropped scale:icon.scale orientation:icon.imageOrientation];
-    CGImageRelease(cropped);
-    if (result) [cache setObject:result forKey:icon];
-    return result ?: icon;
+    // 主色：最外一圈不透明像素的平均色（透明角跳过）。这圈就是图标自己的底色。
+    CGFloat sumR = 0, sumG = 0, sumB = 0;
+    NSInteger count = 0;
+    const size_t ringWidth = MAX((size_t)1, minSide / 50);
+    for (size_t y = minY; y <= maxY; y++) {
+        for (size_t x = minX; x <= maxX; x++) {
+            BOOL onBorder = (x < minX + ringWidth) || (x + ringWidth > maxX) ||
+                            (y < minY + ringWidth) || (y + ringWidth > maxY);
+            if (!onBorder) continue;
+            const uint8_t *px = bytes + y * rowBytes + x * 4;
+            if (px[3] < 200) continue;
+            sumR += px[0]; sumG += px[1]; sumB += px[2];
+            count += 1;
+        }
+    }
+    if (count > 0) {
+        info.edgeColor = [UIColor colorWithRed:(sumR / count) / 255.0
+                                         green:(sumG / count) / 255.0
+                                          blue:(sumB / count) / 255.0
+                                         alpha:1.0];
+    }
+
+    // 白描边：从四条边中线往里扫，找"细亮带"。取四个方向最深的那一条，裁到它内侧；
+    // 整片都亮的图标（白底）不算描边，inset 保持 0。
+    size_t insetPx = 0;
+    const size_t scanLimit = (size_t)(minSide * kLCOSCurtainRingScanLimit);
+    const size_t maxThickness = MAX((size_t)2, (size_t)(minSide * kLCOSCurtainRingMaxThickness));
+    for (NSInteger d = 0; d < 4; d++) {
+        BOOL horizontal = (d < 2);
+        BOOL fromFar = ((d % 2) == 1);
+        size_t travel = horizontal ? boxW : boxH;
+        size_t runStart = 0, runLength = 0;
+        for (size_t i = 0; i < scanLimit && i < travel; i++) {
+            size_t step = fromFar ? (travel - 1 - i) : i;
+            size_t x = horizontal ? (minX + step) : (minX + boxW / 2);
+            size_t y = horizontal ? (minY + boxH / 2) : (minY + step);
+            const uint8_t *px = bytes + y * rowBytes + x * 4;
+            BOOL whitish = (px[3] >= 180) && LCOSCurtainPixelIsWhitish(px);
+            if (whitish) {
+                if (runLength == 0) runStart = i;
+                runLength += 1;
+            } else if (runLength > 0) {
+                if (runLength <= maxThickness && runStart + runLength > insetPx) {
+                    insetPx = runStart + runLength;
+                }
+                runLength = 0;
+            }
+        }
+        if (runLength > 0 && runLength <= maxThickness && runStart + runLength > insetPx) {
+            insetPx = runStart + runLength;
+        }
+    }
+    CFRelease(data);
+
+    if (insetPx > 0) insetPx += MAX((size_t)1, minSide / 100);
+    // 裁太多会把图形本身裁掉：最多每边裁到 34%（剩下 32%）。
+    size_t maxInset = (size_t)(minSide * 0.34);
+    if (insetPx > maxInset) insetPx = maxInset;
+    if (insetPx * 2 + 2 >= boxW || insetPx * 2 + 2 >= boxH) insetPx = 0;
+    info.inset = minSide > 0 ? (CGFloat)insetPx / (CGFloat)minSide : 0;
+
+    if (insetPx > 0 || minX > 0 || minY > 0 || boxW != width || boxH != height) {
+        CGRect crop = CGRectMake((CGFloat)(minX + insetPx), (CGFloat)(minY + insetPx),
+                                 (CGFloat)(boxW - insetPx * 2), (CGFloat)(boxH - insetPx * 2));
+        if (!CGRectIsEmpty(crop)) {
+            CGImageRef cropped = CGImageCreateWithImageInRect(source, crop);
+            if (cropped) {
+                UIImage *core = [UIImage imageWithCGImage:cropped scale:icon.scale orientation:icon.imageOrientation];
+                CGImageRelease(cropped);
+                if (core) info.core = core;
+            }
+        }
+    }
+    [cache setObject:@[info.core ?: icon, info.edgeColor ?: NSNull.null, @(info.inset)] forKey:icon];
+    return info;
 }
 
 @interface LCOSLaunchCurtain ()
@@ -108,9 +203,9 @@ static UIImage *LCOSCurtainIconCroppedToContent(UIImage *icon) {
 /// 收尾用的方形图标：回桌面最后交棒给桌面图标时用原图、原尺寸。
 @property (nonatomic, strong, nullable) UIImageView *iconSquareView;
 @property (nonatomic, assign) BOOL opaqueBase;
-/// 裁边后图标的高宽比：铺满时中间段的高度按它算，才不会把图形本身拉变形。
+/// 铺满用图标（裁过描边）的高宽比：中间段的高度按它算，才不会把图形本身拉变形。
 @property (nonatomic, assign) CGFloat iconContentAspect;
-/// 判据日志用：bands=3 overscan=1.05 src=WxH content=WxH。
+/// 判据日志用：core=… fill=#RRGGBB inset=… src=WxH。
 @property (nonatomic, copy) NSString *iconDiagnostics;
 /// 图标淡出只允许开始一次：启动图补进来时会再调一次，重加动画会把图标点亮再淡一遍。
 @property (nonatomic, assign) BOOL iconFadeStarted;
@@ -143,11 +238,15 @@ static UIImage *LCOSCurtainIconCroppedToContent(UIImage *icon) {
         curtain.baseView = base;
     }
     if (icon) {
-        UIImage *content = LCOSCurtainIconCroppedToContent(icon);
+        LCOSCurtainIconInfo info = LCOSCurtainAnalyzeIcon(icon);
+        UIImage *core = info.core ?: icon;
+        // 卡底改成图标主色：图标自己的四个角是透明的，垫在图下面的这一层必须是
+        // 它的底色，不能是黑色（那就是真机截图里卡四角那圈黑楔子）。
+        if (opaqueBase && info.edgeColor) curtain.backgroundColor = info.edgeColor;
         UIView *stretch = [[UIView alloc] initWithFrame:CGRectZero];
         stretch.userInteractionEnabled = NO;
-        CGImageRef contentImage = content.CGImage;
-        CGFloat contentsScale = content.scale > 0 ? content.scale : UIScreen.mainScreen.scale;
+        CGImageRef contentImage = core.CGImage;
+        CGFloat contentsScale = core.scale > 0 ? core.scale : UIScreen.mainScreen.scale;
         // 上 / 中 / 下三段：中间 60% 保持原比例，上下各 20% 只做纵向拉伸。
         NSArray<NSValue *> *rects = @[
             [NSValue valueWithCGRect:CGRectMake(0.0, 0.0, 1.0, (1.0 - kLCOSCurtainIconMiddleFraction) / 2.0)],
@@ -173,16 +272,24 @@ static UIImage *LCOSCurtainIconCroppedToContent(UIImage *icon) {
         square.userInteractionEnabled = NO;
         [curtain addSubview:square];
         curtain.iconSquareView = square;
-        CGSize contentSize = content.size;
+        CGSize contentSize = core.size;
         CGSize sourceSize = icon.size;
         curtain.iconContentAspect = (contentSize.width > 0.5) ? contentSize.height / contentSize.width : 1.0;
-        curtain.iconDiagnostics = [NSString stringWithFormat:
-            @"bands=3 overscan=%.2f src=%.0fx%.0f content=%.0fx%.0f",
-            kLCOSCurtainIconOverscan, sourceSize.width, sourceSize.height,
-            contentSize.width, contentSize.height];
+        CGFloat red = 0, green = 0, blue = 0, alpha = 0;
+        if (info.edgeColor && [info.edgeColor getRed:&red green:&green blue:&blue alpha:&alpha]) {
+            curtain.iconDiagnostics = [NSString stringWithFormat:
+                @"core=%.2f fill=#%02X%02X%02X src=%.0fx%.0f content=%.0fx%.0f",
+                info.inset, (unsigned)(red * 255.0), (unsigned)(green * 255.0), (unsigned)(blue * 255.0),
+                sourceSize.width, sourceSize.height, contentSize.width, contentSize.height];
+        } else {
+            curtain.iconDiagnostics = [NSString stringWithFormat:
+                @"core=%.2f fill=none src=%.0fx%.0f content=%.0fx%.0f",
+                info.inset, sourceSize.width, sourceSize.height,
+                contentSize.width, contentSize.height];
+        }
     }
     // 没有图标的卡（理论上只可能是兜底）也留一条能分辨的判据，别让日志打出 (null)。
-    if (curtain.iconDiagnostics.length == 0) curtain.iconDiagnostics = @"bands=0";
+    if (curtain.iconDiagnostics.length == 0) curtain.iconDiagnostics = @"core=0 fill=none";
     return curtain;
 }
 
@@ -192,12 +299,7 @@ static UIImage *LCOSCurtainIconCroppedToContent(UIImage *icon) {
     CGSize size = self.bounds.size;
     if (size.width < 1.0 || size.height < 1.0) return;
     if (self.iconStretchView) {
-        // 5% overscan：多出来的那一圈由卡的圆角矩形裁掉。
-        CGFloat width = size.width * kLCOSCurtainIconOverscan;
-        CGFloat height = size.height * kLCOSCurtainIconOverscan;
-        self.iconStretchView.frame = CGRectMake((size.width - width) / 2.0,
-                                                (size.height - height) / 2.0,
-                                                width, height);
+        self.iconStretchView.frame = self.bounds;
         [self layoutIconBands];
     }
     if (self.iconSquareView) self.iconSquareView.frame = [self iconSquareFrame];
