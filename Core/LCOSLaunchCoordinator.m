@@ -483,6 +483,8 @@ static const CFTimeInterval kLCOSCurtainIconFade = 1.0 / 30.0;
 - (void)start {
     LCOSLaunchCurtain *curtain = self.curtain;
     if (!curtain) return;
+    // 同一张卡只允许起播一次：连点两下时两个 70ms 块都会进来，第二次不能把关键帧重起。
+    if (self.startedAt > 0) return;
     self.startedAt = CACurrentMediaTime();
     [curtain startScaleAnimationFromCenter:self.fromCenter
                                  fromScale:self.fromScale
