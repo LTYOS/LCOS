@@ -363,6 +363,10 @@ static CGRect LCOSRectMappedToFullPage(CGRect rect, CGPoint center, CGFloat scal
         [[LCOSCore sharedInstance] showDesktopBehindBackground];
         [[LCOSCore sharedInstance] setDesktopPageScale:LCOSDesktopPageScale animated:NO duration:0];
         [[LCOSCore sharedInstance] setDesktopPageScale:1.0 animated:YES duration:0.24];
+        // 模糊必须和收缩同一条曲线退掉。以前它只在收尾的 -resetTransition 里才归 0，
+        // 也就是卡片已经落到图标之后才「解模糊」——真机上看到的就是
+        // 「卡到图标还在 缩放模糊3，然后桌面才出来」。
+        [[LCOSCore sharedInstance] setDesktopBackdropBlurProgress:0 animated:YES duration:0.24];
     }
     // 结构式层级：桌面就在任务层下面，任务缩小、淡出时露出的是桌面。
     // 从当前缩放继续缩一点再淡出，不能先弹回 0.94 再淡（那会先放大一下）。
