@@ -10,6 +10,7 @@
 #import "LCOSLayout.h"
 #import "LCOSDataStore.h"
 #import "LCOSAppearanceBridge.h"
+#import "LCOSLaunchCoordinator.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
 
@@ -297,7 +298,12 @@ static BOOL LCOSAutoRestoreEnabled(void) {
         }
     }
     [[LCOSLogManager sharedManager] forceLog:@"LCOSCore: initialize START"];
-    if (!self.isGuestNavigation) { (void)[LCOSTaskRegistry shared]; }
+    // 上一轮会话是不是死在起播块里（v1.0.176 真机：每次从桌面打开应用宿主就没了）。
+    // 读一次就删；死在起播里的话本进程走安全模式——不建占位卡，先保证应用能打开。
+    if (!self.isGuestNavigation) {
+        [LCOSLaunchCoordinator auditPreviousLaunch];
+        (void)[LCOSTaskRegistry shared];
+    }
     
     // Check if window scene is ready
     if (![self hasValidWindowScene]) {

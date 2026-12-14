@@ -12,10 +12,11 @@
 //  3. 卡里的内容分两层（都铺满整张卡）：
 //       - 底：冷启动有启动图 → 启动图（aspectFill）；没有 → 图标主色（图标最外圈
 //             不透明像素的平均色）；热启动 → 透明，底下就是应用的活画面。
-//       - 顶：图标。v1.0.176 起先"分析"图标再铺满：按白描边把图裁到描边以内
-//             （没有描边就是原图），再用三段铺满——中间 60% 按原比例、上下各 20%
-//             只做纵向拉伸。裁完的四角不再是会放大的透明角，卡底又垫着图标主色，
-//             所以卡的四个角一定有颜色，白描边也不会被拉进卡里。
+//       - 顶：图标。先"分析"图标再铺满：按白描边把图裁到描边以内（没有描边就是
+//             原图），再用三段铺满——中间 60% 按原比例、上下各 20% 只做纵向拉伸。
+//             裁完的四角不再是会放大的透明角，卡底又垫着图标主色，所以卡的四个角
+//             一定有颜色，白描边也不会被拉进卡里。分析在后台预热（v1.0.177），
+//             起播只读缓存；没算好就用原图。
 //             点击那一刻它就从图标位铺满卡片，两帧内淡出。回桌面反过来：内容淡出、
 //             图标淡入铺满，最后切成方形图标交棒给桌面图标。
 //
@@ -29,6 +30,11 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+/// 后台预热"图标怎么铺满卡片"的分析（裁白描边 + 取主色）。
+/// 桌面建网格时对每个图标调一次；同一个图标只会真的算一遍。
+/// 起播路径只读它填好的缓存——点击那一刻不跑任何逐像素代码。
+FOUNDATION_EXPORT void LCOSCurtainPrewarmIcon(UIImage *icon);
+
 @interface LCOSLaunchCurtain : UIView
 
 /// baseImage：应用自己的启动图，可为 nil。
@@ -39,6 +45,8 @@ NS_ASSUME_NONNULL_BEGIN
                           opaqueBase:(BOOL)opaqueBase;
 
 @property (nonatomic, readonly) BOOL opaqueBase;
+/// 卡里有没有垫底的启动图：有就在起播那一刻把图标淡到图上（没有就等异步渲染）。
+@property (nonatomic, readonly) BOOL hasBaseImage;
 
 /// 判据日志用：core=… fill=#RRGGBB src=… content=…；没有图标时是 core=0 fill=none。
 @property (nonatomic, readonly) NSString *iconDiagnostics;

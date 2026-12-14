@@ -1,45 +1,50 @@
-# LCOS v1.0.176
+# LCOS v1.0.177
 
-## 点图标：先给按压反馈，再走启动
-- 图标按下压到 18% 黑（50ms），松手 70ms 亮回来；看得见的启动（卡片、桌面页 0.93、
-  背景模糊）在这之后才起播，冷热一致。
-- 冷启动的 `launch` 请求不押后：客进程起来是真实启动耗时，按压反馈只压"看得见的动画"。
-  热启动连 `launch` 一起等——宿主只要 35–72ms 就接管，请求先走会掉进
-  "宿主先到、卡还没建"的竞态。这 70ms 里图标正在亮回来，不是"点了没反应"。
+本版只做一件事：**从桌面打开应用不再把 LiveContainer 打回桌面**。
 
-## 回桌面：模糊和收缩按打开的反向播放
-- `-finishTransitionHome:` 补上 `setDesktopBackdropBlurProgress:0 duration:0.24`，和
-  `setDesktopPageScale:1.0` 同一条曲线。以前模糊只在收尾的 `-resetTransition` 里才归 0，
-  也就是卡片已经落到图标**之后**才解模糊——真机上就是"卡到图标还在 缩放模糊3，然后桌面才出来"。
-- `-resetTransition` 只在值确实不是目标值时才补动画：回桌面不再多发一条
-  `page scale=1.000 animated=1`（以前每次两条，第二条会把动画重起一段）。
-- 桌面图标回弹从 1.0 起弹（1.0 → 1.06 → 1.0）：以前先写成 0.92 再弹回，卡片撤掉和
-  图标缩 8% 落在同一帧，就是回桌面那下闪。
+## 启动与动画彻底拆开
+- 顺序固定为三道：① 建卡（不显示）→ ② **点击那一刻就发启动请求**（冷热一律不押后）
+  → ③ 70ms 后卡才出现并起播，桌面页同时收缩、整页失焦。
+- v1.0.176 把热启动的 `launch` 放进了起播块里，热启动还要压在块尾：等于"动画路径一坏，
+  应用就打不开"。真机上每次从桌面点图标，宿主进程都直接没了。
+- 起播块现在只负责"看得见的部分"。它失败、被跳过、或者被安全模式关掉，
+  最多是没有动画——应用照样打开。
 
-## 冷启动：揭卡要等客进程真的画了 10 帧
-- 客进程首帧门禁：2 帧 / 0.18 秒 → **10 帧 / 0.22 秒**。
-- 宿主拿到戳后再等两帧（33ms）才淡出卡片。v1.0.175 实测报戳时客进程只画了 6–11 帧，
-  宿主 4–13ms 后就把卡淡掉，露出来的是它正在按新安全区重排的那一帧。
-- `guest geometry drift` 探针的基准改成跟着上一次报过的值走：一次真变化只记一条
-  （以前五个采样点都比初始值，一次出场刷 4–8 条同一条）。
+## 占位卡：建卡与起播分成两步
+- `-startLaunchCurtainForModel:iconFrame:opaqueBase:` 拆成
+  `-prepareLaunchCurtainForModel:…`（建好、摆到图标位、`alpha=0`）和
+  `-kickoffLaunchVisualsForModel:`（出现 + CA 关键帧起播 + 桌面页 0.93/失焦）。
+- 按压反馈那 70ms 里屏幕上就是桌面自己的图标，卡是看不见的；到起播那一刻才出现。
+- 起播前就被壳接管（热启动常见：请求 35–72ms 就被接管）：卡摆回图标位、`alpha` 打开，
+  交给壳从进度 0 播完整 0.29 秒，不重播、不跳。
+- 宿主已经把桌面让给应用（`isLauncherVisible == NO`）时，起播块整段跳过并撤卡：
+  不会再出现"一张卡盖在全屏应用上"的孤儿。
 
-## 热启动：桌面页和卡同帧重播
-- 卡在接管时被判 `presented=0`、摆回图标位重播；桌面页的缩放/模糊却是从"点击那一刻"
-  起播的，已经带上了主线程被宿主建窗占住的那 48–72ms。第一帧提交时桌面页直接跳到半路、
-  卡却从 0 开始——真机上那下"跳一下/不流畅"就是它。现在重播时桌面页这两段也拉回起点、
-  和卡同帧起播。
+## 图标分析：移出起播路径，并按"任何一步不对就用原图"加固
+- 逐像素分析（裁白描边 + 取主色）改由 `LCOSCurtainPrewarmIcon()` 在后台串行队列里预热：
+  桌面建网格时对每个图标算一次，结果按 `UIImage` 缓存。起播只读缓存（一次字典查找），
+  没算好就用原图——最多"没铺满"，不会崩。
+- 加固：色彩空间 / 数据 provider / 字节指针逐个判空；读像素前校验
+  "行距 ≥ 一行像素"且"数据长度 ≥ 行距 × 高度"；整段包在 `@try` 里，任何异常退回原图。
+  以前 `CGColorSpaceRelease(NULL)`、越界读、`CGDataProviderCopyData(NULL)` 任何一条
+  都能让进程直接没。
 
-## 图标：先分析、再铺满
-- 按白描边把图标裁到描边以内（没有描边就是原图），再三段铺满：中间 60% 按原比例、
-  上下各 20% 只做纵向拉伸。
-- 卡底垫**图标主色**（最外圈不透明像素的平均色）：冷启动没有启动图时不再用纯黑。
-  图标自己的透明四角、以及被纵向放大的角，都不会再变成卡角上的黑色楔子。
-- 白描边被裁在铺满源之外，不会再被拉成卡里那圈灰白方框。
+## 崩溃阶段标记 + 安全模式
+- 起播的几段同步代码前写一个落盘标记（1 建卡 / 2 卡上屏 / 3 起播 / 4 桌面缩放），
+  每段走完立刻删掉；下次启动读到没删掉的标记，日志直接写明
+  `previous session died in launch visuals at step=N`。
+- 读到标记就进安全模式：本进程不建占位卡、不动桌面页缩放与模糊，先保证应用能打开。
 
 ## 删除与合并
-- 删除 `LCOSLaunchCurtain` 的 alpha 包围盒裁边与 1.05 overscan（`kLCOSCurtainIconOverscan`）：
-  圆角图标的包围盒恒等于整张图，这条对 iOS 图标是空操作（日志一直是 `src=content`）。
-- 删除 `LCOSGrid -bounceIconForAppModel:` 的 0.92 预缩。
-- 删除 `LCOSShellController+Private.h` 的 `hostBlurViews` 与两处清理循环：它只被 remove、
-  从来没被 addObject，上一版清模糊层时留下的死属性。
-- 删除 `-resetTransition` 里对已到位状态的重复 page scale / blur 起播。
+- 删除 `+[LCOSLaunchCoordinator startLaunchCurtainForModel:iconFrame:opaqueBase:]`
+  （被 prepare + kickoff 两步取代，没有第二条建卡路径留在桌面点击这边）。
+- 删除 `LCOSLaunchCurtainDriver -startWithCurtain:…`：改为 `-prepareWithCurtain:…` +
+  `-start`，`startedAt == 0` 表示"卡建好了但还没起播"。
+- 删除点击回调里押后 `launch` 的分支（`if (!hotStart) [appModel launch];` 与块尾的
+  `if (hotStart) [appModel launch];`）。
+- 删除 `+[LCOSLaunchCoordinator previousLaunchStep]` 与 `+launchVisualsDisabled`：
+  只写不读、没有调用方。
+- 删除点击回调里已经搬到协调器的 `setDesktopPageScale` / `setDesktopBackdropBlurProgress`。
+- 仍存在两条建卡路径：桌面点击（协调器）与原生列表启动
+  （`LCOSShellController -attachAppearanceCurtainForTask:model:`）。本版不合并，
+  下一版把它们收到一个入口。

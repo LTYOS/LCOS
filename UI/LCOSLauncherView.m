@@ -20,7 +20,8 @@
 + (instancetype)effectWithBlurRadius:(CGFloat)radius;
 @end
 
-// 点图标的按压反馈要先把 70ms 走完，再起播：卡片、桌面页缩放、模糊、launch 一起从这里开始。
+// 点图标的按压反馈要先把 70ms 走完，卡才出现并起播（桌面页缩放、模糊同时开始）。
+// 启动请求不在这 70ms 里：它在点击那一刻就发出去了。
 static const CFTimeInterval kLCOSLaunchKickoffDelay = 0.07;
 
 @interface LCOSLauncherView ()
@@ -95,33 +96,32 @@ static const CFTimeInterval kLCOSLaunchKickoffDelay = 0.07;
         [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"LCOSLaunchFromDesktop"];
         // 点图标的按压反馈（LCOSAppIconView 里：按下压到 18% 黑、松手 70ms 恢复）
         // 走完才让"看得见的启动"开始——用户要的就是"图标暗一下、亮回来，然后才动"。
-        // 冷启动：客进程立刻开始起（那是真实启动耗时，不能再加），只把卡片、桌面页、
-        //        模糊押后 70ms；热启动：连 launch 一起等，因为宿主只要 35–72ms 就接管，
-        //        请求先走会掉进"宿主先到、卡还没建"的竞态。这 70ms 里图标正在亮回来。
-        BOOL hotStart = appModel.containerFolderName.length > 0 &&
+        // v1.0.177：启动与动画彻底拆开，顺序固定为
+        //   ① 建卡（不显示）→ ② 立刻发启动请求 → ③ 70ms 后卡起播 + 桌面收缩失焦。
+        // ② 不允许被任何动画押后：v1.0.176 把热启动的 launch 放进 ③ 的块里，等于
+        // "动画路径一坏，应用就打不开"——真机上每次从桌面打开应用都把宿主带走。
+        BOOL running = appModel.containerFolderName.length > 0 &&
             [[LCOSTaskRegistry shared] hasRunningTaskWithUUID:appModel.containerFolderName];
-        if (!hotStart) [appModel launch];
+        if (launcher && launcher.view.window && appModel.containerFolderName.length > 0) {
+            CGRect tapIcon = [launcher.grid iconFrameForAppModel:appModel inView:launcher.view.window];
+            [LCOSLaunchCoordinator prepareLaunchCurtainForModel:appModel
+                                                      iconFrame:tapIcon
+                                                     opaqueBase:!running];
+        }
+        [appModel launch];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kLCOSLaunchKickoffDelay * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
-            LCOSLauncherView *liveLauncher = launcher;
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
                 @"LCOS Launcher: launch kickoff after press pulse %.0fms - %@",
                 kLCOSLaunchKickoffDelay * 1000.0, appModel.displayName]];
-            // 点击那一刻就起播，冷热都一样：冷启动卡里是启动图（没有就黑卡），热启动卡里
-            // 是透明底（底下就是应用活画面）。二者的几何、曲线、时长完全一致。
-            // 判据用 dataUUID：LCOSAppModel.containerFolderName 就是它，和任务记录同一个键。
-            if (liveLauncher && liveLauncher.view.window && appModel.containerFolderName.length > 0) {
-                CGRect tapIcon = [liveLauncher.grid iconFrameForAppModel:appModel inView:liveLauncher.view.window];
-                [LCOSLaunchCoordinator startLaunchCurtainForModel:appModel
-                                                       iconFrame:tapIcon
-                                                      opaqueBase:!hotStart];
+            // 宿主已经把桌面让给应用了（热启动常见：请求 35–72ms 就被接管）：
+            // 这时候再建一张卡就是盖在全屏应用上的孤儿，什么都不做才对。
+            if (![LCOSCore sharedInstance].isLauncherVisible) {
+                [[LCOSLogManager sharedManager] forceLog:@"LCOS Launcher: kickoff skipped (desktop already handed off)"];
+                [LCOSLaunchCoordinator cancelLaunchCurtain];
+                return;
             }
-            // 桌面页收缩：冷启动要等客进程起来（0.5–1.5 秒），这段时间屏幕上必须有反馈。
-            // 出场那条显示链接不再重起它。
-            [[LCOSCore sharedInstance] setDesktopPageScale:LCOSDesktopPageScale animated:YES duration:0.29];
-            // 模糊和页面缩放是同时发生的两件事，不是先缩再糊。
-            [[LCOSCore sharedInstance] setDesktopBackdropBlurProgress:1.0 animated:YES duration:0.10];
-            if (hotStart) [appModel launch];
+            [LCOSLaunchCoordinator kickoffLaunchVisualsForModel:appModel];
         });
     };
     [self.pageContainer addSubview:self.grid];

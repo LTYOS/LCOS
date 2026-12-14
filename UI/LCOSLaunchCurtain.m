@@ -29,17 +29,55 @@ static const CGFloat kLCOSCurtainRingMaxThickness = 0.15;
 #pragma mark - 图标分析（透明四角 / 白描边 / 主色）
 
 // 图标是 iOS 那种圆角方块：四个角是透明的，不少还带一圈白描边。
-// 直接铺满卡片会得到两个结果：四角被纵向放大成黑色楔子、白描边被拉成一个大方框
-//（v1.0.175 真机截图里就是这两样）。这里一次性分析出铺满能用的三样东西：
+// 直接铺满卡片会得到两个结果：四角被纵向放大成黑色楔子、白描边被拉成一个大方框。
+// 这里一次性分析出铺满能用的三样东西：
 //   1. core  —— 裁到白描边以内；没有描边就是原图。裁完不再有会放大的贴边透明角；
 //   2. color —— 图标最外圈不透明像素的平均色，垫在卡底，保证四角一定有颜色；
 //   3. inset —— 裁掉了多少（判据日志用）。
-// 结果按 UIImage 缓存：LCAppInfo 的图标在 LCOSAppModel 里是缓存的，指针稳定。
+//
+// v1.0.177：这段逐像素代码**不在起播路径上**。
+//   · 结果按 UIImage 缓存（弱键；LCAppModel 持有的图标指针稳定）；
+//   · 缓存由 -LCOSCurtainPrewarmIcon() 在后台串行队列里填（桌面建网格时预热）；
+//   · 起播时只读缓存，没算好就用原图——最多"没铺满"，绝不在点击那一刻跑像素代码。
 typedef struct {
     UIImage *__unsafe_unretained core;
     UIColor *__unsafe_unretained edgeColor;
     CGFloat inset;
 } LCOSCurtainIconInfo;
+
+static LCOSCurtainIconInfo LCOSCurtainIconInfoMake(UIImage *icon) {
+    LCOSCurtainIconInfo info;
+    info.core = icon;
+    info.edgeColor = nil;
+    info.inset = 0;
+    return info;
+}
+
+static NSMapTable *LCOSCurtainIconCache(void) {
+    static NSMapTable *cache = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        cache = [NSMapTable mapTableWithKeyOptions:(NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality)
+                                      valueOptions:NSPointerFunctionsStrongMemory];
+    });
+    return cache;
+}
+
+// 只读缓存。主线程起播路径上唯一允许做的事：一次字典查找。
+static LCOSCurtainIconInfo LCOSCurtainIconInfoForIcon(UIImage *icon) {
+    LCOSCurtainIconInfo info = LCOSCurtainIconInfoMake(icon);
+    if (!icon || !icon.CGImage) return info;
+    @synchronized(LCOSCurtainIconCache()) {
+        NSArray *cached = [LCOSCurtainIconCache() objectForKey:icon];
+        if (cached.count != 3) return info;
+        id core = cached[0];
+        id color = cached[1];
+        info.core = [core isKindOfClass:UIImage.class] ? core : icon;
+        info.edgeColor = [color isKindOfClass:UIColor.class] ? color : nil;
+        info.inset = [cached[2] doubleValue];
+    }
+    return info;
+}
 
 static BOOL LCOSCurtainPixelIsWhitish(const uint8_t *px) {
     // 8bpc + 32Big：每像素 R,G,B,A。亮且接近中性色才算"白描边"。
@@ -49,36 +87,20 @@ static BOOL LCOSCurtainPixelIsWhitish(const uint8_t *px) {
     return maxC >= 180 && (maxC - minC) <= 60;
 }
 
-static LCOSCurtainIconInfo LCOSCurtainAnalyzeIcon(UIImage *icon) {
-    LCOSCurtainIconInfo info;
-    info.core = icon;
-    info.edgeColor = nil;
-    info.inset = 0;
-    if (!icon || !icon.CGImage) return info;
-    if (icon.imageOrientation != UIImageOrientationUp) return info;
-    static NSMapTable *cache = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        cache = [NSMapTable mapTableWithKeyOptions:(NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality)
-                                      valueOptions:NSPointerFunctionsStrongMemory];
-    });
-    NSArray *cached = [cache objectForKey:icon];
-    if (cached.count == 3) {
-        info.core = cached[0];
-        info.edgeColor = [cached[1] isKindOfClass:UIColor.class] ? cached[1] : nil;
-        info.inset = [cached[2] doubleValue];
-        return info;
-    }
-
-    CGImageRef source = icon.CGImage;
-    size_t width = CGImageGetWidth(source);
-    size_t height = CGImageGetHeight(source);
-    if (width < 8 || height < 8 || width > 2048 || height > 2048) return info;
-
+// 真正的分析。只在后台队列里跑；进来之前所有尺寸/指针都校验过，出去之前所有
+// CF 对象都有对应的释放。任何一步拿不到东西就返回"原图"。
+static LCOSCurtainIconInfo LCOSCurtainAnalyzeIconUnsafe(UIImage *icon, CGImageRef source,
+                                                        size_t width, size_t height) {
+    LCOSCurtainIconInfo info = LCOSCurtainIconInfoMake(icon);
     size_t bytesPerRow = width * 4;
     uint8_t *buffer = calloc(height, bytesPerRow);
     if (!buffer) return info;
+    // 色彩空间可能创建失败：不判空就 CGColorSpaceRelease(NULL) 会当场 abort。
     CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    if (!space) {
+        free(buffer);
+        return info;
+    }
     CGContextRef context = CGBitmapContextCreate(buffer, width, height, 8, bytesPerRow, space,
                                                  kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
     CGColorSpaceRelease(space);
@@ -87,16 +109,31 @@ static LCOSCurtainIconInfo LCOSCurtainAnalyzeIcon(UIImage *icon) {
         return info;
     }
     CGContextDrawImage(context, CGRectMake(0, 0, width, height), source);
-    // 先拷成 CGImage 自己的数据，再释放上下文和临时 buffer：读到的行序就是图的行序
+    // 拷成 CGImage 自己的数据，再释放上下文和临时 buffer：读到的行序就是图的行序
     //（第 0 行 = 图上边），和 -CGImageCreateWithImageInRect: 的坐标一致。
     CGImageRef flattened = CGBitmapContextCreateImage(context);
-    CFDataRef data = flattened ? CGDataProviderCopyData(CGImageGetDataProvider(flattened)) : NULL;
-    size_t rowBytes = flattened ? CGImageGetBytesPerRow(flattened) : 0;
-    CGImageRelease(flattened);
+    CFDataRef data = NULL;
+    size_t rowBytes = 0;
+    if (flattened) {
+        CGDataProviderRef provider = CGImageGetDataProvider(flattened);
+        if (provider) {
+            data = CGDataProviderCopyData(provider);
+            rowBytes = CGImageGetBytesPerRow(flattened);
+        }
+        CGImageRelease(flattened);
+    }
     CGContextRelease(context);
     free(buffer);
     if (!data) return info;
     const uint8_t *bytes = CFDataGetBytePtr(data);
+    CFIndex length = CFDataGetLength(data);
+    // 越界读就是 EXC_BAD_ACCESS：读之前必须确认"这一整块数据真的够高度 × 行距"，
+    // 而且行距至少放得下一行像素。
+    if (!bytes || rowBytes < width * 4 || length < 0 ||
+        (size_t)length < rowBytes * (size_t)height) {
+        CFRelease(data);
+        return info;
+    }
 
     size_t minX = width, minY = height, maxX = 0, maxY = 0;
     BOOL any = NO;
@@ -118,6 +155,10 @@ static LCOSCurtainIconInfo LCOSCurtainAnalyzeIcon(UIImage *icon) {
     const size_t boxW = maxX - minX + 1;
     const size_t boxH = maxY - minY + 1;
     const size_t minSide = MIN(boxW, boxH);
+    if (minSide < 4) {
+        CFRelease(data);
+        return info;
+    }
 
     // 主色：最外一圈不透明像素的平均色（透明角跳过）。这圈就是图标自己的底色。
     CGFloat sumR = 0, sumG = 0, sumB = 0;
@@ -192,8 +233,51 @@ static LCOSCurtainIconInfo LCOSCurtainAnalyzeIcon(UIImage *icon) {
             }
         }
     }
-    [cache setObject:@[info.core ?: icon, info.edgeColor ?: NSNull.null, @(info.inset)] forKey:icon];
     return info;
+}
+
+// 分析入口：所有"可能崩"的部分都在 @try 里，失败就当没分析过（用原图）。
+// 调用方必须是后台队列（见 -LCOSCurtainPrewarmIcon）。
+static LCOSCurtainIconInfo LCOSCurtainAnalyzeIcon(UIImage *icon) {
+    LCOSCurtainIconInfo info = LCOSCurtainIconInfoMake(icon);
+    if (!icon || !icon.CGImage) return info;
+    if (icon.imageOrientation != UIImageOrientationUp) return info;
+    CGImageRef source = icon.CGImage;
+    size_t width = CGImageGetWidth(source);
+    size_t height = CGImageGetHeight(source);
+    if (width < 8 || height < 8 || width > 2048 || height > 2048) return info;
+    @try {
+        return LCOSCurtainAnalyzeIconUnsafe(icon, source, width, height);
+    } @catch (NSException *exception) {
+        return info;
+    }
+}
+
+static dispatch_queue_t LCOSCurtainIconQueue(void) {
+    static dispatch_queue_t queue = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        queue = dispatch_queue_create("com.ltyos.lcos.curtain.icon", DISPATCH_QUEUE_SERIAL);
+        dispatch_set_target_queue(queue, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+    });
+    return queue;
+}
+
+void LCOSCurtainPrewarmIcon(UIImage *icon) {
+    if (!icon || !icon.CGImage) return;
+    if (icon.imageOrientation != UIImageOrientationUp) return;
+    @synchronized(LCOSCurtainIconCache()) {
+        if ([LCOSCurtainIconCache() objectForKey:icon]) return;
+        // 先占位：同一个图标被预热两次时，第二次直接返回，不会算两遍。
+        [LCOSCurtainIconCache() setObject:@[icon, NSNull.null, @0.0] forKey:icon];
+    }
+    dispatch_async(LCOSCurtainIconQueue(), ^{
+        LCOSCurtainIconInfo info = LCOSCurtainAnalyzeIcon(icon);
+        NSArray *value = @[info.core ?: icon, info.edgeColor ?: NSNull.null, @(info.inset)];
+        @synchronized(LCOSCurtainIconCache()) {
+            [LCOSCurtainIconCache() setObject:value forKey:icon];
+        }
+    });
 }
 
 @interface LCOSLaunchCurtain ()
@@ -238,7 +322,8 @@ static LCOSCurtainIconInfo LCOSCurtainAnalyzeIcon(UIImage *icon) {
         curtain.baseView = base;
     }
     if (icon) {
-        LCOSCurtainIconInfo info = LCOSCurtainAnalyzeIcon(icon);
+        // 只读缓存：预热没算好（或算失败）就是原图，起播那一刻不跑像素代码。
+        LCOSCurtainIconInfo info = LCOSCurtainIconInfoForIcon(icon);
         UIImage *core = info.core ?: icon;
         // 卡底改成图标主色：图标自己的四个角是透明的，垫在图下面的这一层必须是
         // 它的底色，不能是黑色（那就是真机截图里卡四角那圈黑楔子）。
@@ -291,6 +376,10 @@ static LCOSCurtainIconInfo LCOSCurtainAnalyzeIcon(UIImage *icon) {
     // 没有图标的卡（理论上只可能是兜底）也留一条能分辨的判据，别让日志打出 (null)。
     if (curtain.iconDiagnostics.length == 0) curtain.iconDiagnostics = @"core=0 fill=none";
     return curtain;
+}
+
+- (BOOL)hasBaseImage {
+    return self.baseView != nil;
 }
 
 - (void)layoutSubviews {
