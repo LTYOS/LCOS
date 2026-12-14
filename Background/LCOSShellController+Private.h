@@ -32,7 +32,6 @@
 @property (nonatomic, weak) UIWindow *edgeBlockedTaskWindow;
 /// 撤掉背景层（取消、回桌面、退出后台）。
 - (void)clearEdgeBackdrop;
-@property (nonatomic, strong) NSMutableArray<UIVisualEffectView *> *hostBlurViews;
 @property (nonatomic, strong) NSTimer *dwellTimer;
 @property (nonatomic, assign) BOOL transitionActive;
 /// 本次触摸是否还在手指下（Began..Ended）。转场自愈要用它区分"正在滑"和"卡住"。
