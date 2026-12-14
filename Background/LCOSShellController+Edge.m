@@ -426,10 +426,13 @@ static CGRect LCOSRectMappedToFullPage(CGRect rect, CGPoint center, CGFloat scal
             // 图标落地那一下：桌面已经回来了，再让图标先缩一点、弹回原尺寸。
             if (homeModel) [[LCOSCore sharedInstance].launcherView bounceIconForAppModel:homeModel];
         }];
-        // 图标在前 0.20 秒淡入（应用同时淡出），最后 0.06 秒在卡内收成正方形。
-        [card revealIconIn:0.20];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [card animateIconToSquareWithDuration:0.06];
+        // 出场的反向：全屏 → 卡2 → 卡1 → 图标淡入。
+        // v1.0.175：图标不能在第一帧就淡入（那样整段缩小的前 3/4 都被图标盖着，
+        // 顺序变成"先出图标、卡再缩小"）。等卡走完 0.13 秒再用 0.09 秒铺满，
+        // 0.21 秒开始切方形，0.24 秒落地正好交棒给桌面图标。
+        [card revealIconIn:0.09 delay:0.13];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.21 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [card animateIconToSquareWithDuration:0.03];
         });
         return;
     }
