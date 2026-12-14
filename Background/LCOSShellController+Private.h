@@ -87,9 +87,6 @@
 @property (nonatomic, assign) CGPoint appearanceFromCenter;
 @property (nonatomic, assign) CGPoint appearanceToCenter;
 @property (nonatomic, assign) CGFloat appearanceFromScale;
-/// 出场圆角，单位是图层坐标：直接用屏幕物理圆角（≈55pt），整段缩放不再改。
-/// 屏幕上的可见半径 = 它 × scale，落地时正好等于屏幕圆角。
-@property (nonatomic, assign) CGFloat appearanceFromRadius;
 /// 这次出场的目标客进程：圆角通知只发给它。优先 LCDataUUID（客进程 HOME 最后一段），
 /// 没有时退回 pid（首帧上报前宿主已知）。bundle id 在 8 个客进程里是同一个值，不能用。
 @property (nonatomic, copy) NSString *appearanceGuestIdentifier;
@@ -110,41 +107,26 @@
 /// 点击那一刻占位卡已经走过的缓出进度（0–1）。显示链接第一帧把它 seed 进时间轴，
 /// 冷启动的放大就能从"点击后 175ms 该在的位置"无缝接上，不会重新起一次动画。
 @property (nonatomic, assign) CGFloat appearanceSeedEased;
-/// v1.0.172：这一段出场用了宿主 layer 遮罩（只有拿不到客进程标识、圆角通道发不出去时
-/// 才会用）。收尾时只清自己加的那一份，绝不碰客进程自己管的圆角。
-@property (nonatomic, assign) BOOL appearanceHostMaskUsed;
-/// 首帧已经到了、但缩放还没走完：先记下来，落地那一帧再换画面。
-/// 在 85% 的位置把图标卡换成真画面，屏幕上是"半空中换一下、落地又变一下"。
+/// 首帧已经到了、但缩放还没走完：先记下来，到 85% 那一帧再换画面。
 @property (nonatomic, assign) BOOL appearancePendingReveal;
-/// 占位卡自己的几何（宿主坐标）：起点是图标那个正方形，终点是任务父视图的整屏矩形。
-/// 卡片按"矩形插值"长大（宽高各自线性），不是任务的等比 transform——参考 iOS 26 的卡
-/// 在 37% 时是 163×354 而不是 72×157。
-@property (nonatomic, assign) CGRect appearanceCurtainFromRect;
-@property (nonatomic, assign) CGRect appearanceCurtainToRect;
-/// 卡片圆角：图标的 20pt → 屏幕的 62pt，和矩形同一条曲线。
-@property (nonatomic, assign) CGFloat appearanceCurtainFromRadius;
-@property (nonatomic, assign) CGFloat appearanceCurtainToRadius;
 - (void)scheduleNativeGeometryLockForTask:(UIView *)task;
 /// 这一次 presentTask 的宿主激活已经在别处做过（注册表的 presentTaskIfReady）。
 @property (nonatomic, assign) BOOL presentedAfterActivation;
 - (void)presentTaskAlreadyActivated:(UIView *)task;
-- (void)poseAppearanceForTask:(UIView *)task fromCenter:(CGPoint)center scale:(CGFloat)scale radius:(CGFloat)radius;
+- (void)poseAppearanceForTask:(UIView *)task fromCenter:(CGPoint)center scale:(CGFloat)scale;
 - (void)awaitAppearanceFirstFrameForTask:(UIView *)task;
 /// 占位卡这条路：等真画面（首帧戳）到了再交叉淡入，兜底 2 秒。
 - (void)awaitAppearanceContentForTask:(UIView *)task;
-/// 按图标建占位卡，挂在任务同一父视图、任务的上一层，几何先对齐任务起播态。
+/// 兜底：点击那张卡没接住（超时撤掉/被顶掉）时自己建一张，挂在 overlay 上。
 - (void)attachAppearanceCurtainForTask:(UIView *)task model:(LCOSAppModel *)model;
 /// 接管点击那一刻起播的占位卡：动画从它的进度接着走（overlay 里的卡由 tick 接过来）。
 - (void)adoptAppearanceCurtain:(LCOSLaunchCurtain *)curtain
                        forTask:(UIView *)task
                       progress:(CGFloat)progress;
-/// 首帧到：任务露出来，占位卡 0.12 秒淡出后移除。
+/// 首帧到：任务露出来，占位卡 0.10 秒淡出后移除（85% 之前不换，免得半空中换画面）。
 - (void)revealAppearanceContentForTask:(UIView *)task;
 /// 立刻撤掉占位卡（每一段新出场、回桌面、进后台、动画异常收尾都要调）。
 - (void)removeAppearanceCurtain;
-/// 按缓出值摆占位卡：宽高各自插值（正方形图标 → 全屏矩形），圆角 20→62，
-/// 图标在前半段淡成黑底。0 = 起播态，1 = 全屏。
-- (void)applyAppearanceCurtainGeometryEased:(CGFloat)e;
 - (void)pollAppearanceFirstFrameForTask:(UIView *)task deadline:(CFTimeInterval)deadline polls:(NSUInteger)polls;
 - (void)beginAppearancePresentationForTask:(UIView *)task contentReady:(BOOL)contentReady;
 - (void)startAppearanceLinkForTask:(UIView *)task contentReady:(BOOL)contentReady;
