@@ -88,18 +88,20 @@
         }
         [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"LCOSLauncherVisible"];
         [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"LCOSLaunchFromDesktop"];
-        // 冷启动：点击那一刻就用应用自己的启动图起播，不等宿主把窗口建出来。
-        // 已经在跑的应用（第二次打开）不走这条路——它本来就有活画面，出场链接直接播。
+        // 点击那一刻就起播，冷热都一样：冷启动卡里是启动图（没有就黑卡），热启动卡里
+        // 是透明底（底下就是应用活画面）。二者的几何、曲线、时长完全一致。
         // 判据用 dataUUID：LCOSAppModel.containerFolderName 就是它，和任务记录同一个键。
-        if (launcher && launcher.view.window && appModel.containerFolderName.length > 0 &&
-            ![[LCOSTaskRegistry shared] hasRunningTaskWithUUID:appModel.containerFolderName]) {
+        if (launcher && launcher.view.window && appModel.containerFolderName.length > 0) {
+            BOOL running = [[LCOSTaskRegistry shared] hasRunningTaskWithUUID:appModel.containerFolderName];
             CGRect tapIcon = [launcher.grid iconFrameForAppModel:appModel inView:launcher.view.window];
-            [LCOSLaunchCoordinator startLaunchCurtainForModel:appModel iconFrame:tapIcon];
+            [LCOSLaunchCoordinator startLaunchCurtainForModel:appModel
+                                                   iconFrame:tapIcon
+                                                  opaqueBase:!running];
         }
         // 点击当下就让桌面页开始收缩：冷启动要等客进程起来（0.5–1.5 秒），
         // 这段时间屏幕上必须马上有反馈，否则就是"点了没反应"。
-        // 出场那条显示链接会检查页面是否已经在 0.96，不会把它重起一次。
-        [[LCOSCore sharedInstance] setDesktopPageScale:0.96 animated:YES duration:0.29];
+        // 点击这一刻就起播，出场那条显示链接不再重起它。
+        [[LCOSCore sharedInstance] setDesktopPageScale:LCOSDesktopPageScale animated:YES duration:0.29];
         // 模糊跟着手指落下的那一帧就起：参考录像里 33ms 的桌面已经失焦，页面缩放
         // 和模糊是同时发生的两件事，不是先缩再糊。
         [[LCOSCore sharedInstance] setDesktopBackdropBlurProgress:1.0 animated:YES duration:0.10];
@@ -144,8 +146,8 @@
     self.hasLaidOutOnce = YES;
     self.lastLayoutSize = size;
     // 布局只排"没有 transform 的那一层"：pageContainer 用 bounds + center 落位，
-    // 绝不先归零 transform 再写回 pageScale——那会把正在播的 1.0→0.96 动画当场
-    // 掐掉，真机上就是"桌面图标啪一下闪现到 0.96"。transform 只由 updatePageScale: 改。
+    // 绝不先归零 transform 再写回 pageScale——那会把正在播的 1.0→0.93 动画当场
+    // 掐掉，真机上就是"桌面图标啪一下闪现到 0.93"。transform 只由 updatePageScale: 改。
     UIView *container = self.pageContainer;
     if (container) {
         container.bounds = CGRectMake(0, 0, size.width, size.height);

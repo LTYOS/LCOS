@@ -364,7 +364,10 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
         }
     }
     view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    // 放大动画期间不能碰圆角：动画自己在改 cornerRadius，这一写就把它推回 0。
+    // 圆角只有客进程窗口一个 owner（常驻 62）。宿主这一层绝不能留 masksToBounds：
+    // 它裁的是另一个进程的图层，留着就是每帧一次离屏合成，而且遮罩半径和画面半径
+    // 差一点，客进程 62 圆角外侧就露出宿主底色——v1.0.173 真机的"四角黑边"。
+    view.layer.masksToBounds = NO;
     if (!self.appearanceZoomActive) {
         view.layer.cornerRadius = 0;
     }
@@ -780,6 +783,9 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
     view.bounds = CGRectMake(0, 0, size.width, size.height);
     view.center = CGPointMake(size.width / 2.0, size.height / 2.0);
     view.layer.cornerRadius = 0;
+    // 只清半径、留着 masksToBounds 就等于把应用裁成方角：客进程的 62 圆角外侧
+    // 全是宿主底色，四个角发黑。两件事必须一起清。
+    view.layer.masksToBounds = NO;
 }
 
 - (BOOL)reassertFullscreenForTaskView:(UIView *)view {

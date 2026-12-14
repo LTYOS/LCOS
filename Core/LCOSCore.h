@@ -9,6 +9,10 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+/// 桌面页在"应用前台 / 后台页"状态下的固定缩放。打开应用、进后台、回桌面全走这一个值，
+/// 以前 0.90 / 0.96 散在四个文件里，改一次要追五处，还漏过一处。
+FOUNDATION_EXPORT CGFloat const LCOSDesktopPageScale;
+
 /// LCOS 核心控制器 - 管理 Overlay、桌面、右侧导航和后台层
 @interface LCOSCore : NSObject <UIGestureRecognizerDelegate>
 
@@ -37,8 +41,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)restoreOverlayKeyIfDesktopActive;
 /// 任务激活后刷新交互状态：pass-through 窗口的触控区等缓存值必须立即跟上当前 shell。
 - (void)refreshInteractionState;
-/// 桌面页（图标 + 页面指示器 + dock）整体绕屏幕中心等比缩放：桌面 1.0、应用/后台 0.90、
-/// 拖动中最低 0.85。壁纸不参与缩放。animated 时走 ease-out。
+/// 桌面页（图标 + 页面指示器 + dock）整体绕屏幕中心等比缩放：桌面 1.0、
+/// 应用/后台 LCOSDesktopPageScale（0.93）、拖动中最低也收到它。壁纸不参与缩放。
+/// animated 时走 ease-out。
 - (void)setDesktopPageScale:(CGFloat)scale animated:(BOOL)animated duration:(NSTimeInterval)duration;
 /// 打开应用 / 进后台时整页失焦的程度（0 清晰、1 全模糊）。只模糊、不压暗。
 - (void)setDesktopBackdropBlurProgress:(CGFloat)progress animated:(BOOL)animated duration:(NSTimeInterval)duration;

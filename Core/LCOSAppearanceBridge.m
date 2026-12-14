@@ -331,18 +331,9 @@ void LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable guestIden
     } else if (!match) {
         match = [target isEqualToString:mineHome];
     }
-    if (!match) {
-        // 每次出场 7 个客进程各写一条共享日志，纯噪音（v1.0.170 每次出场 7 条）。
-        // 每个进程 3 秒最多记一条。
-        static CFTimeInterval lastSkipLog = 0;
-        CFTimeInterval now = CACurrentMediaTime();
-        if (now - lastSkipLog > 3.0) {
-            lastSkipLog = now;
-            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                @"LCOS Appearance: guest corner skipped target=%@ mine=%@", target, mineHome ?: @"-"]];
-        }
-        return;
-    }
+    // 不是本进程：静默返回。这里以前每个客进程都会写一条 "guest corner skipped"，
+    // 一次出场 6–7 条，纯噪音（v1.0.173 的删除清单写了、代码里漏删）。
+    if (!match) return;
     [self armGeometryProbe];
     [self applyRadius:radius];
 }

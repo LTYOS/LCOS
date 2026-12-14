@@ -211,6 +211,10 @@ static void LCOSResetGuestBridge(void);
     [self updateInteractionState];
 }
 
+// 桌面页在应用前台 / 后台页时的固定缩放（v1.0.174：0.96 → 0.93）。
+// 打开应用、进后台、回桌面、拖动全程只认这一个常量。
+CGFloat const LCOSDesktopPageScale = 0.93;
+
 // 桌面页缩放：图标、页面指示器、dock 是同一个页面，绕屏幕中心等比缩放；
 // 壁纸在页面容器外，不跟着缩。拖动中不带动画（每帧直接写），收尾走 ease-out。
 - (void)setDesktopPageScale:(CGFloat)scale animated:(BOOL)animated duration:(NSTimeInterval)duration {

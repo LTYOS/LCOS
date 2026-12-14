@@ -13,11 +13,22 @@
 #import "LCOSCore+Private.h"
 #import "LCOSAppModel.h"
 #import "LCOSTaskRegistry.h"
-#import "LCOSLayout.h"
 #import "LCOSBackgroundView.h"
 #import "LCOSVirtualWindowCoordinator.h"
+#import "LCOSLaunchCurtain.h"
 #import <QuartzCore/QuartzCore.h>
 #import <math.h>
+
+// 桌面页绕屏幕中心等比缩放。返回桌面时页面从 LCOSDesktopPageScale 长回 100%，
+// 应用要落在"图标最终会在的位置"，所以这里把此刻的视觉矩形反算回 100% 的矩形：
+// F = C + (V - C) / s（宽高同时除以 s）。
+static CGRect LCOSRectMappedToFullPage(CGRect rect, CGPoint center, CGFloat scale) {
+    if (CGRectIsEmpty(rect) || scale <= 0.01 || scale >= 0.999) return rect;
+    return CGRectMake(center.x + (CGRectGetMidX(rect) - center.x) / scale - rect.size.width / (2.0 * scale),
+                      center.y + (CGRectGetMidY(rect) - center.y) / scale - rect.size.height / (2.0 * scale),
+                      rect.size.width / scale, rect.size.height / scale);
+}
+
 
 @implementation LCOSShellController (Edge)
 
@@ -136,7 +147,7 @@
             // 只缩放桌面页：和进后台同一个进度，但不装背景层、不进后台。
             CGFloat travel = MAX(0, -translation.x);
             CGFloat progress = MIN(1.0, travel / MAX(20.0, self.overlay.bounds.size.width * 0.105));
-            [[LCOSCore sharedInstance] setDesktopPageScale:(1.0 - 0.04 * progress) animated:NO duration:0];
+            [[LCOSCore sharedInstance] setDesktopPageScale:(1.0 - (1.0 - LCOSDesktopPageScale) * progress) animated:NO duration:0];
             return;
         }
         if (self.edgeStartedInBackground) {
@@ -167,8 +178,8 @@
             if (self.edgeBackdropHost) {
                 [LCOSBackgroundView setBackdropAlpha:progress inHost:self.edgeBackdropHost duration:0];
             }
-            // 桌面页和模糊同步：100% → 85%（progress=1），松手由 showBackground 收回到 90%。
-            [[LCOSCore sharedInstance] setDesktopPageScale:(1.0 - 0.04 * progress) animated:NO duration:0];
+            // 桌面页和模糊同步：100% → 0.93（progress=1），松手由 showBackground 收回到 0.93。
+            [[LCOSCore sharedInstance] setDesktopPageScale:(1.0 - (1.0 - LCOSDesktopPageScale) * progress) animated:NO duration:0];
             return;
         }
         if (self.launchingBackground) return;
@@ -306,11 +317,9 @@
     }
     self.activeTask.transform = CGAffineTransformMakeScale(scale, scale);
     self.activeTask.alpha = 1;
-    // 四个角先固定成后台卡片的弧度，再跟着缩放一起变小：
-    // layer 半径恒为 sheetRadius，视觉半径 = 60 × 当前缩放，缩到卡片位正好约 41。
-    self.activeTask.layer.cornerRadius = [LCOSLayout value:@"sheetRadius"];
-    self.activeTask.layer.cornerCurve = kCACornerCurveContinuous;
-    self.activeTask.layer.masksToBounds = YES;
+    // 圆角只有客进程窗口一个 owner（常驻 62，屏幕上看到的是 62 × 当前缩放）。
+    // 以前这里给任务写 sheetRadius + masksToBounds：宿主遮罩裁的是另一个进程的图层，
+    // 半径又和 62 对不上，缩小的过程中四个角会露出宿主底色（真机的"四角黑边"）。
     // 条固定在原位：不再跟随应用画面缩放或平移。
 }
 
@@ -347,12 +356,12 @@
         [self returnHome];
         return;
     }
-    // 应用直接回桌面：桌面从 90% 长回 100%，和应用淡出、背景模糊淡出同一条 0.24 秒曲线。
+    // 应用直接回桌面：桌面从 0.93 长回 100%，和应用淡出、背景模糊淡出同一条 0.24 秒曲线。
     // 桌面先显示出来（仍在任务层之下），淡出过程中才看得到它在放大。
     // 原生界面（fromLCOS=NO）回的是 LiveContainer，不属于桌面页这一套。
     if (self.fromLCOS) {
         [[LCOSCore sharedInstance] showDesktopBehindBackground];
-        [[LCOSCore sharedInstance] setDesktopPageScale:0.96 animated:NO duration:0];
+        [[LCOSCore sharedInstance] setDesktopPageScale:LCOSDesktopPageScale animated:NO duration:0];
         [[LCOSCore sharedInstance] setDesktopPageScale:1.0 animated:YES duration:0.24];
     }
     // 结构式层级：桌面就在任务层下面，任务缩小、淡出时露出的是桌面。
@@ -371,30 +380,57 @@
             }
         }
     }
-    CGFloat homeIconScale = (CGRectIsEmpty(homeIcon) || self.activeTask.bounds.size.width < 1)
-        ? 0.0 : homeIcon.size.width / self.activeTask.bounds.size.width;
+    // 桌面随后会从 0.93 长回 100%：图标最终的位置要按 100% 反算，卡片才落在
+    // 桌面图标真正会停的地方，而不是 0.93 那一帧的位置。
+    CGPoint pageCenter = CGPointMake(CGRectGetMidX(self.overlay.bounds), CGRectGetMidY(self.overlay.bounds));
+    CGFloat pageScale = LCOSCore.sharedInstance.launcherView.pageScale;
+    CGRect finalIcon = LCOSRectMappedToFullPage(homeIcon, pageCenter, pageScale);
+    CGFloat homeIconScale = (CGRectIsEmpty(finalIcon) || self.activeTask.bounds.size.width < 1)
+        ? 0.0 : finalIcon.size.width / self.activeTask.bounds.size.width;
     BOOL iconShrink = homeIconScale >= 0.05 && homeIconScale <= 0.6;
     if (iconShrink) {
-        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"LCOSShell: home shrink icon=%@ scale=%.3f", NSStringFromCGRect(homeIcon), homeIconScale]];
         LCOSAppModel *homeModel = [self.tasks appModelForTask:self.activeTask];
-        self.activeTask.layer.masksToBounds = YES;
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOSShell: home shrink icon=%@ scale=%.3f pageScale=%.3f",
+            NSStringFromCGRect(finalIcon), homeIconScale, pageScale]];
+        // 回桌面 = 出场卡反向：同一张卡（同比例、同 62 圆角）等比缩回图标位。
+        // 应用内容淡出、卡里的拉伸图标淡入铺满，最后图标在卡内收成正方形交棒给桌面图标。
+        [self.activeTask.layer removeAllAnimations];
+        self.activeTask.backgroundColor = UIColor.clearColor;
+        LCOSLaunchCurtain *card = [LCOSLaunchCurtain curtainWithBaseImage:nil
+                                                                    icon:homeModel.icon
+                                                              opaqueBase:NO];
+        card.frame = self.overlay.bounds;
+        [card layoutIfNeeded];
+        card.center = [self.activeTask.superview convertPoint:self.activeTask.center toView:self.overlay];
+        card.transform = self.activeTask.transform;
+        [card setIconAlpha:0.0];
+        [self.overlay addSubview:card];
+        CGPoint cardTarget = [self.activeTask.superview convertPoint:
+            CGPointMake(CGRectGetMidX(finalIcon), CGRectGetMidY(finalIcon)) toView:self.overlay];
         // 这段是我们自己在缩任务视图：原生回弹看门狗必须让路，收尾时再放开。
         [[LCOSVirtualWindowCoordinator shared] beginHostTransformHold];
         [UIView animateWithDuration:0.24 delay:0 options:UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionBeginFromCurrentState animations:^{
             self.activeTask.transform = CGAffineTransformMakeScale(homeIconScale, homeIconScale);
-            self.activeTask.center = CGPointMake(CGRectGetMidX(homeIcon), CGRectGetMidY(homeIcon));
+            self.activeTask.center = CGPointMake(CGRectGetMidX(finalIcon), CGRectGetMidY(finalIcon));
             self.activeTask.alpha = 0;
-            self.activeTask.layer.cornerRadius = MAX(6.0, homeIcon.size.width * 0.2237);
+            card.transform = CGAffineTransformMakeScale(homeIconScale, homeIconScale);
+            card.center = cardTarget;
             self.navigationBar.alpha = 0;
             [LCOSBackgroundView setBackdropAlpha:0 inHost:backdropHost duration:0];
         } completion:^(BOOL finished) {
             [[LCOSVirtualWindowCoordinator shared] endHostTransformHold];
+            [card removeFromSuperview];
             [self clearEdgeBackdrop];
             [self returnHome];
             // 图标落地那一下：桌面已经回来了，再让图标先缩一点、弹回原尺寸。
             if (homeModel) [[LCOSCore sharedInstance].launcherView bounceIconForAppModel:homeModel];
         }];
+        // 图标在前 0.20 秒淡入（应用同时淡出），最后 0.06 秒在卡内收成正方形。
+        [card revealIconIn:0.20];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [card animateIconToSquareWithDuration:0.06];
+        });
         return;
     }
     [[LCOSVirtualWindowCoordinator shared] beginHostTransformHold];

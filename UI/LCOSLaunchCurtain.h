@@ -2,15 +2,24 @@
 //  LCOSLaunchCurtain.h
 //  LCOS
 //
-//  打开应用时的那张卡：内容就是桌面上的那个图标，**非等比拉伸**铺满整张卡。
-//  以 v1.0.173 真机录像为准（iOS 26）：卡片从图标矩形长到全屏矩形，圆角
-//  从图标的 20pt 长到屏幕的 62pt，图标 2–3 帧内淡掉、后面整段是黑底，
-//  接近全屏才淡入应用内容。
+//  打开应用时的那张卡。v1.0.174 起的几何契约（冷启动 / 热启动 / 回桌面同一套）：
 //
-//  为什么内容是 CALayer 的 contents 而不是 UIImageView：
-//  卡片的宽高是各自插值的（正方形 → 全屏矩形），子视图在 CA 动画期间不会跟着重排，
-//  只会在小卡里露出一块裁切。contents + kCAGravityResize 由渲染服务器直接拉伸，
-//  卡片多大多小，图标就正好铺满多大。
+//  1. 卡片形状**从头到尾不变**：始终是客进程窗口的比例（440×956），图层圆角恒为
+//     屏幕圆角 62（62 ÷ 440 ≈ 14.1%，和实时后台卡片缩到卡片位时同一个比例）。
+//  2. 全程只做**等比缩放**：从图标中心、宽 = 图标宽（scale ≈ 68.5/440 ≈ 0.156）
+//     滚到全屏 440×956。不改比例、不改圆角——屏幕上看到的圆角就是 62 × scale，
+//     随缩放连续变化，落地那一帧正好是 62，和客进程窗口重合，落地零调整。
+//  3. 卡里的内容分两层（都铺满整张卡）：
+//       - 底：冷启动有启动图 → 启动图（aspectFill）；没有 → 黑卡（和实时后台卡片
+//             一样的深色底）；热启动 → 透明，底下就是应用的活画面。
+//       - 顶：图标，**非等比拉伸铺满卡片**（ScaleToFill）。点击那一刻它就从
+//             图标长成卡片的形状，两帧内淡出。回桌面反过来：内容淡出、图标淡入
+//             铺满，最后在卡内收成正方形交棒给桌面图标。
+//
+//  为什么卡不跟着图标变形：图标变形是"卡里的一张图在拉伸"，卡本身永远是一个
+//  等比缩放的圆角矩形。以前按"正方形 → 全屏矩形"插值宽高，同时插值圆角，
+//  结果是卡在中途既不是图标也不是窗口，落地还要再对一次圆角——v1.0.173 真机
+//  的"弧度变了 / 四角黑边 / 卡变小"都是这么来的。
 //
 
 #import <UIKit/UIKit.h>
@@ -19,28 +28,42 @@ NS_ASSUME_NONNULL_BEGIN
 
 @interface LCOSLaunchCurtain : UIView
 
-/// icon 为 nil 时是一张纯黑卡（仍然能当占位）。
-+ (instancetype)curtainWithIcon:(nullable UIImage *)icon;
+/// baseImage：应用自己的启动图，可为 nil。
+/// opaqueBase：YES = 冷启动（黑底或启动图，落地后可以淡出露出应用）；
+///             NO  = 热启动（透明卡，底下就是应用活画面，不需要淡出换画面）。
++ (instancetype)curtainWithBaseImage:(nullable UIImage *)baseImage
+                                icon:(nullable UIImage *)icon
+                          opaqueBase:(BOOL)opaqueBase;
 
-/// 起播：从 fromRect（图标正方形、半径 fromRadius）关键帧走到 toRect（整屏、半径 toRadius）。
-/// 卡片层与图标层加同一组关键帧，图标永远正好铺满卡片；图标同时淡出。
-- (void)startGeometryAnimationFromRect:(CGRect)fromRect
-                                toRect:(CGRect)toRect
-                            fromRadius:(CGFloat)fromRadius
-                              toRadius:(CGFloat)toRadius
-                              duration:(CFTimeInterval)duration
-                                 steps:(NSInteger)steps
-                          iconFadeTime:(CFTimeInterval)iconFadeTime;
+@property (nonatomic, readonly) BOOL opaqueBase;
 
-/// 停掉独立动画，按屏幕上那一帧的呈现值定格。返回定格时的矩形、半径、进度。
-- (CGRect)stopGeometryAnimationFreezingRect:(CGRect)fromRect toRect:(CGRect)toRect
-                                     radius:(CGFloat *)outRadius
-                                   progress:(CGFloat *)outProgress;
+/// 启动图晚到（点击那一刻还没渲染完）：补进底层，并立刻开始图标淡出。
+- (void)setBaseImage:(nullable UIImage *)image;
 
-/// 逐帧接管：直接写矩形与半径（图标层跟着一起）。
-- (void)applyRect:(CGRect)rect radius:(CGFloat)radius;
-/// 图标层的可见度：0 = 只剩黑底，1 = 图标铺满整张卡。
+/// 起播：等比缩放 + 位移，CA 关键帧（宿主建窗时主线程被占住，显示链接一帧都不走）。
+- (void)startScaleAnimationFromCenter:(CGPoint)fromCenter
+                            fromScale:(CGFloat)fromScale
+                             toCenter:(CGPoint)toCenter
+                             duration:(CFTimeInterval)duration
+                                steps:(NSInteger)steps;
+
+/// 图标淡出（线性）。时长由调用方给，正常是两帧。
+- (void)fadeIconOutIn:(CFTimeInterval)duration;
+
+/// 停掉独立动画，按屏幕上那一帧的呈现值定格。返回定格的缩放与中心。
+- (void)stopScaleAnimationFreezingCenter:(CGPoint *)outCenter scale:(CGFloat *)outScale;
+
+/// 逐帧接管：写缩放与中心。图标层跟着整张卡一起缩放，不用单独写。
+- (void)applyScale:(CGFloat)scale center:(CGPoint)center;
+
+/// 回桌面收尾：卡里的图标从"铺满卡片"收成"卡内居中的正方形"（边长 = 卡宽），
+/// 到位时正好和桌面图标同样大小、同一位置，交棒不会跳。
+- (void)animateIconToSquareWithDuration:(CFTimeInterval)duration;
+
+/// 图标可见度：0 = 只剩底，1 = 铺满整张卡。回桌面淡入用。
 - (void)setIconAlpha:(CGFloat)alpha;
+/// 回桌面：图标在这段时长里淡入（内容同时淡出），铺满整张卡。
+- (void)revealIconIn:(CFTimeInterval)duration;
 
 @end
 
