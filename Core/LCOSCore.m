@@ -11,6 +11,7 @@
 #import "LCOSDataStore.h"
 #import "LCOSAppearanceBridge.h"
 #import "LCOSLaunchCoordinator.h"
+#import "LCOSUpdateManager.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
 
@@ -262,6 +263,96 @@ static BOOL LCOSAutoRestoreEnabled(void) {
     return wasVisible;
 }
 
+#pragma mark - 启动熔断（崩一次也不能把人锁在外面）
+
+// v1.0.177 的教训：预热分析在后台把宿主带走，而"安全模式"只覆盖起播块（点应用之后），
+// 结果每次启动都重新崩一遍，用户只能手动把 dylib 回滚才能进 LiveContainer。
+// 这里在最前面记一次启动：
+//   boot.state 内容 = "<编译进 dylib 的版本> <连续失败次数>"
+//   · 版本号变了（装了新版本）→ 次数从 0 重新算，给新版本一次机会；
+//   · 次数到 2 → 本进程 LCOS 完全惰性：不建 overlay、不建桌面、不装钩子，
+//     只剩宿主原生界面，用户一定能进来导出日志或更新；
+//   · 惰性这一轮把次数写回 0，所以"再开一次"会重新尝试——不会永久锁死。
+//   boot.step  内容 = 这次走到第几步（1 overlay / 2 桌面 / 3 等启动窗口结束），
+//   正常启动 3 秒后删掉；下次启动读到残留就写 "previous boot died at step=N"。
+
+static BOOL LCOSBootInert = NO;
+// initialize 会因为"没有窗口场景"在 1 秒后重试：熔断登记每进程只做一次，
+// 否则一次重试就把计数加到 2、当场误跳闸。
+static BOOL LCOSBootRegistered = NO;
+
+static NSString *LCOSBootBuildTag(void) {
+    NSString *version = [[LCOSUpdateManager shared] currentVersion];
+    return version.length ? version : @"unknown";
+}
+
+static NSString *LCOSBootStatePath(void) {
+    return LCOSSharedStateFile(@"boot.state");
+}
+
+static NSString *LCOSBootStepPath(void) {
+    return LCOSSharedStateFile(@"boot.step");
+}
+
+// 返回 YES = 这次启动不要初始化任何东西（熔断已跳闸）。
+static BOOL LCOSBootFuseCheck(void) {
+    NSString *statePath = LCOSBootStatePath();
+    if (!statePath.length) return NO;
+    NSString *text = [NSString stringWithContentsOfFile:statePath encoding:NSUTF8StringEncoding error:NULL];
+    NSArray<NSString *> *parts = [[text ?: @"" stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]] componentsSeparatedByString:@" "];
+    NSString *storedBuild = parts.count > 0 ? parts.firstObject : @"";
+    NSInteger failures = parts.count > 1 ? parts[1].integerValue : 0;
+    NSString *build = LCOSBootBuildTag();
+    if (![storedBuild isEqualToString:build]) failures = 0;
+    failures += 1;
+    if (failures >= 2) {
+        // 跳闸：把次数写回 0，下一次启动重新尝试（崩溃是间歇的也不会被永久锁死）。
+        [[NSString stringWithFormat:@"%@ 0", build] writeToFile:statePath atomically:YES
+                                                     encoding:NSUTF8StringEncoding error:NULL];
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Boot: fuse tripped build=%@ (2 boots in a row never finished); "
+            @"LCOS inert this launch so LiveContainer still opens", build]];
+        return YES;
+    }
+    [[NSString stringWithFormat:@"%@ %ld", build, (long)failures] writeToFile:statePath atomically:YES
+                                                                   encoding:NSUTF8StringEncoding error:NULL];
+    return NO;
+}
+
+static void LCOSBootStepMark(NSInteger step) {
+    NSString *path = LCOSBootStepPath();
+    if (!path.length) return;
+    NSString *line = [NSString stringWithFormat:@"%ld\n", (long)step];
+    [line writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+}
+
+// 上一次启动是不是死在初始化里：读一次就删。
+static void LCOSBootAuditPreviousStep(void) {
+    NSString *path = LCOSBootStepPath();
+    if (!path.length) return;
+    NSString *text = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:NULL];
+    if (!text.length) return;
+    NSInteger step = text.integerValue;
+    [[NSFileManager defaultManager] removeItemAtPath:path error:NULL];
+    if (step <= 0) return;
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Boot: previous boot died at step=%ld (1 overlay / 2 desktop / 3 wait for first frames)",
+        (long)step]];
+}
+
+// 启动成功：清零失败次数、删掉步号。initialize 完成 3 秒后才算"真的起来了"，
+// 因为崩溃都发生在最初那一两秒里。
+void LCOSBootStepFinish(void) {
+    NSString *statePath = LCOSBootStatePath();
+    if (statePath.length) {
+        [[NSString stringWithFormat:@"%@ 0", LCOSBootBuildTag()] writeToFile:statePath atomically:YES
+                                                                   encoding:NSUTF8StringEncoding error:NULL];
+    }
+    NSString *stepPath = LCOSBootStepPath();
+    if (stepPath.length) [[NSFileManager defaultManager] removeItemAtPath:stepPath error:NULL];
+}
+
 - (void)initialize {
     // Idempotent: scene notification + async + hook may all call initialize.
     if (self.overlayWindow) return;
@@ -298,10 +389,21 @@ static BOOL LCOSAutoRestoreEnabled(void) {
         }
     }
     [[LCOSLogManager sharedManager] forceLog:@"LCOSCore: initialize START"];
-    // 上一轮会话是不是死在起播块里（v1.0.176 真机：每次从桌面打开应用宿主就没了）。
-    // 读一次就删；死在起播里的话本进程走安全模式——不建占位卡，先保证应用能打开。
     if (!self.isGuestNavigation) {
-        [LCOSLaunchCoordinator auditPreviousLaunch];
+        if (LCOSBootInert) return;
+        if (!LCOSBootRegistered) {
+            LCOSBootRegistered = YES;
+            // 先看上一轮是不是死在这个阶段，再决定这一轮要不要跳闸。
+            LCOSBootAuditPreviousStep();
+            if (LCOSBootFuseCheck()) {
+                LCOSBootInert = YES;
+                return;
+            }
+            LCOSBootStepMark(1);
+            // 上一轮会话是不是死在起播块里（v1.0.176 真机：每次从桌面打开应用宿主就没了）。
+            // 读一次就删；死在起播里的话本进程走安全模式——不建占位卡，先保证应用能打开。
+            [LCOSLaunchCoordinator auditPreviousLaunch];
+        }
         (void)[LCOSTaskRegistry shared];
     }
     
@@ -368,6 +470,7 @@ static BOOL LCOSAutoRestoreEnabled(void) {
     BOOL wasVisible = returnRequested || (!self.isGuestNavigation && LCOSAutoRestoreEnabled() && [self loadLauncherState]);
     if (wasVisible) {
         [[LCOSLogManager sharedManager] forceLog:returnRequested ? @"LCOSCore: restoring requested LCOS host return" : @"LCOSCore: Restoring launcher state - showing launcher immediately"];
+        if (!self.isGuestNavigation) LCOSBootStepMark(2);
         [self showLauncherImmediately];
         if (returnRequested && !self.isLauncherVisible) {
             LCOSRecordHostReturnRequest();
@@ -376,6 +479,12 @@ static BOOL LCOSAutoRestoreEnabled(void) {
     }
     
     [[LCOSLogManager sharedManager] forceLog:@"LCOSCore: initialize COMPLETE"];
+    if (!self.isGuestNavigation) {
+        LCOSBootStepMark(3);
+        // 3 秒后才算"真的起来了"：崩溃都发生在最初那一两秒里（v1.0.177 是建网格时）。
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ LCOSBootStepFinish(); });
+    }
 }
 
 // After the host has decorated and registered a desktop-launched virtual task,
