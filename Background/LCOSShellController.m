@@ -574,7 +574,11 @@
     }
     // 等待期间直读文件：缓存版有 50ms 命中窗口，等于每次冷启动白等最多 50ms。
     CFTimeInterval stamp = LCOSHostAppearanceFirstFrameStampFresh();
-    BOOL ready = (stamp > 0) && (now - stamp < 3.0);
+    BOOL stampValid = (stamp > 0) && (now - stamp < 3.0);
+    // 戳到了还要再等两帧（33ms）才揭卡。v1.0.175 实测：客进程报戳时只画了 6–11 帧，
+    // 宿主 4–13ms 后就把卡淡掉，露出来的可能是它正在按新安全区重排的那一帧
+    //（guest window insets {31,0,3} → {62,0,34}），真机上就是冷启动那下闪。
+    BOOL ready = stampValid && (now - stamp >= 0.033);
     if (!ready && now < deadline) {
         __weak typeof(self) weakSelf = self;
         __weak UIView *weakTask = task;
@@ -586,7 +590,7 @@
     }
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"%@: appearance content %@ after %lu polls age=%.3fs", self.name,
-        ready ? @"ready (first-frame)" : @"timeout (no first frame)",
+        ready ? @"ready (first-frame settled)" : (stampValid ? @"timeout (waiting settle)" : @"timeout (no first frame)"),
         (unsigned long)polls, stamp > 0 ? (now - stamp) : -1.0]];
     // 占位卡这条路：起播早就发生了，这里只决定"什么时候露真画面"。
     if (self.appearanceCurtainView) {
@@ -615,6 +619,18 @@
                          fromCenter:CGPointMake(size.width / 2.0, size.height / 2.0)
                               scale:0.92];
         self.appearanceFastFallback = YES;
+    }
+    // 热启动重播：卡在接管时被摆回图标位（presented=0），可桌面页的缩放/模糊是从
+    // "点击那一刻"起播的，已经带上了主线程被宿主建窗占住的那 48–72ms。第一帧提交时
+    // 桌面页会直接跳到半路，卡却从 0 开始——真机上那下"跳一下/不流畅"就是它。
+    // 这里把桌面页这两段也拉回起点，和卡在同一帧重新起播。
+    if (self.fromLCOS && !self.appearanceFastFallback && self.appearanceSeedEased < 0.001) {
+        [[LCOSCore sharedInstance] setDesktopPageScale:1.0 animated:NO duration:0];
+        [[LCOSCore sharedInstance] setDesktopPageScale:LCOSDesktopPageScale animated:YES duration:0.29];
+        [[LCOSCore sharedInstance] setDesktopBackdropBlurProgress:0 animated:NO duration:0];
+        [[LCOSCore sharedInstance] setDesktopBackdropBlurProgress:1.0 animated:YES duration:0.10];
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"%@: appearance replay restarts desktop scale (tap card never presented)", self.name]];
     }
     // 桌面留在任务层之下（结构式层级，alpha 仍是 1）：出场整段要能看见桌面页
     // 跟着 1.0→0.93 缩小，才有"从图标位置长出来"的参照。
@@ -983,9 +999,16 @@
         self.edgeBlockedTaskWindow = nil;
     }
     // 桌面滑动取消：页面从拖动中的缩放回到 100%，和背景撤离同一段 0.20 秒。
+    // 已经在目标值上就不要再起一段：回桌面这条路 finishTransitionHome 已经发过
+    // 同目标的动画，这里重发一次就是日志里那条多余的 page scale=1.000。
     if (!self.isBackgroundVisible) {
-        [[LCOSCore sharedInstance] setDesktopPageScale:1.0 animated:YES duration:0.20];
-        [[LCOSCore sharedInstance] setDesktopBackdropBlurProgress:0 animated:YES duration:0.20];
+        LCOSLauncherView *desktop = [LCOSCore sharedInstance].launcherView;
+        if (!desktop || !desktop.isViewLoaded || fabs(desktop.pageScale - 1.0) > 0.002) {
+            [[LCOSCore sharedInstance] setDesktopPageScale:1.0 animated:YES duration:0.20];
+        }
+        if (!desktop || !desktop.isViewLoaded || desktop.backdropBlurProgress > 0.002) {
+            [[LCOSCore sharedInstance] setDesktopBackdropBlurProgress:0 animated:YES duration:0.20];
+        }
     }
     [self updateNavigation];
 }
@@ -1119,8 +1142,6 @@
         weakSelf.switcher = nil;
         weakSelf.backgroundView = nil;
         ((LCOSPassThroughWindow *)weakSelf.overlay).backgroundView = nil;
-        for (UIVisualEffectView *blur in weakSelf.hostBlurViews) [blur removeFromSuperview];
-        [weakSelf.hostBlurViews removeAllObjects];
         // 后台退场到应用：桌面页 0.93 → 1.00，和卡片放大同一段 0.30 秒。
         [[LCOSCore sharedInstance] setDesktopPageScale:1.0 animated:YES duration:0.30];
         [[LCOSCore sharedInstance] setDesktopBackdropBlurProgress:0 animated:YES duration:0.30];
@@ -1233,8 +1254,6 @@
     [switcher restoreTaskGeometry];
     [switcher removeFromSuperview];
     self.switcher = nil;
-    for (UIVisualEffectView *blur in self.hostBlurViews) [blur removeFromSuperview];
-    [self.hostBlurViews removeAllObjects];
     _backgroundView = nil;
     ((LCOSPassThroughWindow *)self.overlay).backgroundView = nil;
     [self restoreNativeWindowInteraction];

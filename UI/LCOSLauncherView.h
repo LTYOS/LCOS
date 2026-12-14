@@ -16,6 +16,8 @@
 @property (nonatomic, strong) UIView *pageContainer;
 /// 当前页面缩放（1.0 桌面、LCOSDesktopPageScale=0.93 应用/后台）。只读，改它走 updatePageScale:。
 @property (nonatomic, assign, readonly) CGFloat pageScale;
+/// 当前整页模糊进度（0 清晰 / 1 全模糊）。收尾时用它判断"还要不要退模糊"。
+@property (nonatomic, assign, readonly) CGFloat backdropBlurProgress;
 /// 设置页面缩放。内部会自己处理布局被重排时的 transform 还原与重设。
 - (void)updatePageScale:(CGFloat)scale;
 /// 打开应用 / 进后台时整页失焦的模糊进度（0 = 清晰，1 = 全模糊）。

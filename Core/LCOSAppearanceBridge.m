@@ -78,10 +78,14 @@ NSString *LCOSAppearanceFirstFramePath(void) {
     // v1.0.172：0.08 秒的"2 帧"只证明窗口上屏了，不证明应用画了东西。
     // 冷启动日志里四个应用全是 frames=2 / 0.082–0.128s，正好是白纸那一帧——
     // 宿主拿着这个戳在半空中揭开占位卡，屏幕上就是"换一下、又变一下"。
-    // 1.5 秒的上限不变；v1.0.175 把时间门禁从 0.30 收到 0.18：真正决定"能揭开"
-    // 的是下面那条"根视图有子视图"，时间只是防"窗口刚上屏"的假帧。日志里
-    // 冷启动 0.306s 才报戳，宿主要 0.385s 才把内容淡进来——卡全屏后干等 0.2 秒。
-    if (self.frames < 2 || elapsed < 0.18) return;
+    // v1.0.175 把门禁收到 0.18 秒 + 2 帧，实测报戳时客进程只画了 6–11 帧，宿主
+    // 4–13ms 后就把卡淡掉——露出来的是它正在重排的那一帧，这就是冷启动那下闪。
+    // v1.0.176 把门禁改成"真的画了 10 帧 + 活跃 0.22 秒"，宿主那边再等两帧才揭。
+    if (self.frames < 10 || elapsed < 0.22) {
+        // 0.60 秒还没凑够 10 帧（主线程被别的东西整段占住）：不再等，按现有帧报。
+        // 上限是防"卡一直盖着"——没有这条，重应用会把占位卡拖到 2 秒兜底。
+        if (elapsed < 0.60) return;
+    }
     if (elapsed < 1.5 && ![self rootViewIsReady]) return;
     [self finish];
 }
@@ -286,9 +290,10 @@ void LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable guestIden
     UIWindow *key = LCOSGuestSceneKeyWindow();
     if (!key) key = [self appWindows].firstObject;
     if (!key) return;
-    CGRect bounds = key.bounds;
-    UIEdgeInsets insets = key.safeAreaInsets;
-    UIEdgeInsets allInsets = key.safeAreaInsets;
+    // 基准必须跟着上次报过的值走：以前五个采样点都比"初始值"，一次真变化会被
+    // 后面四个采样点重复报，日志里就是每次出场 4–8 条同一条 drift。
+    __block CGRect lastBounds = key.bounds;
+    __block UIEdgeInsets lastInsets = key.safeAreaInsets;
     __weak typeof(self) weakSelf = self;
     for (NSNumber *delay in @[@0.05, @0.20, @0.40, @0.80, @1.50]) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -297,13 +302,15 @@ void LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable guestIden
             UIWindow *later = LCOSGuestSceneKeyWindow();
             if (!later) later = [strongSelf appWindows].firstObject;
             if (!later) return;
-            if (CGSizeEqualToSize(later.bounds.size, bounds.size) &&
-                UIEdgeInsetsEqualToEdgeInsets(later.safeAreaInsets, allInsets)) return;
+            if (CGSizeEqualToSize(later.bounds.size, lastBounds.size) &&
+                UIEdgeInsetsEqualToEdgeInsets(later.safeAreaInsets, lastInsets)) return;
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
                 @"LCOS Appearance: guest geometry drift at %.2fs bounds=%@ insets=%@ (was %@ %@)",
                 delay.doubleValue, NSStringFromCGRect(later.bounds),
                 NSStringFromUIEdgeInsets(later.safeAreaInsets),
-                NSStringFromCGRect(bounds), NSStringFromUIEdgeInsets(insets)]];
+                NSStringFromCGRect(lastBounds), NSStringFromUIEdgeInsets(lastInsets)]];
+            lastBounds = later.bounds;
+            lastInsets = later.safeAreaInsets;
         });
     }
 }

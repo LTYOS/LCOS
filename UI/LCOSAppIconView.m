@@ -8,6 +8,10 @@
 #import "LCOSLogManager.h"
 #import "LCOSLayout.h"
 
+// 按下 50ms 压到 18% 黑，松开 70ms 恢复。启动由调用方在这之后才起播，
+// 所以看到的是"图标暗一下、亮回来，然后才动"。
+static const CGFloat kLCOSIconPressAlpha = 0.18;
+
 @interface LCOSAppIconView ()
 
 @property (nonatomic, strong) UIImageView *iconImageView;
@@ -39,6 +43,15 @@
         self.iconImageView.layer.shadowOffset = CGSizeMake(0, 4);
         self.iconImageView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         [self addSubview:self.iconImageView];
+
+        // 按压反馈层：点下去图标暗一点点、松手马上恢复，然后再走启动。
+        // 只盖图标本体（不含名称），不接触摸。
+        self.highlightView = [[UIView alloc] initWithFrame:CGRectZero];
+        self.highlightView.backgroundColor = [UIColor blackColor];
+        self.highlightView.alpha = 0.0;
+        self.highlightView.userInteractionEnabled = NO;
+        self.highlightView.layer.cornerCurve = kCACornerCurveContinuous;
+        [self addSubview:self.highlightView];
         
         // Name label (iOS 26 style - below icon, tight spacing)
         self.nameLabel = [[UILabel alloc] initWithFrame:CGRectZero];
@@ -61,6 +74,33 @@
     return self.iconImageView.frame;
 }
 
+#pragma mark - 按压反馈
+
+- (void)updatePressHighlight:(BOOL)pressed {
+    if (!self.highlightView) return;
+    [UIView animateWithDuration:pressed ? 0.05 : 0.07
+                          delay:0
+                        options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState
+                     animations:^{
+        self.highlightView.alpha = pressed ? kLCOSIconPressAlpha : 0.0;
+    } completion:nil];
+}
+
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    [super touchesBegan:touches withEvent:event];
+    [self updatePressHighlight:YES];
+}
+
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    [super touchesEnded:touches withEvent:event];
+    [self updatePressHighlight:NO];
+}
+
+- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    [super touchesCancelled:touches withEvent:event];
+    [self updatePressHighlight:NO];
+}
+
 - (void)layoutSubviews {
     [super layoutSubviews];
     CGFloat w = self.bounds.size.width;
@@ -70,6 +110,8 @@
     self.nameLabel.autoresizingMask = UIViewAutoresizingNone;
     self.iconImageView.layer.cornerRadius = MIN([LCOSLayout value:@"cornerRadius"], iconSize / 2.0);
     self.iconImageView.frame = CGRectMake((w - iconSize) / 2.0, 0, iconSize, iconSize);
+    self.highlightView.frame = self.iconImageView.frame;
+    self.highlightView.layer.cornerRadius = self.iconImageView.layer.cornerRadius;
     self.nameLabel.frame = CGRectMake(0, iconSize + [LCOSLayout value:@"labelGap"], w, 16.0);
 }
 
