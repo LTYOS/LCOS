@@ -561,7 +561,7 @@ static const CFTimeInterval kLCOSCurtainIconFade = 1.0 / 30.0;
     LCOSLaunchStepClear();
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"LCOS Launch: curtain prepared base=%@ from=%@ scale=%.3f icon=%d %@",
-        opaqueBase ? (baseImage ? @"launch" : @"black") : @"live",
+        baseImage ? @"launch" : (opaqueBase ? @"tint" : @"live"),
         NSStringFromCGPoint(fromCenter), fromScale, model.icon ? 1 : 0,
         curtain.iconDiagnostics]];
     if (opaqueBase && !baseImage) {
@@ -572,11 +572,9 @@ static const CFTimeInterval kLCOSCurtainIconFade = 1.0 / 30.0;
             UIImage *rendered = [model launchImage];
             LCOSLaunchCurtain *live = weakCurtain;
             if (!live) return;
-            if (rendered) {
-                [live setBaseImage:rendered];
-            } else {
-                [live fadeIconOutIn:kLCOSCurtainIconFade];
-            }
+            // 有启动图：换上启动图（setBaseImage 自己会淡出图标）。
+            // 没有启动图：图标就是卡里的主角，留着；卡底是它的主色，不再淡成黑卡。
+            if (rendered) [live setBaseImage:rendered];
         });
     }
     // 1.6 秒还没被 shell 接管（宿主始终没建出窗口）：自己撤掉，把桌面还回去。
