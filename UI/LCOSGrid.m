@@ -8,6 +8,7 @@
 #import "LCOSAppModel.h"
 #import "LCOSLogManager.h"
 #import "LCOSLayout.h"
+#import "LCOSLaunchCurtain.h"
 
 @interface LCOSGrid () <UIScrollViewDelegate, UIGestureRecognizerDelegate>
 @property (nonatomic, strong) UIScrollView *scrollView;
@@ -111,6 +112,9 @@
         }
     }
 
+    // 图标分析（裁白描边 + 取主色）在这里预热到后台队列：起播那一刻只读缓存，
+    // 点击到出卡之间不再有逐像素代码（v1.0.177）。
+    for (LCOSAppModel *app in apps) LCOSCurtainPrewarmIcon(app.icon);
     [self layoutPagesIfNeeded:YES];
     [self scrollToPage:0 animated:NO];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOSGrid: loaded %lu apps in %ld pages", (unsigned long)apps.count, (long)totalPages]];
