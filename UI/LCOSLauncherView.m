@@ -94,10 +94,13 @@ static const CFTimeInterval kLCOSLaunchKickoffDelay = 0.07;
         [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"LCOSLauncherVisible"];
         [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"LCOSLaunchFromDesktop"];
         // 点图标的按压反馈（LCOSAppIconView 里：按下压到 18% 黑、松手 70ms 恢复）
-        // 先走完，再走启动——用户要的就是"图标暗一下、亮回来，然后才动"。
-        // 启动链整条后移，不拆开：卡片、桌面页缩放、模糊、以及 launch 请求都从
-        // 同一个时刻起；拆开的话热启动会出现"宿主先到、卡还没建"的竞态
-        //（v1.0.175 接管只要 35–72ms）。这 70ms 里图标正在亮回来，不是"点了没反应"。
+        // 走完才让"看得见的启动"开始——用户要的就是"图标暗一下、亮回来，然后才动"。
+        // 冷启动：客进程立刻开始起（那是真实启动耗时，不能再加），只把卡片、桌面页、
+        //        模糊押后 70ms；热启动：连 launch 一起等，因为宿主只要 35–72ms 就接管，
+        //        请求先走会掉进"宿主先到、卡还没建"的竞态。这 70ms 里图标正在亮回来。
+        BOOL hotStart = appModel.containerFolderName.length > 0 &&
+            [[LCOSTaskRegistry shared] hasRunningTaskWithUUID:appModel.containerFolderName];
+        if (!hotStart) [appModel launch];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kLCOSLaunchKickoffDelay * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             LCOSLauncherView *liveLauncher = launcher;
@@ -108,18 +111,17 @@ static const CFTimeInterval kLCOSLaunchKickoffDelay = 0.07;
             // 是透明底（底下就是应用活画面）。二者的几何、曲线、时长完全一致。
             // 判据用 dataUUID：LCOSAppModel.containerFolderName 就是它，和任务记录同一个键。
             if (liveLauncher && liveLauncher.view.window && appModel.containerFolderName.length > 0) {
-                BOOL running = [[LCOSTaskRegistry shared] hasRunningTaskWithUUID:appModel.containerFolderName];
                 CGRect tapIcon = [liveLauncher.grid iconFrameForAppModel:appModel inView:liveLauncher.view.window];
                 [LCOSLaunchCoordinator startLaunchCurtainForModel:appModel
                                                        iconFrame:tapIcon
-                                                      opaqueBase:!running];
+                                                      opaqueBase:!hotStart];
             }
             // 桌面页收缩：冷启动要等客进程起来（0.5–1.5 秒），这段时间屏幕上必须有反馈。
             // 出场那条显示链接不再重起它。
             [[LCOSCore sharedInstance] setDesktopPageScale:LCOSDesktopPageScale animated:YES duration:0.29];
             // 模糊和页面缩放是同时发生的两件事，不是先缩再糊。
             [[LCOSCore sharedInstance] setDesktopBackdropBlurProgress:1.0 animated:YES duration:0.10];
-            [appModel launch];
+            if (hotStart) [appModel launch];
         });
     };
     [self.pageContainer addSubview:self.grid];
