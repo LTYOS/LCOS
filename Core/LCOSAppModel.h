@@ -18,6 +18,13 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (instancetype)initWithBundlePath:(NSString *)bundlePath NS_DESIGNATED_INITIALIZER;
 
+/// 应用自己的启动屏（冷启动卡里铺的那张图）。四种来源，按 iOS 的优先级取：
+/// UILaunchStoryboardName 的 storyboardc、UILaunchScreen 字典、UILaunchImageFile。
+/// 必须在主线程调用（会实例化 storyboard / 建视图），一次约 10–40ms，结果在本进程内缓存。
+- (nullable UIImage *)launchImage;
+/// 只取"已经渲染过"的那一份，不触发渲染。点卡片时先用它，能省掉起播前的那一下。
+- (nullable UIImage *)cachedLaunchImage;
+
 - (BOOL)prepareLaunch;
 - (void)finishLaunch;
 - (nullable NSURL *)launchURL;
