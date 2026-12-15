@@ -174,8 +174,8 @@
     }
 }
 
-- (void)bounceIconForAppModel:(LCOSAppModel *)appModel {
-    [self.grid bounceIconForAppModel:appModel];
+- (void)bounceIconForAppModel:(LCOSAppModel *)appModel fromScale:(CGFloat)fromScale {
+    [self.grid bounceIconForAppModel:appModel fromScale:fromScale];
 }
 
 - (CGRect)iconFrameForAppModel:(LCOSAppModel *)appModel inView:(UIView *)view {
