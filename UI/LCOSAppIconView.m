@@ -8,9 +8,11 @@
 #import "LCOSLogManager.h"
 #import "LCOSLayout.h"
 
-// 按下 60ms 压到 30% 黑，松开 60ms 恢复。v1.0.179 起起播不再等这段（点击那一刻
-// 就起播），暗度由卡里的图标接过去再回亮——这里必须和 LCOSLaunchCurtain 的
+// 按下 60ms 压到 30% 黑，松开 60ms 恢复。起播不再等这段（点击那一刻就起播），
+// 暗度由卡里的图标接过去——这里必须和 LCOSLaunchCurtain 的
 // kLCOSCurtainIconPressAlpha 一致，否则卡上屏时图标会"变亮一下"。
+// v1.0.180：反馈能看见的前提是 touchesBegan 立刻到达，网格那条
+// "delaysContentTouches = YES"因此改成了 NO（见 UI/LCOSGrid.m）。
 // 没建出卡的那条路（没有窗口、没有容器 UUID）仍然靠这里给出反馈。
 static const CGFloat kLCOSIconPressAlpha = 0.30;
 
