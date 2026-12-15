@@ -413,6 +413,9 @@ static NSString *LCOSLaunchStepPath(void) {
 /// 宁可没有动画，也不能让"打开应用"这件事跟着动画一起死。
 static BOOL LCOSLaunchVisualsDisabled = NO;
 
+/// 这一次启动的"桌面页收缩 + 整页失焦"有没有发过。起播与接管谁先到谁发，另一个不再发。
+static BOOL LCOSDesktopHandoffStarted = NO;
+
 static void LCOSLaunchStepMark(NSInteger step) {
     NSString *path = LCOSLaunchStepPath();
     if (!path.length) return;
@@ -433,19 +436,28 @@ static void LCOSLaunchStepClear(void) {
 //   2. 卡的几何是固定的：客进程窗口比例 440×956、圆角恒为 62，整段只做**等比缩放**
 //      ——从图标中心、宽 = 图标宽（scale ≈ 0.156）滚到全屏。所以既不用插值宽高，
 //      也不用插值圆角，落地那一帧正好和客进程窗口重合。
+//   3. 时长 0.24 秒、ease-out，和回桌面（LCOSShellController+Edge.m
+//      -finishTransitionHome: 的 0.24 秒 ease-in）就是同一段时间轴、方向相反。
 // 关键帧与图标进出都在 LCOSLaunchCurtain 里；这里只负责起播与交接。
-static const CFTimeInterval kLCOSCurtainDuration = 0.29;
-static const NSInteger kLCOSCurtainSteps = 30;   // 10ms 一个采样，比 120Hz 还密
-// 图标两帧淡完：第一帧开始走、第二帧正好一半（参考录像里 33ms 还亮、67ms 全黑）。
-static const CFTimeInterval kLCOSCurtainIconFade = 1.0 / 30.0;
+static const CFTimeInterval kLCOSCurtainDuration = 0.24;
+static const NSInteger kLCOSCurtainSteps = 30;   // 8ms 一个采样，比 120Hz 还密
+// 卡底淡入（图标主色 / 启动图）：起播第一帧只有图标，底色是慢慢填满的。
+static const CFTimeInterval kLCOSCurtainBaseFadeIn = 0.12;
+// 按压反馈：起播第一帧图标就带着桌面上那 30% 的暗，先停 0.04 秒，再用 0.06 秒回亮。
+static const CFTimeInterval kLCOSCurtainPressHold = 0.04;
+static const CFTimeInterval kLCOSCurtainPressRecover = 0.06;
+// 图标淡出：起播 0.10 秒后开始、0.09 秒走完。回桌面是"落地前 0.13 秒开始、0.09 秒淡入"，
+// 起播就是这一段的反向（卡长到一半的瞬间图标消失，底下换成卡底）。
+static const CFTimeInterval kLCOSCurtainIconFadeOutDelay = 0.10;
+static const CFTimeInterval kLCOSCurtainIconFadeOut = 0.09;
 
 @interface LCOSLaunchCurtainDriver : NSObject
 @property (nonatomic, strong, nullable) LCOSLaunchCurtain *curtain;
 @property (nonatomic, assign) CGPoint fromCenter;
 @property (nonatomic, assign) CGFloat fromScale;
 @property (nonatomic, assign) CGPoint toCenter;
-/// 起播时刻。0 = 卡建好了但还没起播（按压反馈那 70ms 里就是这个状态）：
-/// 判"卡到底上过屏没有"和"读回来的进度可不可信"都靠它。
+/// 起播时刻。0 = 卡建好了但还没起播（正常路径上起播和建卡在同一个 runloop，
+/// 只有建卡之后、起播之前就被壳接管过的那一帧会是 0）。交接时按它算进度。
 @property (nonatomic, assign) CFTimeInterval startedAt;
 + (instancetype)sharedDriver;
 /// 建好卡、摆到图标位，但不动它：这一刻屏幕上应该还是桌面自己的图标。
@@ -453,7 +465,7 @@ static const CFTimeInterval kLCOSCurtainIconFade = 1.0 / 30.0;
                 fromCenter:(CGPoint)fromCenter
                  fromScale:(CGFloat)fromScale
                   toCenter:(CGPoint)toCenter;
-/// 真正起播（按压反馈走完之后）。
+/// 真正起播（点击那一刻）。
 - (void)start;
 - (void)stop;
 @end
@@ -541,15 +553,20 @@ static const CFTimeInterval kLCOSCurtainIconFade = 1.0 / 30.0;
     // 卡宽 = 图标宽；比例固定，所以起点就是一张 68.5×149 的卡。
     CGFloat fromScale = iconSide / hostRect.size.width;
     CGPoint toCenter = CGPointMake(CGRectGetMidX(hostRect), CGRectGetMidY(hostRect));
-    // 冷启动优先用应用自己的启动图（缓存过才有）；没渲染过就先黑卡，等下一次 runloop
-    // 渲染出来再补进去——起播已经提交，渲染那 10–40ms 被 CA 的动画盖住。
+    // 冷启动优先用应用自己的启动图（缓存过才有）；没渲染过就先主色底，等下一次
+    // runloop 渲染出来再补进卡底——起播已经提交，渲染那 10–40ms 被 CA 的动画和卡底的
+    // 淡入（0.12 秒）盖住。
     UIImage *baseImage = opaqueBase ? [model cachedLaunchImage] : nil;
     LCOSLaunchStepMark(1);
     LCOSLaunchCurtain *curtain = [LCOSLaunchCurtain curtainWithBaseImage:baseImage
                                                                     icon:model.icon
                                                               opaqueBase:opaqueBase];
     curtain.frame = hostRect;
-    // 按压反馈那 70ms 里它必须看不见：这一刻屏幕上还是桌面自己的图标。
+    // 卡底藏起来、图标的按压暗度接过来：这一刻屏幕上还是桌面自己的图标，
+    // 两者像素级一样，卡上屏时不会有任何"换了一张图"的痕迹。
+    [curtain prepareForTapReveal];
+    // 起播（-kickoffLaunchVisualsForModel:）就在同一个 runloop 的下一句，
+    // 这一帧永远不会被提交。
     curtain.alpha = 0.0;
     LCOSLaunchStepMark(2);
     [curtain layoutIfNeeded];
@@ -565,15 +582,13 @@ static const CFTimeInterval kLCOSCurtainIconFade = 1.0 / 30.0;
         NSStringFromCGPoint(fromCenter), fromScale, model.icon ? 1 : 0,
         curtain.iconDiagnostics]];
     if (opaqueBase && !baseImage) {
-        // 启动图还没渲染过：补一次。渲染成功就把图标换下来（setBaseImage 自己会淡出
-        // 图标，所以"有启动图的冷启动"从头到尾看不到一帧黑卡）；没有启动图就直接淡掉图标。
+        // 启动图还没渲染过：补一次。渲染成功就换成启动图（baseView 里的图跟着容器
+        // 的 alpha 走，卡底正在淡入时补进来也不会掉一帧）；没渲染出来就一直是主色底。
         __weak LCOSLaunchCurtain *weakCurtain = curtain;
         dispatch_async(dispatch_get_main_queue(), ^{
             UIImage *rendered = [model launchImage];
             LCOSLaunchCurtain *live = weakCurtain;
             if (!live) return;
-            // 有启动图：换上启动图（setBaseImage 自己会淡出图标）。
-            // 没有启动图：图标就是卡里的主角，留着；卡底是它的主色，不再淡成黑卡。
             if (rendered) [live setBaseImage:rendered];
         });
     }
@@ -588,32 +603,31 @@ static const CFTimeInterval kLCOSCurtainIconFade = 1.0 / 30.0;
     });
 }
 
-// 按压反馈走完：卡出现在图标位、立刻开始放大；桌面页同时收缩、整页失焦。
-// 只有"看得见的部分"在这里——启动请求早在点击那一刻就发出去了（见 -launchApp:），
-// 所以这一段失败最多是没有动画，不会让应用打不开。
+// 点击那一刻就起播：卡出现在图标位、CA 关键帧开跑、卡底淡入、桌面页同时收缩失焦。
+// v1.0.176–178 是"点击那一刻建卡（alpha=0）→ 70ms 后按压反馈走完再起播"。真机上
+// 热启动整条链（点击 → 启动请求 → 宿主回调 → presentTask）在同一个 runloop 里跑完，
+// 那 70ms 块跑到时桌面早让给应用了，于是判"已让位"把卡撤掉——热启动一帧卡都没有。
+// 现在按压反馈由卡里的图标自己承接（见 LCOSLaunchCurtain -prepareForTapReveal），
+// 起播不再等任何人，也就不会再有"起播块被跳过"这条路。
 + (BOOL)kickoffLaunchVisualsForModel:(LCOSAppModel *)model {
-    if (LCOSLaunchVisualsDisabled) {
-        [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: kickoff skipped (safe mode)"];
-        [self cancelLaunchCurtain];
-        return NO;
-    }
-    LCOSLaunchCurtain *curtain = [LCOSLaunchCurtainDriver sharedDriver].curtain;
+    LCOSLaunchCurtainDriver *driver = [LCOSLaunchCurtainDriver sharedDriver];
+    LCOSLaunchCurtain *curtain = driver.curtain;
     if (!curtain) {
+        // 安全模式下根本没建卡；其余情况是这一次点击压根没建卡（无 override 窗口等）。
         [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: kickoff without a curtain (no card for this launch)"];
         return NO;
     }
     LCOSLaunchStepMark(3);
     curtain.alpha = 1.0;
-    // 冷启动有启动图：图标直接淡到启动图上。冷启动还没有启动图：先别淡——等异步
-    // 渲染回来，有图就淡到图上，没有才淡成黑卡。热启动不在这里淡：点击 → 启动请求
-    // → 宿主回调 → presentTask 在同一个 runloop 里跑完，在这里淡等于卡还没上屏
-    // 图标就淡没了；热启动由壳在第一帧淡，图标才会在屏幕上真的亮两帧。
-    if (curtain.hasBaseImage) [curtain fadeIconOutIn:kLCOSCurtainIconFade];
-    [[LCOSLaunchCurtainDriver sharedDriver] start];
+    [driver start];
     LCOSLaunchStepClear();
     LCOSLaunchStepMark(4);
-    [[LCOSCore sharedInstance] setDesktopPageScale:LCOSDesktopPageScale animated:YES duration:0.29];
-    [[LCOSCore sharedInstance] setDesktopBackdropBlurProgress:1.0 animated:YES duration:0.10];
+    [curtain fadeBaseIn:kLCOSCurtainBaseFadeIn];
+    // 按压反馈的尾巴：先停 0.04 秒让"暗一点点"看得见，再用 0.06 秒回亮。
+    [curtain recoverIconPressAfter:kLCOSCurtainPressHold duration:kLCOSCurtainPressRecover];
+    // 图标在起播 0.10 秒后淡出（0.09 秒）——回桌面"落地前 0.13 秒开始淡入"的反向。
+    [curtain fadeIconOutIn:kLCOSCurtainIconFadeOut delay:kLCOSCurtainIconFadeOutDelay];
+    [self beginDesktopHandoffVisuals];
     LCOSLaunchStepClear();
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"LCOS Launch: curtain up base=%@ icon=%d %@",
@@ -622,8 +636,26 @@ static const CFTimeInterval kLCOSCurtainIconFade = 1.0 / 30.0;
     return YES;
 }
 
-// 把卡交给壳：按屏幕上那一帧定格，再返回它已经走到的进度。
-// 壳的显示链接拿到同一个进度，从这一刻起逐帧接管，一帧都不会错位。
+// 桌面页收缩（1.0 → 0.93）+ 整页失焦：打开应用这一侧**只由这里发出**，并且和"卡起播"
+// 同一帧。回桌面（LCOSShellController+Edge.m -finishTransitionHome:）用的是同一条
+// 0.24 秒曲线、方向相反。以前这里是缩放 0.29 秒、模糊 0.10 秒：模糊先到位，
+// 真机上看到的就是"背景直接模糊、没有边缩放边模糊"。
+// 只有第一次调用生效：接管（热启动常见）和起播谁先到都行，后面那个不再重发。
++ (void)beginDesktopHandoffVisuals {
+    if (LCOSDesktopHandoffStarted) return;
+    LCOSDesktopHandoffStarted = YES;
+    [[LCOSCore sharedInstance] setDesktopPageScale:LCOSDesktopPageScale animated:YES duration:kLCOSCurtainDuration];
+    [[LCOSCore sharedInstance] setDesktopBackdropBlurProgress:1.0 animated:YES duration:kLCOSCurtainDuration];
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Launch: desktop handoff scale=%.2f blur=1 duration=%.2fs",
+        LCOSDesktopPageScale, kLCOSCurtainDuration]];
+}
+
+// 把卡交给壳。进度只按**起播时刻到现在**算：CA 关键帧用的就是这条 1-(1-t)^3，
+// 读回来的呈现值和算出来的值本来就该一样；而呈现层在"这一帧还没提交过"时（热启动
+// 接管得比宿主首次提交还早）会报模型层终态（progress≈1）。
+// v1.0.174–178 用的是"presented 判据 + 摆回图标位重播"，那两条都是第二套时间轴：
+// 冷启动的卡先露一帧、再被硬拉回起点重播，真机上就是"变形图标直接闪现"。
 + (nullable LCOSLaunchCurtain *)takeLaunchCurtainWithProgress:(nullable CGFloat *)outProgress {
     LCOSLaunchCurtainDriver *driver = [LCOSLaunchCurtainDriver sharedDriver];
     LCOSLaunchCurtain *curtain = driver.curtain;
@@ -632,41 +664,22 @@ static const CFTimeInterval kLCOSCurtainIconFade = 1.0 / 30.0;
         return nil;
     }
     CFTimeInterval elapsed = driver.startedAt > 0 ? CACurrentMediaTime() - driver.startedAt : 0;
-    // 卡建好但还没起播（按压反馈那 70ms 里就被接管了）：它不是"没上过屏"，而是
-    // 一张摆在图标位、alpha=0 的卡，直接交给壳从 0 开始播。
+    CGFloat t = MIN(1.0, MAX(0.0, elapsed / kLCOSCurtainDuration));
+    CGFloat progress = MAX(0.0, MIN(0.999, 1.0 - pow(1.0 - t, 3.0)));
+    CGFloat span = 1.0 - driver.fromScale;
+    CGFloat scale = driver.fromScale + span * progress;
+    CGPoint center = CGPointMake(driver.fromCenter.x + (driver.toCenter.x - driver.fromCenter.x) * progress,
+                                 driver.fromCenter.y + (driver.toCenter.y - driver.fromCenter.y) * progress);
+    // 先撤 CA 关键帧（不然它会盖住壳的逐帧写入），再把算出来的这一帧写回去。
+    [curtain stopScaleAnimation];
+    [curtain applyScale:scale center:center];
     curtain.alpha = 1.0;
-    CGFloat fromScale = driver.fromScale;
-    // 卡有没有真的上过屏：热启动整条链（点击 → 启动请求 → 宿主回调 → presentTask）
-    // 在同一个 runloop 里跑完，卡一帧都没提交过。这时 presentationLayer 是 nil，
-    // -stopScaleAnimationFreezingCenter: 会退回模型层读到终态（transform=1.0、
-    // center=终点）——进度直接变成 0.999，壳一帧收尾，屏幕上就没有缩放。
-    BOOL presented = (driver.startedAt > 0) && (curtain.layer.presentationLayer != nil) && elapsed >= 0.05;
-    if (presented) {
-        CGPoint center = driver.toCenter;
-        CGFloat scale = 1.0;
-        [curtain stopScaleAnimationFreezingCenter:&center scale:&scale];
-        CGFloat span = 1.0 - fromScale;
-        CGFloat progress = span > 0.001 ? (scale - fromScale) / span : 1.0;
-        progress = MAX(0.0, MIN(0.999, progress));
-        // 矛盾值：0.29 秒的 easing 不可能在 0.2 秒内走到 99.9%，而且模型层就是终态。
-        // 读回这种值的唯一解释是"呈现层还是在报模型值"，和没上过屏是同一件事。
-        if (progress < 0.99 || elapsed >= 0.20) {
-            [driver stop];
-            if (outProgress) *outProgress = progress;
-            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                @"LCOS Launch: curtain adopted presented=1 progress=%.3f scale=%.3f center=%@ elapsed=%.0fms",
-                progress, scale, NSStringFromCGPoint(center), elapsed * 1000.0]];
-            return curtain;
-        }
-    }
-    // 没上过屏（或读回的是模型终态）：把卡摆回图标位、返回进度 0，
-    // 让壳从第一帧开始把 0.29 秒完整播一遍。
-    [curtain resetScaleAnimationToCenter:driver.fromCenter scale:fromScale];
+    BOOL started = driver.startedAt > 0;
     [driver stop];
-    if (outProgress) *outProgress = 0;
+    if (outProgress) *outProgress = progress;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launch: curtain adopted presented=%d progress=0.000 elapsed=%.0fms (replay from icon)",
-        presented ? 1 : 0, elapsed * 1000.0]];
+        @"LCOS Launch: curtain adopted started=%d progress=%.3f scale=%.3f elapsed=%.0fms",
+        started ? 1 : 0, progress, scale, elapsed * 1000.0]];
     return curtain;
 }
 
@@ -675,6 +688,8 @@ static const CFTimeInterval kLCOSCurtainIconFade = 1.0 / 30.0;
     LCOSLaunchCurtain *curtain = driver.curtain;
     [driver stop];
     [curtain removeFromSuperview];
+    // 这一次启动的桌面页收缩到此作废：下一次点击重新发一次。
+    LCOSDesktopHandoffStarted = NO;
 }
 
 @end

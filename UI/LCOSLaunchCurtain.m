@@ -3,13 +3,13 @@
 //  LCOS
 //
 //  卡片本体。几何见头文件：固定比例 440×956、固定圆角 62、只做等比缩放。
-//  这里只有三组东西：
+//  这里只有四组东西：
 //   1. 起播用的 CA 关键帧（transform.scale + position），主线程被宿主建窗占住
 //      时也照走；
-//   2. 卡内两样东西：卡底 = 图标主色（16×16 降采样取一次），卡内正中 = 正方形
-//      图标（宽 = 卡宽、圆角按桌面图标比例遮罩、全程不拉伸）；
-//   3. 图标的进出：整段留着，客应用首帧到了跟卡一起淡掉；回桌面淡入、缩到图标位
-//      时正好叠在桌面图标上。
+//   2. 卡底：图标主色（16×16 降采样取一次）或应用启动图，v1.0.179 起**淡入**；
+//   3. 卡内正中 = 正方形图标（宽 = 卡宽、圆角按桌面图标比例遮罩、全程不拉伸），
+//      图标里带一层按压反馈（30% 黑），把桌面上正在变暗的图标接过来再回亮；
+//   4. 图标的进出：起播 0.10 秒后淡出、回桌面落地前 0.09 秒淡入。
 //
 
 #import "LCOSLaunchCurtain.h"
@@ -37,6 +37,10 @@ static NSString *const LCOSCurtainIconFadeKey = @"lcos.curtain.icon.fade";
 static const size_t kLCOSCurtainTintSide = 16;
 // 桌面图标 68.5 宽、圆角 20 → 0.292。拿不到布局值时用它兜底。
 static const CGFloat kLCOSCurtainIconCornerFallback = 0.292;
+// 按压反馈：和 UI/LCOSAppIconView.m 的 kLCOSIconPressAlpha 是同一个值——
+// 起播第一帧卡里的图标必须和桌面上那颗正在变暗的图标**完全一致**，
+// 差一点就是"卡一出现图标变亮了一下"。
+static const CGFloat kLCOSCurtainIconPressAlpha = 0.30;
 
 static NSMapTable *LCOSCurtainTintCache(void) {
     static NSMapTable *cache = nil;
@@ -50,7 +54,7 @@ static NSMapTable *LCOSCurtainTintCache(void) {
 
 // 图标主色：把图标画进 16×16 的 RGBA 缓冲（栈上 1KB），取不透明像素的平均色。
 // 只在主线程、只对点击的那一个图标算一次，结果按 UIImage 缓存。
-// 任何一步拿不到东西就返回 nil —— 卡底退回黑/深色，卡片照常工作，绝不在这里赌。
+// 任何一步拿不到东西就返回 nil —— 卡底退回黑色，卡片照常工作，绝不在这里赌。
 static UIColor *LCOSCurtainTintColor(UIImage *icon) {
     if (!icon || !icon.CGImage) return nil;
     @synchronized(LCOSCurtainTintCache()) {
@@ -112,9 +116,14 @@ static CGFloat LCOSCurtainIconCornerRatio(void) {
 }
 
 @interface LCOSLaunchCurtain ()
-@property (nonatomic, strong, nullable) UIImageView *baseView;
+/// 卡底：冷启动的图标主色 / 启动图容器；热启动没有。起播时整层淡入。
+@property (nonatomic, strong, nullable) UIView *baseView;
+/// 卡底里的启动图（晚到时补进来，跟着 baseView 的 alpha 走）。
+@property (nonatomic, strong, nullable) UIImageView *baseImageView;
 /// 卡内的正方形图标：宽 = 卡宽、上下居中、圆角按桌面比例遮罩，全程不拉伸。
 @property (nonatomic, strong, nullable) UIImageView *iconView;
+/// 图标里的按压反馈层（30% 黑）。点击那一刻它在、起播后 0.10 秒内回亮。
+@property (nonatomic, strong, nullable) UIView *pressView;
 @property (nonatomic, assign) BOOL opaqueBase;
 /// 判据日志用：fill=#RRGGBB src=WxH（取不到主色时 fill=none）。
 @property (nonatomic, copy) NSString *iconDiagnostics;
@@ -135,21 +144,31 @@ static CGFloat LCOSCurtainIconCornerRatio(void) {
     // 常驻圆角：整段缩放一个像素都不改它，屏幕上看到的是 62 × scale。
     curtain.layer.cornerRadius = LCOSDisplayCornerRadius();
     curtain.opaqueBase = opaqueBase;
-    // 冷启动没有启动图时就是一块黑卡（和实时后台卡片的深色底同一观感）；
-    // 热启动是透明卡，底下露出来的就是应用的活画面。
-    curtain.backgroundColor = opaqueBase ? UIColor.blackColor : UIColor.clearColor;
-    if (baseImage) {
-        UIImageView *base = [[UIImageView alloc] initWithImage:baseImage];
-        base.contentMode = UIViewContentModeScaleAspectFill;
-        base.clipsToBounds = YES;
+    // 卡自己永远透明：底是 baseView 一层，只有它能被淡入淡出。
+    // 以前底色写在这张卡上（backgroundColor = 黑/主色），"淡入"就无从做起——
+    // 第一帧就是一块实心色块。
+    curtain.backgroundColor = UIColor.clearColor;
+    // 图标主色：冷启动就是卡底；热启动只写进判据日志（卡底是应用的活画面）。
+    UIColor *tint = LCOSCurtainTintColor(icon);
+    if (opaqueBase) {
+        UIView *base = [[UIView alloc] initWithFrame:CGRectZero];
         base.userInteractionEnabled = NO;
+        // 冷启动没有启动图时就是一块主色底（取不到主色退回黑色，和实时后台卡片的
+        // 深色底同一观感）；热启动没有这一层，露出来的就是应用的活画面。
+        base.backgroundColor = tint ?: UIColor.blackColor;
         [curtain addSubview:base];
         curtain.baseView = base;
+        if (baseImage) {
+            UIImageView *image = [[UIImageView alloc] initWithImage:baseImage];
+            image.contentMode = UIViewContentModeScaleAspectFill;
+            image.clipsToBounds = YES;
+            image.userInteractionEnabled = NO;
+            image.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+            [base addSubview:image];
+            curtain.baseImageView = image;
+        }
     }
     if (icon) {
-        // 卡底 = 图标主色（冷启动）。热启动保持透明：底下就是应用活画面。
-        UIColor *tint = LCOSCurtainTintColor(icon);
-        if (opaqueBase && tint) curtain.backgroundColor = tint;
         // 卡内图标：正方形、宽度 = 卡宽、上下居中、圆角按桌面比例遮罩。全程不拉伸。
         UIImageView *iconView = [[UIImageView alloc] initWithImage:icon];
         // 正方形框 + aspectFill：方图正好铺满，万一不是方图也只裁不拉。
@@ -159,6 +178,13 @@ static CGFloat LCOSCurtainIconCornerRatio(void) {
         iconView.layer.cornerCurve = kCACornerCurveContinuous;
         [curtain addSubview:iconView];
         curtain.iconView = iconView;
+        // 按压反馈放在图标里面：它跟着图标一起淡出、一起被圆角裁。
+        UIView *press = [[UIView alloc] initWithFrame:CGRectZero];
+        press.backgroundColor = UIColor.blackColor;
+        press.alpha = 0.0;
+        press.userInteractionEnabled = NO;
+        [iconView addSubview:press];
+        curtain.pressView = press;
         CGFloat red = 0, green = 0, blue = 0, alpha = 0;
         CGSize sourceSize = icon.size;
         if (tint && [tint getRed:&red green:&green blue:&blue alpha:&alpha]) {
@@ -177,13 +203,10 @@ static CGFloat LCOSCurtainIconCornerRatio(void) {
     return curtain;
 }
 
-- (BOOL)hasBaseImage {
-    return self.baseView != nil;
-}
-
 - (void)layoutSubviews {
     [super layoutSubviews];
     self.baseView.frame = self.bounds;
+    self.baseImageView.frame = self.baseView.bounds;
     CGSize size = self.bounds.size;
     if (size.width < 1.0 || size.height < 1.0) return;
     UIImageView *iconView = self.iconView;
@@ -193,29 +216,63 @@ static CGFloat LCOSCurtainIconCornerRatio(void) {
         CGFloat side = size.width;
         iconView.frame = CGRectMake(0.0, (size.height - side) / 2.0, side, side);
         iconView.layer.cornerRadius = side * LCOSCurtainIconCornerRatio();
+        // 按压层铺满图标：它被图标的圆角裁，和桌面上那颗图标的 highlightView 一样。
+        self.pressView.frame = iconView.bounds;
     }
 }
 
-#pragma mark - 底层内容
+#pragma mark - 点击反馈与卡底
+
+- (void)prepareForTapReveal {
+    // 卡底第一帧不可见：屏幕上这一刻只有图标，和桌面一模一样。
+    self.baseView.alpha = 0.0;
+    // 桌面那颗图标正在变暗，卡里的图标从同一个暗度接过来。
+    self.pressView.alpha = kLCOSCurtainIconPressAlpha;
+}
+
+- (void)fadeBaseIn:(CFTimeInterval)duration {
+    UIView *base = self.baseView;
+    if (!base) return;
+    CGFloat target = 1.0;
+    if (duration <= 0.001) {
+        base.alpha = target;
+        return;
+    }
+    [UIView animateWithDuration:duration delay:0
+                        options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState
+                     animations:^{ base.alpha = target; }
+                     completion:nil];
+}
+
+- (void)recoverIconPressAfter:(CFTimeInterval)delay duration:(CFTimeInterval)duration {
+    UIView *press = self.pressView;
+    if (!press) return;
+    [UIView animateWithDuration:MAX(0.01, duration) delay:MAX(0.0, delay)
+                        options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState
+                     animations:^{ press.alpha = 0.0; }
+                     completion:nil];
+}
 
 - (void)setBaseImage:(nullable UIImage *)image {
-    if (!self.opaqueBase) return;
+    if (!self.opaqueBase) return;   // 热启动没有卡底：启动图不在这条路上
     if (!image) return;
-    if (!self.baseView) {
-        UIImageView *base = [[UIImageView alloc] initWithImage:image];
-        base.contentMode = UIViewContentModeScaleAspectFill;
-        base.clipsToBounds = YES;
-        base.userInteractionEnabled = NO;
-        // 补进来的启动图必须在图标下面。
-        if (self.iconView) [self insertSubview:base belowSubview:self.iconView];
-        else [self addSubview:base];
-        self.baseView = base;
-    } else {
-        self.baseView.image = image;
+    UIView *base = self.baseView;
+    if (!base) return;
+    UIImageView *existing = self.baseImageView;
+    if (existing) {
+        existing.image = image;
+        return;
     }
-    self.baseView.frame = self.bounds;
-    // 启动图到了才开始淡出图标：这样"有启动图的冷启动"从头到尾看不到一个黑帧。
-    [self fadeIconOutIn:1.0 / 30.0];
+    // 启动图晚到：补进卡底里，alpha 跟着容器走（容器可能正在淡入），不掉一帧。
+    // 图标不在这里淡——起播那一刻已经按同一条时间轴淡掉了（见 -kickoffLaunchVisuals…）。
+    UIImageView *view = [[UIImageView alloc] initWithImage:image];
+    view.contentMode = UIViewContentModeScaleAspectFill;
+    view.clipsToBounds = YES;
+    view.userInteractionEnabled = NO;
+    view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    view.frame = base.bounds;
+    [base addSubview:view];
+    self.baseImageView = view;
 }
 
 #pragma mark - 逐帧
@@ -226,12 +283,6 @@ static CGFloat LCOSCurtainIconCornerRatio(void) {
     self.layer.transform = CATransform3DMakeScale(MAX(0.01, scale), MAX(0.01, scale), 1.0);
     self.center = center;
     [CATransaction commit];
-}
-
-- (void)resetScaleAnimationToCenter:(CGPoint)center scale:(CGFloat)scale {
-    [self.layer removeAnimationForKey:LCOSCurtainTransformKey];
-    [self.layer removeAnimationForKey:LCOSCurtainPositionKey];
-    [self applyScale:scale center:center];
 }
 
 - (void)setIconAlpha:(CGFloat)alpha {
@@ -294,7 +345,15 @@ static CGFloat LCOSCurtainIconCornerRatio(void) {
     [CATransaction commit];
 }
 
-- (void)fadeIconOutIn:(CFTimeInterval)duration {
+- (void)stopScaleAnimation {
+    // 只撤动画、不碰几何：接管方按 elapsed 自己算出的进度会把同一帧的值写回来，
+    // 中间不提交任何帧。以前这里还会"按呈现层定格 / 摆回图标位"，那两条都是
+    // 第二套时间轴，热启动那下"跳一下"就是它们。
+    [self.layer removeAnimationForKey:LCOSCurtainTransformKey];
+    [self.layer removeAnimationForKey:LCOSCurtainPositionKey];
+}
+
+- (void)fadeIconOutIn:(CFTimeInterval)duration delay:(CFTimeInterval)delay {
     if (!self.iconView) return;
     if (self.iconFadeStarted) return;
     self.iconFadeStarted = YES;
@@ -306,24 +365,12 @@ static CGFloat LCOSCurtainIconCornerRatio(void) {
     // 线性：第一帧就走、第二帧正好一半。EaseIn 会让图标在大半个屏幕时还亮着，
     // 真机上就是"图标都放到半屏了才看到卡"。
     fade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear];
-    fade.fillMode = kCAFillModeForwards;
+    // 有 delay 时必须 Both：不然 delay 那几帧会按模型值（0）显示，图标先灭再淡。
+    fade.fillMode = kCAFillModeBoth;
     fade.removedOnCompletion = NO;
+    if (delay > 0.001) fade.beginTime = CACurrentMediaTime() + delay;
     layer.opacity = 0.0f;
     [layer addAnimation:fade forKey:LCOSCurtainIconFadeKey];
-}
-
-- (void)stopScaleAnimationFreezingCenter:(CGPoint *)outCenter scale:(CGFloat *)outScale {
-    CALayer *presentation = self.layer.presentationLayer ?: self.layer;
-    CATransform3D transform = presentation.transform;
-    // 等比缩放：m11 / m22 都是同一个 scale（没有旋转）。
-    CGFloat scale = sqrt(transform.m11 * transform.m11 + transform.m12 * transform.m12);
-    CGPoint center = presentation.position;
-    [self.layer removeAnimationForKey:LCOSCurtainTransformKey];
-    [self.layer removeAnimationForKey:LCOSCurtainPositionKey];
-    // 停动画后模型层会立刻回到终态，所以同一个 runloop 里马上写回眼前这一帧。
-    [self applyScale:scale center:center];
-    if (outCenter) *outCenter = center;
-    if (outScale) *outScale = scale;
 }
 
 @end

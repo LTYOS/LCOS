@@ -195,7 +195,7 @@
     BOOL iconZoom = appearing && self.fromLCOS && iconScale >= 0.05 && iconScale <= 0.6;
     coordinator.appearanceZoomActive = iconZoom;
     // 起播前把结构式全屏落定一次（含强制布局）：宿主那个 44pt 窗口条、content 的
-    // transform 都在这一刻定型。之后 0.29 秒里不许任何人再动应用的约束与几何——
+    // transform 都在这一刻定型。之后 0.24 秒里不许任何人再动应用的约束与几何——
     // 动画期间的结构写入会让内容在"窗口条那套"和"全屏那套"之间来回重排，
     // 真机上看到的就是上下边被拉伸、全屏后又调一次（v1.0.160 的"两次缩放"）。
     if (appearing) {
@@ -203,7 +203,7 @@
         BOOL presettled = [coordinator reassertFullscreenForTaskView:task];
         [coordinator normalizeFullscreenGeometryForTaskView:task];
         // 客进程的布局尺寸与安全区也在这里一次写死：宿主在窗口条显隐时会把它们
-        // 从"912 高 / 顶部 0"改成"956 高 / 顶部 62"，那次改写落在 0.29 秒里就是
+        // 从"912 高 / 顶部 0"改成"956 高 / 顶部 62"，那次改写落在 0.24 秒里就是
         // "应用上下边被重新调整"。动画期间的所有 settings 写入都会被挡掉。
         [coordinator settleSceneSettingsForTaskView:task];
         coordinator.appearanceZoomActive = iconZoom;
@@ -283,7 +283,7 @@
     // 的块：条件恒成立，等于在桌面动画快收尾时把动画取消、直接拍成那一档，
     // 冷启动把起播推后时就是"桌面页噗一下掉下去"。已删除。
     if (appearing) {
-        // 绝对兜底：正常出场 0.29 秒结束；真正起播后还有第一帧挂的 watchdog（1.2 秒）。
+        // 绝对兜底：正常出场 0.24 秒结束；真正起播后还有第一帧挂的 watchdog（1.2 秒）。
         // 这里只防"永远卡住"——冷启动把主线程占住时，绝不能按固定时间砍掉动画，
         // 但也不能让任务永久停在不可交互状态。
         __weak UIView *weakAnimated = task;
@@ -307,7 +307,7 @@
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: task active", self.name]];
     // 交付确认：LCOS 只写过 task 自己，父链（宿主的多任务容器）从没人验证过。
     // 读一次真实视图状态，不对就修，并留下判据日志。出场这条路推到动画结束之后
-    // （0.40 秒）：让它和 prepareAppIndex 都别压在 0.29 秒的缩放里。
+    // （0.40 秒）：让它和 prepareAppIndex 都别压在 0.24 秒的缩放里。
     __weak UIView *weakTask = task;
     CFTimeInterval verifyDelay = appearing ? 0.40 : 0.15;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(verifyDelay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -450,7 +450,7 @@
     self.appearanceCurtainTask = task;
     self.appearanceCurtainShownAt = CACurrentMediaTime();
     self.appearanceCurtainRevealed = NO;
-    [curtain fadeIconOutIn:1.0 / 30.0];
+    [curtain fadeIconOutIn:1.0 / 30.0 delay:0];
     // 卡和任务在同一帧摆同一个 scale / center，第一帧就重合。
     [curtain applyScale:MAX(0.02, task.transform.a)
                  center:[task.superview convertPoint:task.center toView:overlay]];
@@ -556,7 +556,7 @@
 }
 
 - (void)pollAppearanceFirstFrameForTask:(UIView *)task deadline:(CFTimeInterval)deadline polls:(NSUInteger)polls {
-    // 收尾（0.29 秒）会把 appearanceTask 置空，但占位卡可能还在等真画面：
+    // 收尾（0.24 秒）会把 appearanceTask 置空，但占位卡可能还在等真画面：
     // 只看"这段动画已经结束"就把轮询停掉，占位卡会永远盖在应用上。
     if (self.appearanceTask != task && !self.appearanceCurtainView) return;
     CFTimeInterval now = CACurrentMediaTime();
@@ -620,18 +620,10 @@
                               scale:0.92];
         self.appearanceFastFallback = YES;
     }
-    // 热启动重播：卡在接管时被摆回图标位（presented=0），可桌面页的缩放/模糊是从
-    // "点击那一刻"起播的，已经带上了主线程被宿主建窗占住的那 48–72ms。第一帧提交时
-    // 桌面页会直接跳到半路，卡却从 0 开始——真机上那下"跳一下/不流畅"就是它。
-    // 这里把桌面页这两段也拉回起点，和卡在同一帧重新起播。
-    if (self.fromLCOS && !self.appearanceFastFallback && self.appearanceSeedEased < 0.001) {
-        [[LCOSCore sharedInstance] setDesktopPageScale:1.0 animated:NO duration:0];
-        [[LCOSCore sharedInstance] setDesktopPageScale:LCOSDesktopPageScale animated:YES duration:0.29];
-        [[LCOSCore sharedInstance] setDesktopBackdropBlurProgress:0 animated:NO duration:0];
-        [[LCOSCore sharedInstance] setDesktopBackdropBlurProgress:1.0 animated:YES duration:0.10];
-        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"%@: appearance replay restarts desktop scale (tap card never presented)", self.name]];
-    }
+    // 桌面页的收缩/失焦只由 LCOSLaunchCoordinator 发出一次（和卡起播同一帧）。
+    // 这里不再重发：以前那一段"拉回 1.0 再重播 0.93"是第二套时间轴，卡接管得早时
+    // 桌面页会被重置两次，真机上就是起播那下"跳一下"。
+    if (self.fromLCOS) [LCOSLaunchCoordinator beginDesktopHandoffVisuals];
     // 桌面留在任务层之下（结构式层级，alpha 仍是 1）：出场整段要能看见桌面页
     // 跟着 1.0→0.93 缩小，才有"从图标位置长出来"的参照。
     [[LCOSCore sharedInstance] hideLauncherForLaunchHandoff];
@@ -650,7 +642,7 @@
 }
 
 // 只负责开显示链接：起播态已经在 -poseAppearanceForTask: 里摆好。
-// 为什么不用 UIView 动画块：协调器、宿主的最大化布局、卡片收尾都会在 0.29 秒内
+// 为什么不用 UIView 动画块：协调器、宿主的最大化布局、卡片收尾都会在 0.24 秒内
 // 写同一个视图的 frame/transform，UIView 那条路一旦被打断就停在最后一帧，用户看到的是
 // "没有缩放，应用直接出现"。这里每帧自己写一遍目标值，谁都顶不掉。
 - (void)startAppearanceLinkForTask:(UIView *)task contentReady:(BOOL)contentReady {
@@ -691,7 +683,9 @@
         return;
     }
     self.appearanceDetachedCount = 0;
-    static const CFTimeInterval kDuration = 0.29;
+    // 和 LCOSLaunchCoordinator 的 kLCOSCurtainDuration 必须一致：卡和应用窗口是同一段
+    // 0.24 秒 ease-out，差 50ms 就是热启动时应用比卡慢半拍。
+    static const CFTimeInterval kDuration = 0.24;
     // 等不到首帧的兜底：0.18 秒淡入，不再从图标位置放大一张白纸。
     static const CFTimeInterval kFastDuration = 0.18;
     // 正常一帧 16.7ms；超过 100ms 就按"主线程被占住"处理，记一条判据日志。
@@ -714,13 +708,6 @@
         }
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
             @"%@: appearance first tick", self.name]];
-        // 热启动的图标在第一帧才开始淡：点击 → 接管在同一个 runloop 里跑完，
-        // 在 -kickoffLaunchVisualsForModel: 里淡的话，卡真正上屏时图标早没了
-        // （v1.0.174 热启动"图标变形淡出"整段看不到就是这么来的）。
-        LCOSLaunchCurtain *seededCurtain = self.appearanceCurtainView;
-        if (seededCurtain && !seededCurtain.opaqueBase) {
-            [seededCurtain fadeIconOutIn:1.0 / 30.0];
-        }
         [self armAppearanceWatchdogForTask:task];
     } else {
         CFTimeInterval gap = now - self.appearanceLastTick;
@@ -738,11 +725,11 @@
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
                 @"%@: appearance hitch %.3fs (timeline held)", self.name, gap]];
         }
-        // 桌面页的 0.93 只由点击那一刻起播（LCOSLauncherView 的 tap 回调）。
-        // 以前这里第二帧还会"补一次"，等于把同一条 0.29 秒曲线重起一段——
-        // BeginFromCurrentState 只是把跳变小，真机上就是热启动那下"很小的跳动"。
+        // 桌面页的 0.93 只由 LCOSLaunchCoordinator 发一次（和卡起播同一帧），
+        // 这里绝不补第二段：BeginFromCurrentState 只是把跳变小，真机上就是热启动
+        // 那下很小的跳动。
     }
-    // 等不到首帧的兜底走短版：它只是"应用淡入"，不需要 0.29 秒的放大行程。
+    // 等不到首帧的兜底走短版：它只是"应用淡入"，不需要 0.24 秒的放大行程。
     CFTimeInterval duration = self.appearanceFastFallback ? kFastDuration : kDuration;
     CGFloat t = (CGFloat)(self.appearanceElapsed / duration);
     if (t < 0) t = 0;
@@ -750,9 +737,9 @@
     // ease out：起步快、落位慢，和 iOS 的图标放大一致。
     CGFloat e = 1.0 - pow(1.0 - t, 3.0);
     if (e < self.appearanceLastEased) e = self.appearanceLastEased;
-    // 单帧步进封顶：60Hz 下 0.29 秒只有 17 帧，缓出曲线起步那几帧一帧要长 0.12
+    // 单帧步进封顶：60Hz 下 0.24 秒只有 14 帧，缓出曲线起步那几帧一帧要长 0.12
     // 倍，眼睛读成"台阶"。压到每帧 0.055 后，60Hz 会自动多走几帧（≈0.33 秒），
-    // 120Hz 下这段封顶够不着，仍然是 0.29 秒——两种刷新率都顺。
+    // 120Hz 下这段封顶够不着，仍然是 0.24 秒——两种刷新率都顺。
     if (!self.appearanceFastFallback && e - self.appearanceLastEased > 0.055) {
         e = self.appearanceLastEased + 0.055;
     }

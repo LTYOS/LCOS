@@ -8,9 +8,11 @@
 #import "LCOSLogManager.h"
 #import "LCOSLayout.h"
 
-// 按下 50ms 压到 18% 黑，松开 70ms 恢复。启动由调用方在这之后才起播，
-// 所以看到的是"图标暗一下、亮回来，然后才动"。
-static const CGFloat kLCOSIconPressAlpha = 0.18;
+// 按下 60ms 压到 30% 黑，松开 60ms 恢复。v1.0.179 起起播不再等这段（点击那一刻
+// 就起播），暗度由卡里的图标接过去再回亮——这里必须和 LCOSLaunchCurtain 的
+// kLCOSCurtainIconPressAlpha 一致，否则卡上屏时图标会"变亮一下"。
+// 没建出卡的那条路（没有窗口、没有容器 UUID）仍然靠这里给出反馈。
+static const CGFloat kLCOSIconPressAlpha = 0.30;
 
 @interface LCOSAppIconView ()
 
@@ -78,7 +80,7 @@ static const CGFloat kLCOSIconPressAlpha = 0.18;
 
 - (void)updatePressHighlight:(BOOL)pressed {
     if (!self.highlightView) return;
-    [UIView animateWithDuration:pressed ? 0.05 : 0.07
+    [UIView animateWithDuration:pressed ? 0.06 : 0.06
                           delay:0
                         options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState
                      animations:^{
