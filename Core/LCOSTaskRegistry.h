@@ -18,8 +18,11 @@
 - (NSArray<UIView *> *)runningTasksFromLCOS:(BOOL)fromLCOS;
 /// 最近使用顺序（最老在前，当前应用在最后）。后台卡片只认这个顺序。
 - (NSArray<UIView *> *)tasksByRecencyFromLCOS:(BOOL)fromLCOS;
-/// 任务对应的应用模型（名称、图标）。按 dataUUID 反查，进程内缓存。
+/// 任务对应的应用模型（名称、图标）。先认任务记录里存的那一个，再退回
+/// 待启动请求/后台索引；查到就写回记录，之后不再依赖索引。
 - (LCOSAppModel *)appModelForTask:(UIView *)view;
+/// 打开应用时把模型挂到任务记录上（出场/回桌面都要用它取图标与名称）。
+- (void)attachAppModel:(LCOSAppModel *)model toTask:(UIView *)view;
 /// 建一次 uuid -> 应用模型 的索引（主线程，只建一次）。
 - (void)prepareAppIndex;
 - (UIView *)activeTaskFromLCOS:(BOOL)fromLCOS;
