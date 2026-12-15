@@ -59,7 +59,8 @@ static CGFloat LCOSCurtainIconCornerRatio(void) {
 @property (nonatomic, strong, nullable) UIImageView *baseImageView;
 /// 卡内的正方形图标：宽 = 卡宽、上下居中、圆角按桌面比例遮罩，全程不拉伸。
 @property (nonatomic, strong, nullable) UIImageView *iconView;
-/// 图标里的按压反馈层（30% 黑）。点击那一刻它在、起播后 0.10 秒内回亮。
+/// 图标里的按压反馈层（30% 黑）。点击那一刻它在；起播就回亮（0.06 秒），
+/// 和桌面那颗图标同步，不留停顿。
 @property (nonatomic, strong, nullable) UIView *pressView;
 @property (nonatomic, assign) BOOL opaqueBase;
 /// 图标淡出只允许开始一次：兜底卡和点击卡可能在同一次启动里都调到这里，
