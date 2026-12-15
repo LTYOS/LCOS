@@ -7,16 +7,18 @@
 //   1. 起播用的 CA 关键帧（transform.scale + position），主线程被宿主建窗占住
 //      时也照走；
 //   2. 卡底：**纯黑**（v1.0.180 起不再用图标主色）；应用有启动图时，启动图晚到就
-//      补进黑底把它换掉。卡底整层仍然"从透明 0.12 秒淡入"；
+//      补进黑底把它换掉。卡底"从透明淡入"，到卡片长成后台焦点卡那么大时不透明
+//      （≈0.066 秒，由 LCOSLaunchCoordinator 给出时长）；
 //   3. 卡内正中 = 正方形图标（宽 = 卡宽、圆角按桌面图标比例遮罩、全程不拉伸），
 //      图标里带一层按压反馈（30% 黑），把桌面上正在变暗的图标接过来；
-//   4. 图标的进出：起播 0.02 秒后淡出、0.09 秒走完（回桌面落地前 0.13 秒淡入、
+//   4. 图标的进出：起播 0.02 秒后淡出、0.04 秒走完（回桌面落地前 0.13 秒淡入、
 //      0.09 秒走完的反向）。
 //
 
 #import "LCOSLaunchCurtain.h"
 #import "LCOSAppearanceBridge.h"
 #import "LCOSLayout.h"
+#import "LCOSLogManager.h"
 
 static NSString *const LCOSCurtainTransformKey = @"lcos.curtain.transform";
 static NSString *const LCOSCurtainPositionKey = @"lcos.curtain.position";
@@ -52,7 +54,11 @@ static CGFloat LCOSCurtainIconCornerRatio(void) {
     return ratio;
 }
 
-@interface LCOSLaunchCurtain ()
+@interface LCOSLaunchCurtain () <CAAnimationDelegate>
+/// 起播时刻（CA 关键帧挂上去的那一刻），用来量"第一帧真的提交了"有多晚。
+@property (nonatomic, assign) CFTimeInterval scaleStartTime;
+/// 第一帧只记一次。
+@property (nonatomic, assign) BOOL firstFrameLogged;
 /// 卡底：冷启动的黑卡 / 启动图容器；热启动没有。起播时整层淡入。
 @property (nonatomic, strong, nullable) UIView *baseView;
 /// 卡底里的启动图（晚到时补进来，跟着 baseView 的 alpha 走）。
@@ -258,13 +264,28 @@ static CGFloat LCOSCurtainIconCornerRatio(void) {
         return animation;
     };
     // 必须同一个事务提交：宿主开窗那段同步代码就在下一行开始，晚一帧卡片就定住一下。
+    self.scaleStartTime = CACurrentMediaTime();
+    CAKeyframeAnimation *transformAnimation = keyframe(@"transform", scales);
+    transformAnimation.delegate = self;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     self.layer.transform = CATransform3DMakeScale(1.0, 1.0, 1.0);
     self.center = toCenter;
-    [self.layer addAnimation:keyframe(@"transform", scales) forKey:LCOSCurtainTransformKey];
+    [self.layer addAnimation:transformAnimation forKey:LCOSCurtainTransformKey];
     [self.layer addAnimation:keyframe(@"position", positions) forKey:LCOSCurtainPositionKey];
     [CATransaction commit];
+}
+
+// 判据：动画真正开始（= 这一帧真的提交出去了）距离点击多少毫秒。
+// v1.0.180 上这个值会是 140–170ms——那说明卡片在 `[appModel launch]` 阻塞之后才提交，
+// 第一个可见帧已经是 93–97%；v1.0.181 在起播末尾 flush 过，这里应该是个位数。
+- (void)animationDidStart:(CAAnimation *)anim {
+    if (self.firstFrameLogged) return;
+    self.firstFrameLogged = YES;
+    CFTimeInterval delay = self.scaleStartTime > 0
+        ? (CACurrentMediaTime() - self.scaleStartTime) * 1000.0 : -1.0;
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Launch: card animation started at +%.0fms", delay]];
 }
 
 - (void)stopScaleAnimation {
