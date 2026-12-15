@@ -12,12 +12,13 @@
 //  3. 卡里的内容分三层：
 //       - 底：冷启动 → **纯黑卡**；应用有启动图时，启动图晚到就把黑底换成启动图
 //             （换的是图，不是颜色）。热启动 → 没有底，底下就是应用的活画面。
-//             v1.0.179 起底是**淡入**的（0.12 秒）：起播第一帧只有图标，就是桌面
-//             图标本人；卡长大的过程中底色才慢慢填满。这是回桌面"图标淡入"的反向。
+//             v1.0.182 起底的透明度跟着**卡的缩放进度**走（见 LCOSLaunchTimeline）：
+//             图标先走，卡底到 e=0.62（后台焦点卡大小）正好不透明，整段和卡片同一条
+//             CA 曲线，主线程被宿主建窗占住时也不会提前变黑。
 //       - 中：**正方形图标，全程不拉伸**：宽度 = 卡宽、上下居中、圆角按桌面图标的
 //             比例遮罩（68.5 宽 / 圆角 20）。起播第一帧它就是桌面图标本人。
 //       - 顶：图标里的**按压反馈层**（30% 黑）。点击那一刻它把桌面上正在变暗的
-//             图标接过来；v1.0.180 起图标 0.02 秒就开始淡出，这层跟着一起走，
+//             图标接过来；v1.0.182 起图标从起播第一帧就开始淡出（0.03 秒走完），这层跟着一起走，
 //             反馈本体留在桌面上那颗图标上（点下去就暗，抬手前都看得见）。
 //
 //  为什么卡不跟着图标变形：图标变形是"卡里的一张图在拉伸"，卡本身永远是一个
@@ -45,9 +46,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// 必须在卡上屏之前调用（和建卡同一个 runloop），屏幕上不会看到任何中间态。
 - (void)prepareForTapReveal;
 
-/// 起播：卡底淡入。duration 由协调器按"卡片长到后台焦点卡大小"给出（≈0.066 秒），
-/// 之后到全屏只剩纯缩放。
-- (void)fadeBaseIn:(CFTimeInterval)duration;
+/// 起播：卡底按卡的缩放曲线淡入（CA 关键帧，和 transform 同一组 keyTimes）。
+/// 到 e = LCOSLaunchTimelineCardMilestone（后台焦点卡大小）正好不透明，之后不再变。
+- (void)fadeBaseInAlongScaleCurve;
 
 /// 按压反馈的尾巴：delay 之后用 duration 回亮到 0。0 秒 = 立刻回亮。
 - (void)recoverIconPressAfter:(CFTimeInterval)delay duration:(CFTimeInterval)duration;
@@ -62,8 +63,8 @@ NS_ASSUME_NONNULL_BEGIN
                              duration:(CFTimeInterval)duration
                                 steps:(NSInteger)steps;
 
-/// 图标淡出（线性）。delay 之后开始——回桌面是"落地前 0.13 秒开始、0.09 秒淡入"，
-/// 起播就是它的反向："起播 0.02 秒后开始、0.04 秒淡出"（必须在卡底不透明之前消失）。
+/// 图标淡出（线性）。v1.0.182 起没有 delay、0.03 秒走完：图标必须比卡底先消失，
+/// 否则卡变黑的时候图标还亮着，"卡片边缘闪一下"就是它。
 - (void)fadeIconOutIn:(CFTimeInterval)duration delay:(CFTimeInterval)delay;
 
 /// 撤掉 CA 关键帧，只留模型层当前值。逐帧接管前必须调，否则动画会盖住显示链接。
@@ -71,11 +72,6 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// 逐帧接管：写缩放与中心。图标层跟着整张卡一起缩放，不用单独写。
 - (void)applyScale:(CGFloat)scale center:(CGPoint)center;
-
-/// 图标可见度：0 = 只剩底，1 = 完全可见。回桌面淡入用。
-- (void)setIconAlpha:(CGFloat)alpha;
-/// 回桌面：图标在 delay 之后用 duration 淡入（卡缩到图标位那一帧它正好叠在桌面图标上）。
-- (void)revealIconIn:(CFTimeInterval)duration delay:(CFTimeInterval)delay;
 
 @end
 
