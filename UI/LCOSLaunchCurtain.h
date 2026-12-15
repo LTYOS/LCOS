@@ -45,7 +45,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// 必须在卡上屏之前调用（和建卡同一个 runloop），屏幕上不会看到任何中间态。
 - (void)prepareForTapReveal;
 
-/// 起播：卡底淡入（回桌面"图标淡入"的反向）。
+/// 起播：卡底淡入。duration 由协调器按"卡片长到后台焦点卡大小"给出（≈0.066 秒），
+/// 之后到全屏只剩纯缩放。
 - (void)fadeBaseIn:(CFTimeInterval)duration;
 
 /// 按压反馈的尾巴：delay 之后用 duration 回亮到 0。0 秒 = 立刻回亮。
@@ -62,7 +63,7 @@ NS_ASSUME_NONNULL_BEGIN
                                 steps:(NSInteger)steps;
 
 /// 图标淡出（线性）。delay 之后开始——回桌面是"落地前 0.13 秒开始、0.09 秒淡入"，
-/// 起播就是它的反向："起播 0.02 秒后开始、0.09 秒淡出"。
+/// 起播就是它的反向："起播 0.02 秒后开始、0.04 秒淡出"（必须在卡底不透明之前消失）。
 - (void)fadeIconOutIn:(CFTimeInterval)duration delay:(CFTimeInterval)delay;
 
 /// 撤掉 CA 关键帧，只留模型层当前值。逐帧接管前必须调，否则动画会盖住显示链接。
