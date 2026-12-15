@@ -14,8 +14,8 @@
 #import "LCOSAppModel.h"
 #import "LCOSTaskRegistry.h"
 #import "LCOSBackgroundView.h"
+#import "LCOSLauncherView.h"
 #import "LCOSVirtualWindowCoordinator.h"
-#import "LCOSLaunchCurtain.h"
 #import <QuartzCore/QuartzCore.h>
 #import <math.h>
 
@@ -379,11 +379,12 @@ static const CGFloat kLCOSHomeLandingScale = 0.94;
     UIView *backdropHost = self.edgeBackdropHost;
     // 应用回桌面：它在当前页有图标就缩回图标位置，没有就维持原来的中心收缩。
     CGRect homeIcon = CGRectZero;
+    LCOSAppModel *homeModel = nil;
     if (self.fromLCOS && self.activeTask) {
-        LCOSAppModel *model = [self.tasks appModelForTask:self.activeTask];
+        homeModel = [self.tasks appModelForTask:self.activeTask];
         UIView *taskWindow = self.activeTask.window;
-        if (model.bundleIdentifier.length && taskWindow && LCOSCore.sharedInstance.launcherView) {
-            CGRect iconInWindow = [LCOSCore.sharedInstance.launcherView iconFrameForAppModel:model onCurrentPageInView:taskWindow];
+        if (homeModel.bundleIdentifier.length && taskWindow && LCOSCore.sharedInstance.launcherView) {
+            CGRect iconInWindow = [LCOSCore.sharedInstance.launcherView iconFrameForAppModel:homeModel onCurrentPageInView:taskWindow];
             if (!CGRectIsEmpty(iconInWindow)) {
                 homeIcon = [self.activeTask.superview convertRect:iconInWindow fromView:taskWindow];
             }
@@ -398,50 +399,35 @@ static const CGFloat kLCOSHomeLandingScale = 0.94;
         ? 0.0 : finalIcon.size.width / self.activeTask.bounds.size.width;
     BOOL iconShrink = homeIconScale >= 0.05 && homeIconScale <= 0.6;
     if (iconShrink) {
-        LCOSAppModel *homeModel = [self.tasks appModelForTask:self.activeTask];
         CGFloat landingScale = homeIconScale * kLCOSHomeLandingScale;
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"LCOSShell: home shrink icon=%@ scale=%.3f landing=%.3f pageScale=%.3f",
-            NSStringFromCGRect(finalIcon), homeIconScale, landingScale, pageScale]];
-        // 回桌面 = 出场卡反向：同一张卡（同比例、同 62 圆角）等比缩回图标位。
-        // 应用内容淡出、卡里的正方形图标淡入；卡缩到图标位时它正好叠在桌面图标上。
+            @"LCOSShell: home shrink icon=%@ scale=%.3f landing=%.3f pageScale=%.3f model=%d",
+            NSStringFromCGRect(finalIcon), homeIconScale, landingScale, pageScale, homeModel ? 1 : 0]];
+        // 回桌面 = 出场反向：任务视图（应用内容）等比缩回图标位、同一条曲线。
+        // v1.0.182：不再另建一张"图标副本卡"。副本（落地 0.94）压在真图标（1.0）上，
+        // 最后 0.11 秒真图标四周露 6%，落地那一帧真图标又从 1.0 掰到 0.94——
+        // 一份图标两条时间轴，真机上就是"卡片图标挡住了桌面图标的缩小放大"。
+        // 现在只有一个 owner：真图标跟着同一个动画块缩到 0.94，落地后再长回 1.0。
         [self.activeTask.layer removeAllAnimations];
         self.activeTask.backgroundColor = UIColor.clearColor;
-        LCOSLaunchCurtain *card = [LCOSLaunchCurtain curtainWithBaseImage:nil
-                                                                    icon:homeModel.icon
-                                                              opaqueBase:NO];
-        card.frame = self.overlay.bounds;
-        [card layoutIfNeeded];
-        card.center = [self.activeTask.superview convertPoint:self.activeTask.center toView:self.overlay];
-        card.transform = self.activeTask.transform;
-        [card setIconAlpha:0.0];
-        [self.overlay addSubview:card];
-        CGPoint cardTarget = [self.activeTask.superview convertPoint:
-            CGPointMake(CGRectGetMidX(finalIcon), CGRectGetMidY(finalIcon)) toView:self.overlay];
+        LCOSLauncherView *launcher = LCOSCore.sharedInstance.launcherView;
         // 这段是我们自己在缩任务视图：原生回弹看门狗必须让路，收尾时再放开。
         [[LCOSVirtualWindowCoordinator shared] beginHostTransformHold];
         [UIView animateWithDuration:0.24 delay:0 options:UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionBeginFromCurrentState animations:^{
             self.activeTask.transform = CGAffineTransformMakeScale(landingScale, landingScale);
             self.activeTask.center = CGPointMake(CGRectGetMidX(finalIcon), CGRectGetMidY(finalIcon));
             self.activeTask.alpha = 0;
-            card.transform = CGAffineTransformMakeScale(landingScale, landingScale);
-            card.center = cardTarget;
             self.navigationBar.alpha = 0;
             [LCOSBackgroundView setBackdropAlpha:0 inHost:backdropHost duration:0];
+            // 真图标自己缩到落地大小：和任务同一条曲线，落地那一帧它正好等于任务落点。
+            [launcher setIconScale:kLCOSHomeLandingScale forAppModel:homeModel];
         } completion:^(BOOL finished) {
             [[LCOSVirtualWindowCoordinator shared] endHostTransformHold];
-            [card removeFromSuperview];
             [self clearEdgeBackdrop];
             [self returnHome];
-            // 图标落地：卡片停在 0.94，图标从同一个 0.94 长回 1.0（单向，不回缩）。
-            if (homeModel) [[LCOSCore sharedInstance].launcherView bounceIconForAppModel:homeModel
-                                                                               fromScale:kLCOSHomeLandingScale];
+            // 图标落地：停在 0.94，从同一个 0.94 长回 1.0（单向，不回缩）。
+            if (homeModel) [launcher bounceIconForAppModel:homeModel fromScale:kLCOSHomeLandingScale];
         }];
-        // 出场的反向：全屏 → 卡2 → 卡1 → 图标淡入。
-        // 图标不能在第一帧就淡入（那样整段缩小的前 3/4 都被它盖着），等卡走完
-        // 0.13 秒再用 0.09 秒淡出来；0.24 秒落地时它正好是 68.5×68.5、圆角 20，
-        // 叠在桌面图标上，交棒不需要再改形状（v1.0.178：不再有"切成方形"这一步）。
-        [card revealIconIn:0.09 delay:0.13];
         return;
     }
     [[LCOSVirtualWindowCoordinator shared] beginHostTransformHold];
