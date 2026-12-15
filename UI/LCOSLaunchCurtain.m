@@ -7,15 +7,16 @@
 //   1. 起播用的 CA 关键帧（transform.scale + position），主线程被宿主建窗占住
 //      时也照走；
 //   2. 卡底：**纯黑**（v1.0.180 起不再用图标主色）；应用有启动图时，启动图晚到就
-//      补进黑底把它换掉。卡底"从透明淡入"，到卡片长成后台焦点卡那么大时不透明
-//      （≈0.066 秒，由 LCOSLaunchCoordinator 给出时长）；
+//      补进黑底把它换掉。v1.0.182 起卡底的透明度**跟着卡的缩放进度**走（CA 关键帧，
+//      和 transform 同一组 keyTimes）：e=0.15 才开始、e=0.62 正好不透明，之后不再变；
 //   3. 卡内正中 = 正方形图标（宽 = 卡宽、圆角按桌面图标比例遮罩、全程不拉伸），
 //      图标里带一层按压反馈（30% 黑），把桌面上正在变暗的图标接过来；
-//   4. 图标的进出：起播 0.02 秒后淡出、0.04 秒走完（回桌面落地前 0.13 秒淡入、
-//      0.09 秒走完的反向）。
+//   4. 图标的进出：起播第一帧就开始淡出、0.03 秒走完——必须比卡底先消失，否则
+//      卡变黑时图标还亮着，真机上就是"卡片边缘闪一下"。
 //
 
 #import "LCOSLaunchCurtain.h"
+#import "LCOSLaunchTimeline.h"
 #import "LCOSAppearanceBridge.h"
 #import "LCOSLayout.h"
 #import "LCOSLogManager.h"
@@ -23,6 +24,7 @@
 static NSString *const LCOSCurtainTransformKey = @"lcos.curtain.transform";
 static NSString *const LCOSCurtainPositionKey = @"lcos.curtain.position";
 static NSString *const LCOSCurtainIconFadeKey = @"lcos.curtain.icon.fade";
+static NSString *const LCOSCurtainBaseFadeKey = @"lcos.curtain.base.fade";
 
 #pragma mark - 图标：正方形 + 桌面弧度（不拉伸）
 
@@ -72,6 +74,11 @@ static CGFloat LCOSCurtainIconCornerRatio(void) {
 /// 图标淡出只允许开始一次：兜底卡和点击卡可能在同一次启动里都调到这里，
 /// 重加动画会把已经淡掉的图标又点亮再淡一遍。
 @property (nonatomic, assign) BOOL iconFadeStarted;
+/// 起播关键帧的采样段数：卡底淡入必须用同一组 keyTimes，两条曲线才对得上。
+@property (nonatomic, assign) NSInteger scaleSteps;
+/// 起播后前 ~100ms 的逐帧判据（只在起播那一次挂）。
+- (void)probeLaunchFrames;
+- (void)logFrameProbeAtIndex:(NSInteger)index;
 @end
 
 @implementation LCOSLaunchCurtain
@@ -158,18 +165,30 @@ static CGFloat LCOSCurtainIconCornerRatio(void) {
     self.pressView.alpha = kLCOSCurtainIconPressAlpha;
 }
 
-- (void)fadeBaseIn:(CFTimeInterval)duration {
+// 卡底和卡片同一条 CA 曲线：以前是一个 0.066 秒的 UIView ease-out 定时器，
+// 第 2 帧就 56% 不透明、第 4 帧 88%，而那几帧卡片才 138×300、图标还满亮——
+// 卡的两条上下边是在图标周围"啪"地出现的（真机的"卡片边缘闪一下"）。
+// 现在用和 transform 完全相同的 keyTimes，透明度只由进度决定：
+// e=0.15 才开始，e=0.62（后台焦点卡大小）正好 1.0，之后到全屏只剩纯缩放。
+- (void)fadeBaseInAlongScaleCurve {
     UIView *base = self.baseView;
     if (!base) return;
-    CGFloat target = 1.0;
-    if (duration <= 0.001) {
-        base.alpha = target;
-        return;
+    NSInteger steps = MAX(2, self.scaleSteps);
+    NSMutableArray<NSNumber *> *values = [NSMutableArray arrayWithCapacity:(NSUInteger)steps + 1];
+    NSMutableArray<NSNumber *> *times = [NSMutableArray arrayWithCapacity:(NSUInteger)steps + 1];
+    for (NSInteger i = 0; i <= steps; i++) {
+        CGFloat t = (CGFloat)i / (CGFloat)steps;
+        [times addObject:@(t)];
+        [values addObject:@(LCOSLaunchTimelineBaseAlpha(LCOSLaunchTimelineEased(t)))];
     }
-    [UIView animateWithDuration:duration delay:0
-                        options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState
-                     animations:^{ base.alpha = target; }
-                     completion:nil];
+    CAKeyframeAnimation *fade = [CAKeyframeAnimation animationWithKeyPath:@"opacity"];
+    fade.values = values;
+    fade.keyTimes = times;
+    fade.duration = LCOSLaunchTimelineDuration;
+    fade.fillMode = kCAFillModeForwards;
+    fade.removedOnCompletion = NO;
+    base.layer.opacity = 1.0f;
+    [base.layer addAnimation:fade forKey:LCOSCurtainBaseFadeKey];
 }
 
 - (void)recoverIconPressAfter:(CFTimeInterval)delay duration:(CFTimeInterval)duration {
@@ -213,24 +232,6 @@ static CGFloat LCOSCurtainIconCornerRatio(void) {
     [CATransaction commit];
 }
 
-- (void)setIconAlpha:(CGFloat)alpha {
-    if (!self.iconView) return;
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    self.iconView.alpha = MAX(0.0f, MIN(1.0f, (float)alpha));
-    [CATransaction commit];
-}
-
-- (void)revealIconIn:(CFTimeInterval)duration delay:(CFTimeInterval)delay {
-    if (!self.iconView) return;
-    UIViewAnimationOptions options = UIViewAnimationOptionCurveEaseIn;
-    if (delay > 0.001) options |= UIViewAnimationOptionBeginFromCurrentState;
-    [UIView animateWithDuration:MAX(0.01, duration) delay:MAX(0.0, delay) options:options
-                     animations:^{
-        self.iconView.alpha = 1.0;
-    } completion:nil];
-}
-
 #pragma mark - 起播（CA 关键帧）
 
 - (void)startScaleAnimationFromCenter:(CGPoint)fromCenter
@@ -245,7 +246,7 @@ static CGFloat LCOSCurtainIconCornerRatio(void) {
     for (NSInteger i = 0; i <= steps; i++) {
         CGFloat t = (CGFloat)i / (CGFloat)steps;
         // ease-out 三次方：和显示链接接管后的曲线是同一条，交接时进度才对得上。
-        CGFloat e = 1.0 - pow(1.0 - t, 3.0);
+        CGFloat e = LCOSLaunchTimelineEased(t);
         [times addObject:@(t)];
         [scales addObject:[NSValue valueWithCATransform3D:
             CATransform3DMakeScale(fromScale + (1.0 - fromScale) * e,
@@ -265,6 +266,7 @@ static CGFloat LCOSCurtainIconCornerRatio(void) {
     };
     // 必须同一个事务提交：宿主开窗那段同步代码就在下一行开始，晚一帧卡片就定住一下。
     self.scaleStartTime = CACurrentMediaTime();
+    self.scaleSteps = steps;
     CAKeyframeAnimation *transformAnimation = keyframe(@"transform", scales);
     transformAnimation.delegate = self;
     [CATransaction begin];
@@ -274,6 +276,33 @@ static CGFloat LCOSCurtainIconCornerRatio(void) {
     [self.layer addAnimation:transformAnimation forKey:LCOSCurtainTransformKey];
     [self.layer addAnimation:keyframe(@"position", positions) forKey:LCOSCurtainPositionKey];
     [CATransaction commit];
+    [self probeLaunchFrames];
+}
+
+// 判据：起播前 ~100ms 里每一帧实际渲染成什么样。v1.0.182 的"卡片边缘闪一下"
+// 只能靠这几帧分辨：scale 走到多少、卡底已经多黑、图标还剩多少。
+// scale=-1 表示这一帧还没提交（presentationLayer 为空）。
+- (void)probeLaunchFrames {
+    NSArray<NSNumber *> *stepsMs = @[@0, @8, @16, @32, @56, @96];
+    __weak typeof(self) weakSelf = self;
+    for (NSUInteger i = 0; i < stepsMs.count; i++) {
+        CFTimeInterval delay = stepsMs[i].doubleValue / 1000.0;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            LCOSLaunchCurtain *live = weakSelf;
+            if (!live) return;
+            [live logFrameProbeAtIndex:(NSInteger)i];
+        });
+    }
+}
+
+- (void)logFrameProbeAtIndex:(NSInteger)index {
+    CALayer *presented = self.layer.presentationLayer;
+    CALayer *baseLayer = self.baseView.layer.presentationLayer ?: self.baseView.layer;
+    CALayer *iconLayer = self.iconView.layer.presentationLayer ?: self.iconView.layer;
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Launch: frame i=%ld scale=%.3f base=%.2f icon=%.2f",
+        (long)index, presented ? presented.transform.m11 : -1.0,
+        baseLayer ? baseLayer.opacity : -1.0f, iconLayer ? iconLayer.opacity : -1.0f]];
 }
 
 // 判据：动画真正开始（= 这一帧真的提交出去了）距离点击多少毫秒。

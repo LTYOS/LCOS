@@ -32,6 +32,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// 和卡片落地的缩放是同一个值。
 - (void)bounceIconForAppModel:(LCOSAppModel *)appModel fromScale:(CGFloat)fromScale;
 
+/// 回桌面缩小的那一段：把图标按 scale 摆好（要写在壳的动画块里，跟着同一条曲线缩），
+/// 落地时再由 -bounceIconForAppModel:fromScale: 长回去。一份图标、一条时间轴。
+- (void)setIconScale:(CGFloat)scale forAppModel:(LCOSAppModel *)appModel;
+
 /**
  应用图标在**当前页**的矩形（换算到 view 坐标）。用于从应用缩回桌面图标。
  当前页没有该应用、或应用在别的页时返回 CGRectZero。

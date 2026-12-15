@@ -178,6 +178,10 @@
     [self.grid bounceIconForAppModel:appModel fromScale:fromScale];
 }
 
+- (void)setIconScale:(CGFloat)scale forAppModel:(LCOSAppModel *)appModel {
+    [self.grid setIconScale:scale forAppModel:appModel];
+}
+
 - (CGRect)iconFrameForAppModel:(LCOSAppModel *)appModel inView:(UIView *)view {
     return [self.grid iconFrameForAppModel:appModel inView:view];
 }

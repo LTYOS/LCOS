@@ -41,6 +41,9 @@ NSString *LCOSAppearanceFirstFramePath(void) {
     return LCOSSharedStateFile(@"appearance.firstframe");
 }
 
+/// 几何漂移探针的代次：一次出场只允许一条探针，新的一次武装作废上一次的采样。
+static NSInteger LCOSGeometryProbeGeneration = 0;
+
 #pragma mark - 客进程：首帧上报
 
 @interface LCOSGuestFirstFrameReporter : NSObject
@@ -108,15 +111,18 @@ NSString *LCOSAppearanceFirstFramePath(void) {
     self.link = nil;
     NSString *path = LCOSAppearanceFirstFramePath();
     if (!path.length) return;
-    NSString *line = [NSString stringWithFormat:@"%.6f\n", CACurrentMediaTime()];
-    NSError *error = nil;
-    BOOL written = [line writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&error];
     // 判据：报戳这一帧客进程自己排成什么样。insets 从 {31,0,3} 跳到 {62,0,34}
     // 说明它刚被按全屏重排过——宿主揭卡时看到的那一下就有可能来自这次重排。
     UIWindow *key = LCOSGuestSceneKeyWindow();
     UIViewController *root = key.rootViewController;
     UIView *rootView = (root && root.isViewLoaded) ? root.view : nil;
     UIEdgeInsets insets = rootView ? rootView.safeAreaInsets : UIEdgeInsetsZero;
+    // 一行写完：首帧时刻 + 这一帧的安全区。宿主用第一段判"画面到了"，用后四段判
+    // "它已经按全屏安全区排好"——同一行，宿主一次读全，不会出现"时刻对得上、安全区是旧的"。
+    NSString *line = [NSString stringWithFormat:@"%.6f %.1f %.1f %.1f %.1f\n",
+        CACurrentMediaTime(), insets.top, insets.left, insets.bottom, insets.right];
+    NSError *error = nil;
+    BOOL written = [line writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&error];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"LCOS Appearance: guest first frame %@ frames=%ld elapsed=%.3fs rootSubviews=%lu insets={%.0f,%.0f,%.0f,%.0f}",
         written ? @"reported" : @"write failed", (long)self.frames,
@@ -156,6 +162,22 @@ CFTimeInterval LCOSHostAppearanceFirstFrameStampFresh(void) {
     CFTimeInterval now = CACurrentMediaTime();
     if (stamp <= 0 || stamp > now + 1.0) return 0;
     return stamp;
+}
+
+UIEdgeInsets LCOSHostAppearanceFirstFrameInsets(void) {
+    NSString *path = LCOSAppearanceFirstFramePath();
+    if (!path.length) return UIEdgeInsetsMake(-1, -1, -1, -1);
+    NSString *text = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:NULL];
+    if (!text.length) return UIEdgeInsetsMake(-1, -1, -1, -1);
+    NSMutableArray<NSString *> *values = [NSMutableArray array];
+    for (NSString *part in [text componentsSeparatedByCharactersInSet:
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]]) {
+        if (part.length) [values addObject:part];
+    }
+    // 旧格式只有一个时刻：返回 -1 表示"这一版没有安全区可判"，调用方退回原门禁。
+    if (values.count < 5) return UIEdgeInsetsMake(-1, -1, -1, -1);
+    return UIEdgeInsetsMake(values[1].doubleValue, values[2].doubleValue,
+                            values[3].doubleValue, values[4].doubleValue);
 }
 
 CFTimeInterval LCOSHostAppearanceFirstFrameStamp(void) {
@@ -290,6 +312,10 @@ void LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable guestIden
     UIWindow *key = LCOSGuestSceneKeyWindow();
     if (!key) key = [self appWindows].firstObject;
     if (!key) return;
+    // 一次出场只允许一条探针：宿主每条圆角通知都会重挂一次，以前两条探针各报一遍，
+    // 日志里就是同一条 drift 在同一秒出现两次。新的一次武装会作废上一次的采样。
+    LCOSGeometryProbeGeneration += 1;
+    NSInteger generation = LCOSGeometryProbeGeneration;
     // 基准必须跟着上次报过的值走：以前五个采样点都比"初始值"，一次真变化会被
     // 后面四个采样点重复报，日志里就是每次出场 4–8 条同一条 drift。
     __block CGRect lastBounds = key.bounds;
@@ -297,6 +323,7 @@ void LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable guestIden
     __weak typeof(self) weakSelf = self;
     for (NSNumber *delay in @[@0.05, @0.20, @0.40, @0.80, @1.50]) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (generation != LCOSGeometryProbeGeneration) return;
             LCOSGuestCornerApplier *strongSelf = weakSelf;
             if (!strongSelf) return;
             UIWindow *later = LCOSGuestSceneKeyWindow();

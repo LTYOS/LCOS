@@ -106,6 +106,13 @@
 /// 点击那一刻占位卡已经走过的缓出进度（0–1）。显示链接第一帧把它 seed 进时间轴，
 /// 冷启动的放大就能从"点击后 175ms 该在的位置"无缝接上，不会重新起一次动画。
 @property (nonatomic, assign) CGFloat appearanceSeedEased;
+/// 热启动应用画面的淡入起点（= 接管那一刻的进度）。画面从这一帧起算、到卡片里程碑
+/// 正好实心；它必须留在整个出场段，所以不能复用会被首帧清零的 appearanceSeedEased。
+@property (nonatomic, assign) CGFloat appearanceLiveSeed;
+/// 热启动"画面透明度"判据只记一次。
+@property (nonatomic, assign) BOOL appearanceLiveLogged;
+/// 揭卡前几何不对时 re-assert 过一次没有（只修一次，修不动也照常揭卡）。
+@property (nonatomic, assign) BOOL appearanceGeometryRetried;
 /// 首帧已经到了、但缩放还没走完：先记下来，到 90% 那一帧再换画面。
 @property (nonatomic, assign) BOOL appearancePendingReveal;
 - (void)scheduleNativeGeometryLockForTask:(UIView *)task;
@@ -127,6 +134,9 @@
 /// 立刻撤掉占位卡（每一段新出场、回桌面、进后台、动画异常收尾都要调）。
 - (void)removeAppearanceCurtain;
 - (void)pollAppearanceFirstFrameForTask:(UIView *)task deadline:(CFTimeInterval)deadline polls:(NSUInteger)polls;
+/// 任务视图是不是已经落成整个父视图（440×956）：揭卡前判一次，防止把 894/62
+/// 那一版几何当成"应用画面"露出来（卡片边缘露一条就是它）。
+- (BOOL)appearanceTaskGeometryIsFullscreen:(UIView *)task;
 - (void)beginAppearancePresentationForTask:(UIView *)task contentReady:(BOOL)contentReady;
 - (void)startAppearanceLinkForTask:(UIView *)task contentReady:(BOOL)contentReady;
 - (void)appearanceTick:(CADisplayLink *)link;

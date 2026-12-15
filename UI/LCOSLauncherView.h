@@ -28,6 +28,8 @@
 - (CGRect)iconFrameForAppModel:(LCOSAppModel *)appModel inView:(UIView *)view;
 /// 应用回到桌面时图标的那一下回弹。
 - (void)bounceIconForAppModel:(LCOSAppModel *)appModel fromScale:(CGFloat)fromScale;
+/// 回桌面缩小的那一段：只摆图标的 transform，动画由壳的动画块负责。
+- (void)setIconScale:(CGFloat)scale forAppModel:(LCOSAppModel *)appModel;
 /// 应用图标在当前页的矩形（换算到 view 坐标）；当前页没有它返回 CGRectZero。
 - (CGRect)iconFrameForAppModel:(LCOSAppModel *)appModel onCurrentPageInView:(UIView *)view;
 

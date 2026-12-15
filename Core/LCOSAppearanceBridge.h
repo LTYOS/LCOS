@@ -1,6 +1,7 @@
 #pragma once
 
 #import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -18,6 +19,11 @@ FOUNDATION_EXPORT void LCOSGuestInstallFirstFrameReporter(void);
 FOUNDATION_EXPORT CFTimeInterval LCOSHostAppearanceFirstFrameStamp(void);
 /// 不走 50ms 缓存、每次直读文件：等首帧那一刻用它，最多省 50ms。
 FOUNDATION_EXPORT CFTimeInterval LCOSHostAppearanceFirstFrameStampFresh(void);
+
+/// 宿主：首帧戳里同时写下的客进程安全区。返回 {-1,-1,-1,-1} 表示这次没写（旧格式）。
+/// 用途：客进程第一帧常常是在错的安全区上排出来的（日志里 {31,0,3} / {0,0,34}，
+/// 之后才 drift 到 {62,0,34}），宿主若在这之前揭卡，露出来的就是它正在重排的那一帧。
+FOUNDATION_EXPORT UIEdgeInsets LCOSHostAppearanceFirstFrameInsets(void);
 
 /// 客进程窗口圆角的共享文件（App Group）。
 /// 应用画面在客进程里，宿主 view 的 cornerRadius / masksToBounds 裁不到它；
