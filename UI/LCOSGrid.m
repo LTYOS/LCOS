@@ -44,9 +44,13 @@
         self.scrollView.showsVerticalScrollIndicator = NO;
         self.scrollView.pagingEnabled = YES;
         self.scrollView.bounces = YES;
-        // Let UIKit distinguish an icon tap from a page pan before cancelling
-        // content touches. Ancestor shell gestures never own a one-finger pan.
-        self.scrollView.delaysContentTouches = YES;
+        // 图标必须**立刻**收到 touchesBegan：按压反馈在手指按住的那几十毫秒里
+        // 就得看得见。这里不能开 delaysContentTouches —— 它会让 UIScrollView 先
+        // 按住触摸约 150ms 判断是不是翻页，普通点击（50–120ms）抬手时图标一次都
+        // 收不到 touchesBegan，真机上就是"点一下没反应、按久了才变暗"（v1.0.179）。
+        // 翻页仍然安全：canCancelContentTouches 会在 pan 接管时把图标的触摸 cancel
+        // 掉，高亮自己复位；一层 shell 手势都不吃单指 pan。
+        self.scrollView.delaysContentTouches = NO;
         self.scrollView.canCancelContentTouches = YES;
         self.scrollView.decelerationRate = UIScrollViewDecelerationRateFast;
         self.scrollView.directionalLockEnabled = YES;
