@@ -17,6 +17,10 @@ CGFloat const LCOSSwitcherCardScale = 0.681;
 
 // 卡片垂直中心（占屏高）。折叠槽位都以屏宽比例定义，换机型不用改代码。
 static const CGFloat kLCOSCardCenterY = 0.49;
+/// 后台背景：一层纯高斯模糊的半径 + 自己给的一点压暗（替代 SystemThinMaterialDark）。
+/// 半径越大越"糊"，iOS 截图里整排图标仍是色块 → 起始值 18。
+static const CGFloat kLCOSSwitcherBackdropRadius = 18.0;
+static const CGFloat kLCOSSwitcherBackdropDim = 0.10;
 // d = -2 / -1 / 0 / +1 四个槽位的左边缘：0、10%、20%、68%。
 static const CGFloat kLCOSSlotRatios[4] = {0.00, 0.10, 0.20, 0.68};
 // 4 张卡时的水平微调：2 号左移 18（1 号图标正好贴住 2 号图标），
@@ -180,6 +184,11 @@ static const CGFloat kLCOSCompactTravel = 80.0;
 
 #pragma mark -
 
+// 纯高斯模糊、不带系统灰色调（和 UI/LCOSDock.m、UI/LCOSLauncherView.m 同一套写法）。
+@interface UICustomBlurEffect : UIBlurEffect
++ (instancetype)effectWithBlurRadius:(CGFloat)radius;
+@end
+
 @interface LCOSBackgroundView () <UIGestureRecognizerDelegate>
 @property (nonatomic, copy) NSArray<UIView *> *taskViews;
 @property (nonatomic, strong) NSMutableArray<LCOSCardPlacement *> *placements;
@@ -340,8 +349,13 @@ static const CGFloat kLCOSCompactTravel = 80.0;
     return host;
 }
 
-// 后台只有一层：任务宿主里的 SystemThinMaterialDark + 0.06 压暗。所有卡片共享，
+// 后台只有一层：任务宿主里的一层高斯模糊 + 一点压暗。所有卡片共享，
 // overlay 保持透明。起手（armEdgeTransition）就装，进后台复用同一层，不再换层。
+//
+// v1.0.182：以前用的是 UIBlurEffectStyleSystemThinMaterialDark —— material 自带
+// 暗色 tint、模糊半径也远大于 iOS，桌面图标在背景里连色块都不剩（对照 iOS 截图
+// 仍能看出整排图标色块）。现在换成纯高斯模糊（UICustomBlurEffect，和 dock 同一个
+// 私有类）+ 自己给的一点点压暗，半径与浓度是两个可直接调的常量。
 static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
 
 + (void)installBackdropInHost:(UIView *)host {
@@ -352,12 +366,26 @@ static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
     if ([old isKindOfClass:NSArray.class]) {
         for (UIView *view in old) [view removeFromSuperview];
     }
-    UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialDark]];
+    // 纯高斯模糊优先；私有类拿不到时退回 UltraThinMaterialDark（比 Thin 通透得多）。
+    UIBlurEffect *effect = nil;
+    BOOL custom = NO;
+    Class customBlur = NSClassFromString(@"UICustomBlurEffect");
+    if (customBlur && [customBlur respondsToSelector:@selector(effectWithBlurRadius:)]) {
+        effect = [customBlur effectWithBlurRadius:kLCOSSwitcherBackdropRadius];
+        custom = effect != nil;
+    }
+    if (!effect) effect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark];
+    UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:effect];
     blur.userInteractionEnabled = NO;
     blur.accessibilityElementsHidden = YES;
     UIView *dim = [[UIView alloc] init];
-    dim.backgroundColor = [UIColor colorWithWhite:0 alpha:0.06];
+    dim.backgroundColor = [UIColor colorWithWhite:0 alpha:kLCOSSwitcherBackdropDim];
     dim.userInteractionEnabled = NO;
+    // 判据：背景到底是"一层高斯 + 10% 压暗"还是退回了 material，一眼能看出来。
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS BG: backdrop blur=%.0f dim=%.2f custom=%d host=%@",
+        custom ? kLCOSSwitcherBackdropRadius : -1.0, kLCOSSwitcherBackdropDim,
+        custom ? 1 : 0, NSStringFromClass(host.class)]];
     NSArray<UIView *> *views = @[blur, dim];
     objc_setAssociatedObject(host, kLCOSBackdropKey, views, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     for (UIView *view in views) {
