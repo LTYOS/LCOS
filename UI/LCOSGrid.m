@@ -243,6 +243,23 @@
     }
 }
 
+// 回桌面缩小这一段只摆值，不起自己的动画：调用方在同一个 UIView 动画块里
+// 同时写任务和图标，两者才是同一条曲线、同一帧落地。
+- (void)setIconScale:(CGFloat)scale forAppModel:(LCOSAppModel *)appModel {
+    if (!appModel) return;
+    CGFloat clamped = MAX(0.5, MIN(1.0, scale));
+    for (UIView *page in self.pages) {
+        for (UIView *subview in page.subviews) {
+            if (![subview isKindOfClass:LCOSAppIconView.class]) continue;
+            LCOSAppIconView *icon = (LCOSAppIconView *)subview;
+            if (icon.appModel != appModel &&
+                ![icon.appModel.bundleIdentifier isEqualToString:appModel.bundleIdentifier]) continue;
+            icon.transform = CGAffineTransformMakeScale(clamped, clamped);
+            return;
+        }
+    }
+}
+
 - (CGRect)iconFrameForAppModel:(LCOSAppModel *)appModel inView:(UIView *)view {
     if (!appModel || !view || self.pages.count == 0) return CGRectZero;
     for (UIView *page in self.pages) {
