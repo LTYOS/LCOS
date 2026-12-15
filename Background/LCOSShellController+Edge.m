@@ -29,6 +29,11 @@ static CGRect LCOSRectMappedToFullPage(CGRect rect, CGPoint center, CGFloat scal
                       rect.size.width / scale, rect.size.height / scale);
 }
 
+// 落地比例：卡片和任务缩到"图标大小 × 0.94"，停一帧，再把桌面图标从 0.94 长回 1.0。
+// 这样最后一帧是"放大回桌面图标大小"，不再是 v1.0.180 的 1.0 → 1.06 → 1.0（最后在缩，
+// 真机上看起来像弹一下）。
+static const CGFloat kLCOSHomeLandingScale = 0.94;
+
 
 @implementation LCOSShellController (Edge)
 
@@ -394,9 +399,10 @@ static CGRect LCOSRectMappedToFullPage(CGRect rect, CGPoint center, CGFloat scal
     BOOL iconShrink = homeIconScale >= 0.05 && homeIconScale <= 0.6;
     if (iconShrink) {
         LCOSAppModel *homeModel = [self.tasks appModelForTask:self.activeTask];
+        CGFloat landingScale = homeIconScale * kLCOSHomeLandingScale;
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"LCOSShell: home shrink icon=%@ scale=%.3f pageScale=%.3f",
-            NSStringFromCGRect(finalIcon), homeIconScale, pageScale]];
+            @"LCOSShell: home shrink icon=%@ scale=%.3f landing=%.3f pageScale=%.3f",
+            NSStringFromCGRect(finalIcon), homeIconScale, landingScale, pageScale]];
         // 回桌面 = 出场卡反向：同一张卡（同比例、同 62 圆角）等比缩回图标位。
         // 应用内容淡出、卡里的正方形图标淡入；卡缩到图标位时它正好叠在桌面图标上。
         [self.activeTask.layer removeAllAnimations];
@@ -415,10 +421,10 @@ static CGRect LCOSRectMappedToFullPage(CGRect rect, CGPoint center, CGFloat scal
         // 这段是我们自己在缩任务视图：原生回弹看门狗必须让路，收尾时再放开。
         [[LCOSVirtualWindowCoordinator shared] beginHostTransformHold];
         [UIView animateWithDuration:0.24 delay:0 options:UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionBeginFromCurrentState animations:^{
-            self.activeTask.transform = CGAffineTransformMakeScale(homeIconScale, homeIconScale);
+            self.activeTask.transform = CGAffineTransformMakeScale(landingScale, landingScale);
             self.activeTask.center = CGPointMake(CGRectGetMidX(finalIcon), CGRectGetMidY(finalIcon));
             self.activeTask.alpha = 0;
-            card.transform = CGAffineTransformMakeScale(homeIconScale, homeIconScale);
+            card.transform = CGAffineTransformMakeScale(landingScale, landingScale);
             card.center = cardTarget;
             self.navigationBar.alpha = 0;
             [LCOSBackgroundView setBackdropAlpha:0 inHost:backdropHost duration:0];
@@ -427,8 +433,9 @@ static CGRect LCOSRectMappedToFullPage(CGRect rect, CGPoint center, CGFloat scal
             [card removeFromSuperview];
             [self clearEdgeBackdrop];
             [self returnHome];
-            // 图标落地那一下：桌面已经回来了，再让图标先缩一点、弹回原尺寸。
-            if (homeModel) [[LCOSCore sharedInstance].launcherView bounceIconForAppModel:homeModel];
+            // 图标落地：卡片停在 0.94，图标从同一个 0.94 长回 1.0（单向，不回缩）。
+            if (homeModel) [[LCOSCore sharedInstance].launcherView bounceIconForAppModel:homeModel
+                                                                               fromScale:kLCOSHomeLandingScale];
         }];
         // 出场的反向：全屏 → 卡2 → 卡1 → 图标淡入。
         // 图标不能在第一帧就淡入（那样整段缩小的前 3/4 都被它盖着），等卡走完

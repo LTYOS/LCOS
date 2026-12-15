@@ -217,9 +217,10 @@
     return CGRectZero;
 }
 
-// 应用刚缩回桌面：图标从 0.92 弹回 1.0。参考录像里图标落地那一刻会先缩一点点再回来，
-// 少了这一下，应用"缩进去"的位置和桌面图标之间没有交接感。
-- (void)bounceIconForAppModel:(LCOSAppModel *)appModel {
+// 应用刚缩回桌面：卡片落在 fromScale（0.94），图标从同一个值长回 1.0。
+// v1.0.180 及以前是 1.0 → 1.06 → 1.0：落地后 0.2 秒全在"缩回来"，看起来像弹一下；
+// 用户要的是"缩小后放大回桌面图标大小、结束，最后不要再缩"。
+- (void)bounceIconForAppModel:(LCOSAppModel *)appModel fromScale:(CGFloat)fromScale {
     if (!appModel) return;
     for (UIView *page in self.pages) {
         for (UIView *subview in page.subviews) {
@@ -227,19 +228,16 @@
             LCOSAppIconView *icon = (LCOSAppIconView *)subview;
             if (icon.appModel != appModel &&
                 ![icon.appModel.bundleIdentifier isEqualToString:appModel.bundleIdentifier]) continue;
-            // 落地这一下必须从 1.0 起弹。以前先写成 0.92 再弹回：卡片撤掉和
-            // 图标缩 8% 落在同一帧，真机上就是回桌面那下"闪"。改成 1.0 → 1.06 → 1.0，
-            // 交棒那一帧尺寸不变。
-            [UIView animateKeyframesWithDuration:0.30 delay:0
-                                         options:UIViewKeyframeAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState
-                                      animations:^{
-                [UIView addKeyframeWithRelativeStartTime:0.0 relativeDuration:0.35 animations:^{
-                    icon.transform = CGAffineTransformMakeScale(1.06, 1.06);
-                }];
-                [UIView addKeyframeWithRelativeStartTime:0.35 relativeDuration:0.65 animations:^{
-                    icon.transform = CGAffineTransformIdentity;
-                }];
-            } completion:nil];
+            // 交棒那一帧尺寸不变：卡片落点是 fromScale，图标先从同一个值起步，
+            // 然后单调长回 1.0——没有过冲，也没有"最后缩一下"。
+            CGFloat start = (fromScale >= 0.5 && fromScale <= 1.0) ? fromScale : 1.0;
+            icon.transform = CGAffineTransformMakeScale(start, start);
+            [UIView animateWithDuration:0.20 delay:0
+                                 options:UIViewAnimationOptionCurveEaseOut |
+                                         UIViewAnimationOptionAllowUserInteraction |
+                                         UIViewAnimationOptionBeginFromCurrentState
+                              animations:^{ icon.transform = CGAffineTransformIdentity; }
+                              completion:nil];
             return;
         }
     }
