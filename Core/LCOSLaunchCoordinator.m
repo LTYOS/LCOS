@@ -441,14 +441,17 @@ static void LCOSLaunchStepClear(void) {
 // 关键帧与图标进出都在 LCOSLaunchCurtain 里；这里只负责起播与交接。
 static const CFTimeInterval kLCOSCurtainDuration = 0.24;
 static const NSInteger kLCOSCurtainSteps = 30;   // 8ms 一个采样，比 120Hz 还密
-// 卡底淡入（图标主色 / 启动图）：起播第一帧只有图标，底色是慢慢填满的。
+// 卡底淡入（纯黑 / 启动图）：起播第一帧只有图标，底色是慢慢填满的。
 static const CFTimeInterval kLCOSCurtainBaseFadeIn = 0.12;
-// 按压反馈：起播第一帧图标就带着桌面上那 30% 的暗，先停 0.04 秒，再用 0.06 秒回亮。
-static const CFTimeInterval kLCOSCurtainPressHold = 0.04;
+// 按压反馈：起播第一帧图标就带着桌面上那 30% 的暗，随即和桌面那颗一起回亮。
+// v1.0.180 起不再先停 0.04 秒——图标 0.02 秒后就开始淡出，停顿只会让"暗一下"
+// 变成"暗着不动"。
 static const CFTimeInterval kLCOSCurtainPressRecover = 0.06;
-// 图标淡出：起播 0.10 秒后开始、0.09 秒走完。回桌面是"落地前 0.13 秒开始、0.09 秒淡入"，
-// 起播就是这一段的反向（卡长到一半的瞬间图标消失，底下换成卡底）。
-static const CFTimeInterval kLCOSCurtainIconFadeOutDelay = 0.10;
+// 图标淡出：起播 0.02 秒后开始、0.09 秒走完。回桌面是"落地前 0.13 秒开始、
+// 0.09 秒淡入"（-revealIconIn:0.09 delay:0.13），起播就是它的严格反向。
+// v1.0.179 是 0.10 秒后才淡：那一刻卡已经走到 80%（366pt 宽），屏幕上是一颗
+// 全亮的巨型图标——"图标淡出时机太晚"就是它。
+static const CFTimeInterval kLCOSCurtainIconFadeOutDelay = 0.02;
 static const CFTimeInterval kLCOSCurtainIconFadeOut = 0.09;
 
 @interface LCOSLaunchCurtainDriver : NSObject
@@ -553,9 +556,9 @@ static const CFTimeInterval kLCOSCurtainIconFadeOut = 0.09;
     // 卡宽 = 图标宽；比例固定，所以起点就是一张 68.5×149 的卡。
     CGFloat fromScale = iconSide / hostRect.size.width;
     CGPoint toCenter = CGPointMake(CGRectGetMidX(hostRect), CGRectGetMidY(hostRect));
-    // 冷启动优先用应用自己的启动图（缓存过才有）；没渲染过就先主色底，等下一次
-    // runloop 渲染出来再补进卡底——起播已经提交，渲染那 10–40ms 被 CA 的动画和卡底的
-    // 淡入（0.12 秒）盖住。
+    // 冷启动优先用应用自己的启动图（缓存过才有）；没渲染过就先黑卡，等下一次
+    // runloop 渲染出来再补进卡底把它换掉——起播已经提交，渲染那 10–40ms 被 CA 的动画
+    // 和卡底的淡入（0.12 秒）盖住。
     UIImage *baseImage = opaqueBase ? [model cachedLaunchImage] : nil;
     LCOSLaunchStepMark(1);
     LCOSLaunchCurtain *curtain = [LCOSLaunchCurtain curtainWithBaseImage:baseImage
@@ -577,13 +580,12 @@ static const CFTimeInterval kLCOSCurtainIconFadeOut = 0.09;
                                                     toCenter:toCenter];
     LCOSLaunchStepClear();
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launch: curtain prepared base=%@ from=%@ scale=%.3f icon=%d %@",
-        baseImage ? @"launch" : (opaqueBase ? @"tint" : @"live"),
-        NSStringFromCGPoint(fromCenter), fromScale, model.icon ? 1 : 0,
-        curtain.iconDiagnostics]];
+        @"LCOS Launch: curtain prepared base=%@ from=%@ scale=%.3f icon=%d",
+        baseImage ? @"launch" : (opaqueBase ? @"black" : @"live"),
+        NSStringFromCGPoint(fromCenter), fromScale, model.icon ? 1 : 0]];
     if (opaqueBase && !baseImage) {
         // 启动图还没渲染过：补一次。渲染成功就换成启动图（baseView 里的图跟着容器
-        // 的 alpha 走，卡底正在淡入时补进来也不会掉一帧）；没渲染出来就一直是主色底。
+        // 的 alpha 走，卡底正在淡入时补进来也不会掉一帧）；没渲染出来就一直是黑卡。
         __weak LCOSLaunchCurtain *weakCurtain = curtain;
         dispatch_async(dispatch_get_main_queue(), ^{
             UIImage *rendered = [model launchImage];
@@ -623,16 +625,16 @@ static const CFTimeInterval kLCOSCurtainIconFadeOut = 0.09;
     LCOSLaunchStepClear();
     LCOSLaunchStepMark(4);
     [curtain fadeBaseIn:kLCOSCurtainBaseFadeIn];
-    // 按压反馈的尾巴：先停 0.04 秒让"暗一点点"看得见，再用 0.06 秒回亮。
-    [curtain recoverIconPressAfter:kLCOSCurtainPressHold duration:kLCOSCurtainPressRecover];
-    // 图标在起播 0.10 秒后淡出（0.09 秒）——回桌面"落地前 0.13 秒开始淡入"的反向。
+    // 按压反馈的尾巴：和桌面那颗图标一起回亮（0.06 秒），不再先停 0.04 秒。
+    [curtain recoverIconPressAfter:0 duration:kLCOSCurtainPressRecover];
+    // 图标在起播 0.02 秒后淡出（0.09 秒）——回桌面"落地前 0.13 秒开始淡入"的反向。
     [curtain fadeIconOutIn:kLCOSCurtainIconFadeOut delay:kLCOSCurtainIconFadeOutDelay];
     [self beginDesktopHandoffVisuals];
     LCOSLaunchStepClear();
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launch: curtain up base=%@ icon=%d %@",
+        @"LCOS Launch: curtain up base=%@ icon=%d iconFade=%.2f@%.2f",
         curtain.opaqueBase ? @"opaque" : @"live", model.icon ? 1 : 0,
-        curtain.iconDiagnostics]];
+        kLCOSCurtainIconFadeOut, kLCOSCurtainIconFadeOutDelay]];
     return YES;
 }
 
