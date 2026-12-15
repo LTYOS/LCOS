@@ -8,6 +8,7 @@
 #import "LCOSVirtualWindowCoordinator.h"
 #import "LCOSAppearanceBridge.h"
 #import "LCOSLaunchCurtain.h"
+#import "LCOSLaunchTimeline.h"
 #import "LCOSLayout.h"
 #import <QuartzCore/QuartzCore.h>
 #import <objc/message.h>
@@ -207,10 +208,13 @@ static CFTimeInterval LCOSLaunchRequestTime = 0;
         // 这次出场只认"这次启动写下的首帧戳"。上一个应用可能 3 秒内刚写过一条，
         // 不清掉的话宿主会把它的戳当成本次的——直接起播一张白纸，就是白卡/整屏闪白。
         NSString *stampPath = LCOSAppearanceFirstFramePath();
+        BOOL stampExisted = stampPath.length && [[NSFileManager defaultManager] fileExistsAtPath:stampPath];
+        NSError *stampError = nil;
         BOOL stampCleared = stampPath.length
-            && [[NSFileManager defaultManager] removeItemAtPath:stampPath error:NULL];
+            && [[NSFileManager defaultManager] removeItemAtPath:stampPath error:&stampError];
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"LCOS Launch: appearance stamp reset=%d", stampCleared ? 1 : 0]];
+            @"LCOS Launch: appearance stamp reset=%d exists=%d err=%ld",
+            stampCleared ? 1 : 0, stampExisted ? 1 : 0, (long)stampError.code]];
         [self preserveHostMaximizePreference];
         [self armVirtualLaunchTimeout:app];
         // The host's own rule is hideWindowBar = isCollapsed && isMaximized,
@@ -439,27 +443,17 @@ static void LCOSLaunchStepClear(void) {
 //   3. 时长 0.24 秒、ease-out，和回桌面（LCOSShellController+Edge.m
 //      -finishTransitionHome: 的 0.24 秒 ease-in）就是同一段时间轴、方向相反。
 // 关键帧与图标进出都在 LCOSLaunchCurtain 里；这里只负责起播与交接。
-static const CFTimeInterval kLCOSCurtainDuration = 0.24;
+// 时长与里程碑都在 UI/LCOSLaunchTimeline.h：出场卡、卡底淡入、热启动画面、
+// 回桌面落地只认那一个真源。这里只留采样密度。
 static const NSInteger kLCOSCurtainSteps = 30;   // 8ms 一个采样，比 120Hz 还密
-// 卡底不透明的时间点：卡片长到"后台焦点卡"大小（LCOSSwitcherCardScale = 0.681）的那一刻。
-// 0.24 秒 ease-out 曲线在 e = (0.681 − 0.156) ÷ (1 − 0.156) = 0.62 时到这个尺寸，
-// 对应 t = 1 − (1 − 0.62)^(1/3) = 0.277 → 0.0665 秒。
-// 这之前是"图标放大淡出 + 黑卡从透明淡入"，这之后只剩纯缩放，不再改透明度。
-// 和后台焦点卡宽度是同一个口径；哪天 LCOSSwitcherCardScale 改了，这里要同步。
-static const CGFloat kLCOSCurtainCardMilestone = 0.62;
-static CFTimeInterval LCOSCurtainBaseFadeDuration(void) {
-    CGFloat t = 1.0 - pow(1.0 - kLCOSCurtainCardMilestone, 1.0 / 3.0);
-    return kLCOSCurtainDuration * MAX(0.01, t);
-}
 // 按压反馈：起播第一帧图标就带着桌面上那 30% 的暗，随即和桌面那颗一起回亮。
 // v1.0.180 起不再先停 0.04 秒——图标很快就淡出，停顿只会让"暗一下"变成"暗着不动"。
 static const CFTimeInterval kLCOSCurtainPressRecover = 0.06;
-// 图标淡出：起播 0.02 秒后开始、0.04 秒走完（0.06 秒时已经不在了）。
-// 必须在卡底不透明（≈0.066 秒）之前消失，否则会在"已经变黑"的卡上再闪一下。
-// 回桌面是"落地前 0.13 秒开始、0.09 秒淡入"（-revealIconIn:0.09 delay:0.13），
-// 起播就是它的反向。
-static const CFTimeInterval kLCOSCurtainIconFadeOutDelay = 0.02;
-static const CFTimeInterval kLCOSCurtainIconFadeOut = 0.04;
+// 图标淡出：v1.0.182 起从起播第一帧就开始、0.03 秒走完。以前是 0.02 秒后开始、
+// 0.04 秒走完（0.06 秒才消失），和卡底不透明几乎同一刻——真机上就是
+// "图标一直亮着放大，到卡变黑才走"。
+static const CFTimeInterval kLCOSCurtainIconFadeOutDelay = 0.00;
+static const CFTimeInterval kLCOSCurtainIconFadeOut = 0.03;
 
 @interface LCOSLaunchCurtainDriver : NSObject
 @property (nonatomic, strong, nullable) LCOSLaunchCurtain *curtain;
@@ -511,7 +505,7 @@ static const CFTimeInterval kLCOSCurtainIconFadeOut = 0.04;
     [curtain startScaleAnimationFromCenter:self.fromCenter
                                  fromScale:self.fromScale
                                   toCenter:self.toCenter
-                                  duration:kLCOSCurtainDuration
+                                  duration:LCOSLaunchTimelineDuration
                                      steps:kLCOSCurtainSteps];
 }
 
@@ -632,19 +626,18 @@ static const CFTimeInterval kLCOSCurtainIconFadeOut = 0.04;
     [driver start];
     LCOSLaunchStepClear();
     LCOSLaunchStepMark(4);
-    CFTimeInterval baseFade = LCOSCurtainBaseFadeDuration();
-    [curtain fadeBaseIn:baseFade];
+    [curtain fadeBaseInAlongScaleCurve];
     // 按压反馈的尾巴：和桌面那颗图标一起回亮（0.06 秒），不再先停 0.04 秒。
     [curtain recoverIconPressAfter:0 duration:kLCOSCurtainPressRecover];
-    // 图标在起播 0.02 秒后淡出（0.04 秒）——回桌面"落地前 0.13 秒开始淡入"的反向。
+    // 图标从起播第一帧就淡出（0.03 秒走完），必须比卡底先消失。
     [curtain fadeIconOutIn:kLCOSCurtainIconFadeOut delay:kLCOSCurtainIconFadeOutDelay];
     [self beginDesktopHandoffVisuals];
     LCOSLaunchStepClear();
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launch: curtain up base=%@ icon=%d iconFade=%.2f@%.2f baseFade=%.3f@%.2f",
+        @"LCOS Launch: curtain up base=%@ icon=%d iconFade=%.2f@%.2f baseAlpha=1@%.2f",
         curtain.opaqueBase ? @"opaque" : @"live", model.icon ? 1 : 0,
         kLCOSCurtainIconFadeOut, kLCOSCurtainIconFadeOutDelay,
-        baseFade, kLCOSCurtainCardMilestone]];
+        LCOSLaunchTimelineCardMilestone]];
     // 把这一帧真正提交给渲染服务器。
     // 点击之后同一个 runloop 里紧接着就是 `[appModel launch]`，它会同步建窗口并占住
     // 主线程 143–167ms；不在这里 flush，卡片的第一个可见帧就会是 93–97%
@@ -666,11 +659,11 @@ static const CFTimeInterval kLCOSCurtainIconFadeOut = 0.04;
 + (void)beginDesktopHandoffVisuals {
     if (LCOSDesktopHandoffStarted) return;
     LCOSDesktopHandoffStarted = YES;
-    [[LCOSCore sharedInstance] setDesktopPageScale:LCOSDesktopPageScale animated:YES duration:kLCOSCurtainDuration];
-    [[LCOSCore sharedInstance] setDesktopBackdropBlurProgress:1.0 animated:YES duration:kLCOSCurtainDuration];
+    [[LCOSCore sharedInstance] setDesktopPageScale:LCOSDesktopPageScale animated:YES duration:LCOSLaunchTimelineDuration];
+    [[LCOSCore sharedInstance] setDesktopBackdropBlurProgress:1.0 animated:YES duration:LCOSLaunchTimelineDuration];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"LCOS Launch: desktop handoff scale=%.2f blur=1 duration=%.2fs",
-        LCOSDesktopPageScale, kLCOSCurtainDuration]];
+        LCOSDesktopPageScale, LCOSLaunchTimelineDuration]];
 }
 
 // 把卡交给壳。进度只按**起播时刻到现在**算：CA 关键帧用的就是这条 1-(1-t)^3，
@@ -686,8 +679,8 @@ static const CFTimeInterval kLCOSCurtainIconFadeOut = 0.04;
         return nil;
     }
     CFTimeInterval elapsed = driver.startedAt > 0 ? CACurrentMediaTime() - driver.startedAt : 0;
-    CGFloat t = MIN(1.0, MAX(0.0, elapsed / kLCOSCurtainDuration));
-    CGFloat progress = MAX(0.0, MIN(0.999, 1.0 - pow(1.0 - t, 3.0)));
+    CGFloat t = MIN(1.0, MAX(0.0, elapsed / LCOSLaunchTimelineDuration));
+    CGFloat progress = MAX(0.0, MIN(0.999, LCOSLaunchTimelineEased(t)));
     CGFloat span = 1.0 - driver.fromScale;
     CGFloat scale = driver.fromScale + span * progress;
     CGPoint center = CGPointMake(driver.fromCenter.x + (driver.toCenter.x - driver.fromCenter.x) * progress,
