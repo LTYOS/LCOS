@@ -377,11 +377,29 @@ static void LCOSPresenterReady(id self, SEL _cmd) {
 // 先出场，0.35 秒后再补图标名称，避免打开后台的那一下卡住。
 - (LCOSAppModel *)appModelForTask:(UIView *)view {
     LCOSTaskRecord *record = [self recordForTask:view];
-    NSString *uuid = record.uuid;
-    if (!uuid.length) return nil;
+    if (!record) return nil;
+    // 1. 记录里存的那一个：打开应用时挂上的，回桌面/进后台都不再等索引。
+    if (record.appModel) return record.appModel;
+    // 2. 这次启动还没收尾：待启动模型就是它。
+    LCOSAppModel *pending = [LCOSLaunchCoordinator pendingVirtualApp];
+    if (pending && (!record.uuid.length || [pending.containerFolderName isEqualToString:record.uuid])) {
+        record.appModel = pending;
+        return pending;
+    }
+    if (!record.uuid.length) return nil;
+    // 3. 最后才查后台索引（它要 168ms 才建好，不能是唯一来源）。
     NSDictionary *snapshot = nil;
     @synchronized (self.class) { snapshot = LCOSSwitcherAppIndex; }
-    return snapshot[uuid];
+    LCOSAppModel *indexed = snapshot[record.uuid];
+    if (indexed) record.appModel = indexed;
+    return indexed;
+}
+
+- (void)attachAppModel:(LCOSAppModel *)model toTask:(UIView *)view {
+    if (!model || !view) return;
+    LCOSTaskRecord *record = [self recordForTask:view];
+    if (!record) return;
+    record.appModel = model;
 }
 
 - (void)prepareAppIndex {
