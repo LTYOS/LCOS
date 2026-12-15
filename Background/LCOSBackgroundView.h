@@ -41,7 +41,7 @@ typedef NSDictionary<NSString *, id> *LCOSCardInfo;
 /// 进场中那张卡：setLiveTaskViews 先保持它在手势里的尺寸，
 /// 由 animateEntryForTask 从当前位置弹簧到卡片位。
 @property (nonatomic, weak) UIView *entryTask;
-/// 后台背景：任务宿主里的 SystemThinMaterialDark + 轻压暗。起手就装，
+/// 后台背景：任务宿主里的一层纯高斯模糊 + 一点压暗。起手就装，
 /// 进后台复用同一层，取消或回桌面时移除。
 + (void)installBackdropInHost:(UIView *)host;
 + (void)setBackdropAlpha:(CGFloat)alpha inHost:(UIView *)host duration:(NSTimeInterval)duration;
