@@ -6,102 +6,39 @@
 //  这里只有四组东西：
 //   1. 起播用的 CA 关键帧（transform.scale + position），主线程被宿主建窗占住
 //      时也照走；
-//   2. 卡底：图标主色（16×16 降采样取一次）或应用启动图，v1.0.179 起**淡入**；
+//   2. 卡底：**纯黑**（v1.0.180 起不再用图标主色）；应用有启动图时，启动图晚到就
+//      补进黑底把它换掉。卡底整层仍然"从透明 0.12 秒淡入"；
 //   3. 卡内正中 = 正方形图标（宽 = 卡宽、圆角按桌面图标比例遮罩、全程不拉伸），
-//      图标里带一层按压反馈（30% 黑），把桌面上正在变暗的图标接过来再回亮；
-//   4. 图标的进出：起播 0.10 秒后淡出、回桌面落地前 0.09 秒淡入。
+//      图标里带一层按压反馈（30% 黑），把桌面上正在变暗的图标接过来；
+//   4. 图标的进出：起播 0.02 秒后淡出、0.09 秒走完（回桌面落地前 0.13 秒淡入、
+//      0.09 秒走完的反向）。
 //
 
 #import "LCOSLaunchCurtain.h"
 #import "LCOSAppearanceBridge.h"
 #import "LCOSLayout.h"
-#import <string.h>
 
 static NSString *const LCOSCurtainTransformKey = @"lcos.curtain.transform";
 static NSString *const LCOSCurtainPositionKey = @"lcos.curtain.position";
 static NSString *const LCOSCurtainIconFadeKey = @"lcos.curtain.icon.fade";
 
-#pragma mark - 图标：主色 + 桌面弧度（不拉伸）
+#pragma mark - 图标：正方形 + 桌面弧度（不拉伸）
 
 // v1.0.178：卡片不再是"把图标拉伸铺满"，而是
-//   · 卡底 = 图标主色（一次 16×16 降采样，主线程、单张、1KB 栈缓冲）；
 //   · 卡内 = 正方形图标，宽 = 卡宽、上下居中、圆角按桌面图标的比例遮罩，绝不拉伸。
 // 起播第一帧它是 68.5×68.5 + 圆角 20（就是桌面图标本人），落地那一帧还是同一个
 // 形状——白描边不会被拉成方框、四角不会冒出黑楔子，因为根本没有拉伸。
 //
-// 上一版那套"逐像素扫描整张原图 + 重绘 + 拷 CFData 再按行距读"的实现在真机上两次
-// 把宿主带走（v1.0.176 打开应用时、v1.0.177 建桌面时，53 张批量跑更是必崩），
-// 已经整段删除。这里只留一个固定 16×16 的小降采样：缓冲大小是编译期常量，
-// 不存在行距/长度推算，也不在后台队列上批量跑。
-
-static const size_t kLCOSCurtainTintSide = 16;
+// v1.0.180：卡底改回**纯黑**。上一版那块 16×16 主色降采样是为了给"不拉伸的图标"
+// 垫一块同色底；用户要的是黑卡（有启动图就换成启动图），这个颜色没有存在理由，
+// 整段删除——顺带把最后一次"读图标像素"从起播路径上拿掉。
+//
 // 桌面图标 68.5 宽、圆角 20 → 0.292。拿不到布局值时用它兜底。
 static const CGFloat kLCOSCurtainIconCornerFallback = 0.292;
 // 按压反馈：和 UI/LCOSAppIconView.m 的 kLCOSIconPressAlpha 是同一个值——
 // 起播第一帧卡里的图标必须和桌面上那颗正在变暗的图标**完全一致**，
 // 差一点就是"卡一出现图标变亮了一下"。
 static const CGFloat kLCOSCurtainIconPressAlpha = 0.30;
-
-static NSMapTable *LCOSCurtainTintCache(void) {
-    static NSMapTable *cache = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        cache = [NSMapTable mapTableWithKeyOptions:(NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality)
-                                      valueOptions:NSPointerFunctionsStrongMemory];
-    });
-    return cache;
-}
-
-// 图标主色：把图标画进 16×16 的 RGBA 缓冲（栈上 1KB），取不透明像素的平均色。
-// 只在主线程、只对点击的那一个图标算一次，结果按 UIImage 缓存。
-// 任何一步拿不到东西就返回 nil —— 卡底退回黑色，卡片照常工作，绝不在这里赌。
-static UIColor *LCOSCurtainTintColor(UIImage *icon) {
-    if (!icon || !icon.CGImage) return nil;
-    @synchronized(LCOSCurtainTintCache()) {
-        id cached = [LCOSCurtainTintCache() objectForKey:icon];
-        if ([cached isKindOfClass:UIColor.class]) return cached;
-        if (cached) return nil;   // NSNull：算过一次但没算出来
-    }
-    UIColor *color = nil;
-    @try {
-        uint8_t pixels[kLCOSCurtainTintSide * kLCOSCurtainTintSide * 4];
-        memset(pixels, 0, sizeof(pixels));
-        CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
-        if (space) {
-            CGContextRef context = CGBitmapContextCreate(pixels, kLCOSCurtainTintSide, kLCOSCurtainTintSide,
-                                                         8, kLCOSCurtainTintSide * 4, space,
-                                                         kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
-            CGColorSpaceRelease(space);
-            if (context) {
-                CGContextSetInterpolationQuality(context, kCGInterpolationHigh);
-                CGContextDrawImage(context, CGRectMake(0, 0, kLCOSCurtainTintSide, kLCOSCurtainTintSide), icon.CGImage);
-                CGContextRelease(context);
-                CGFloat sumR = 0, sumG = 0, sumB = 0;
-                NSUInteger count = 0;
-                for (size_t i = 0; i < kLCOSCurtainTintSide * kLCOSCurtainTintSide; i++) {
-                    const uint8_t *px = pixels + i * 4;
-                    if (px[3] < 128) continue;   // 图标的透明圆角不算
-                    sumR += px[0];
-                    sumG += px[1];
-                    sumB += px[2];
-                    count += 1;
-                }
-                if (count > 0) {
-                    color = [UIColor colorWithRed:(sumR / count) / 255.0
-                                            green:(sumG / count) / 255.0
-                                             blue:(sumB / count) / 255.0
-                                            alpha:1.0];
-                }
-            }
-        }
-    } @catch (NSException *exception) {
-        color = nil;
-    }
-    @synchronized(LCOSCurtainTintCache()) {
-        [LCOSCurtainTintCache() setObject:(color ?: NSNull.null) forKey:icon];
-    }
-    return color;
-}
 
 // 卡内图标圆角 = 桌面图标的同一个比例（圆角 ÷ 图标宽），整段缩放里形状不变。
 static CGFloat LCOSCurtainIconCornerRatio(void) {
@@ -116,18 +53,18 @@ static CGFloat LCOSCurtainIconCornerRatio(void) {
 }
 
 @interface LCOSLaunchCurtain ()
-/// 卡底：冷启动的图标主色 / 启动图容器；热启动没有。起播时整层淡入。
+/// 卡底：冷启动的黑卡 / 启动图容器；热启动没有。起播时整层淡入。
 @property (nonatomic, strong, nullable) UIView *baseView;
 /// 卡底里的启动图（晚到时补进来，跟着 baseView 的 alpha 走）。
 @property (nonatomic, strong, nullable) UIImageView *baseImageView;
 /// 卡内的正方形图标：宽 = 卡宽、上下居中、圆角按桌面比例遮罩，全程不拉伸。
 @property (nonatomic, strong, nullable) UIImageView *iconView;
-/// 图标里的按压反馈层（30% 黑）。点击那一刻它在、起播后 0.10 秒内回亮。
+/// 图标里的按压反馈层（30% 黑）。点击那一刻它在；起播就回亮（0.06 秒），
+/// 和桌面那颗图标同步，不留停顿。
 @property (nonatomic, strong, nullable) UIView *pressView;
 @property (nonatomic, assign) BOOL opaqueBase;
-/// 判据日志用：fill=#RRGGBB src=WxH（取不到主色时 fill=none）。
-@property (nonatomic, copy) NSString *iconDiagnostics;
-/// 图标淡出只允许开始一次：启动图补进来时会再调一次，重加动画会把图标点亮再淡一遍。
+/// 图标淡出只允许开始一次：兜底卡和点击卡可能在同一次启动里都调到这里，
+/// 重加动画会把已经淡掉的图标又点亮再淡一遍。
 @property (nonatomic, assign) BOOL iconFadeStarted;
 @end
 
@@ -145,17 +82,16 @@ static CGFloat LCOSCurtainIconCornerRatio(void) {
     curtain.layer.cornerRadius = LCOSDisplayCornerRadius();
     curtain.opaqueBase = opaqueBase;
     // 卡自己永远透明：底是 baseView 一层，只有它能被淡入淡出。
-    // 以前底色写在这张卡上（backgroundColor = 黑/主色），"淡入"就无从做起——
+    // 以前底色写在这张卡上（backgroundColor = 黑），"淡入"就无从做起——
     // 第一帧就是一块实心色块。
     curtain.backgroundColor = UIColor.clearColor;
-    // 图标主色：冷启动就是卡底；热启动只写进判据日志（卡底是应用的活画面）。
-    UIColor *tint = LCOSCurtainTintColor(icon);
     if (opaqueBase) {
         UIView *base = [[UIView alloc] initWithFrame:CGRectZero];
         base.userInteractionEnabled = NO;
-        // 冷启动没有启动图时就是一块主色底（取不到主色退回黑色，和实时后台卡片的
-        // 深色底同一观感）；热启动没有这一层，露出来的就是应用的活画面。
-        base.backgroundColor = tint ?: UIColor.blackColor;
+        // 冷启动的卡底就是纯黑（和实时后台卡片的深色底同一观感）；应用有启动图时，
+        // 启动图晚到会补进这一层把它换掉（见 -setBaseImage:），换的是图不是颜色。
+        // 热启动没有这一层，露出来的就是应用的活画面。
+        base.backgroundColor = UIColor.blackColor;
         [curtain addSubview:base];
         curtain.baseView = base;
         if (baseImage) {
@@ -185,21 +121,7 @@ static CGFloat LCOSCurtainIconCornerRatio(void) {
         press.userInteractionEnabled = NO;
         [iconView addSubview:press];
         curtain.pressView = press;
-        CGFloat red = 0, green = 0, blue = 0, alpha = 0;
-        CGSize sourceSize = icon.size;
-        if (tint && [tint getRed:&red green:&green blue:&blue alpha:&alpha]) {
-            curtain.iconDiagnostics = [NSString stringWithFormat:
-                @"fill=#%02X%02X%02X src=%.0fx%.0f",
-                (unsigned)(red * 255.0), (unsigned)(green * 255.0), (unsigned)(blue * 255.0),
-                sourceSize.width, sourceSize.height];
-        } else {
-            curtain.iconDiagnostics = [NSString stringWithFormat:
-                @"fill=none src=%.0fx%.0f", sourceSize.width, sourceSize.height];
-        }
     }
-
-    // 没有图标的卡（理论上只可能是兜底）也留一条能分辨的判据，别让日志打出 (null)。
-    if (curtain.iconDiagnostics.length == 0) curtain.iconDiagnostics = @"fill=none";
     return curtain;
 }
 

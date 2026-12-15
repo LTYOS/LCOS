@@ -506,9 +506,9 @@
     self.appearanceCurtainTask = nil;
     if (task) task.alpha = 1.0;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"%@: appearance content overlaid %.0fms at %.2f stampAge=%.0fms icon=%@", self.name,
+        @"%@: appearance content overlaid %.0fms at %.2f stampAge=%.0fms", self.name,
         shown > 0 ? (now - shown) * 1000.0 : -1.0, self.appearanceLastEased,
-        stamp > 0 ? (now - stamp) * 1000.0 : -1.0, curtain.iconDiagnostics]];
+        stamp > 0 ? (now - stamp) * 1000.0 : -1.0]];
     __weak typeof(self) weakSelf = self;
     // 淡出 0.12 秒（v1.0.174 是 0.10）：首帧可能才刚画出来一两帧，拉长一点，
     // 客进程自己那颗启动屏/白帧不会一下被看成"回闪"。
@@ -760,12 +760,26 @@
         self.appearancePendingReveal = NO;
         [self revealAppearanceContentForTask:task];
     }
-    // 正常路径起播就实心：首帧门禁（contentReady=1）已经保证画面在了。
+    // 冷启动（不透明卡）起播就实心：首帧门禁（contentReady=1）已经保证画面在了。
     // 以前用 MIN(1, e*1.8)，e 要走到 0.556 才完全不透明，也就是 61ms 之后——
     // 那时卡片已经从 0.164 长到 0.62（273×593），"从图标出来"的那一段全在
     // 透明度里，真机上就是"感觉不到是从图标位置出来的"。
     // 只有等不到首帧的兜底（fast=1）继续用后半段淡入，避免白纸长大。
-    CGFloat alpha = self.appearanceFastFallback ? (e - 0.25) / 0.75 : 1.0;
+    //
+    // 热启动（透明卡，card.opaqueBase=NO）从这里起是**从透明淡入**的：卡底就是应用
+    // 自己的活画面，-poseAppearanceForTask: 把它置成 alpha=0，v1.0.179 在第一帧
+    // 直接写成 1——真机上就是画面在 0.44–0.52 倍尺寸上"啪"地出现（热启动的"跳一下"）。
+    // 时间基准只能是显示链接的第一帧（appearanceStartTime）：应用窗口到这一刻才存在，
+    // 从点击算会一上来就是半透明画面。
+    static const CFTimeInterval kLiveBaseFadeIn = 0.12;
+    CGFloat alpha;
+    if (self.appearanceFastFallback) {
+        alpha = (e - 0.25) / 0.75;
+    } else if (self.appearanceCurtainView.opaqueBase) {
+        alpha = 1.0;
+    } else {
+        alpha = (now - self.appearanceStartTime) / kLiveBaseFadeIn;
+    }
     if (alpha < 0.0) alpha = 0.0;
     if (alpha > 1.0) alpha = 1.0;
     // 只有"不透明的卡"（冷启动的黑卡/启动图）才需要把任务压住：它盖着真视图，
@@ -787,10 +801,14 @@
 
 - (void)finishAppearanceZoomWithReason:(NSString *)reason {
     self.appearanceFinishReason = reason ?: @"unspecified";
+    // 判据要在撤卡**之前**取值：v1.0.179 是先撤再读，热启动每次收尾都打 "card=0"，
+    // 看上去像"这一趟根本没有卡"，排查时会被它带偏。
+    LCOSLaunchCurtain *finishCard = self.appearanceCurtainView;
+    BOOL finishHadCard = finishCard != nil;
+    BOOL finishCardOpaque = finishCard.opaqueBase;
     // 只有"冷启动那张不透明的卡"要留到真画面接上；热启动的卡是透明的（底下就是
     // 活画面），落地就该撤；被顶掉 / 任务没了 / 兜底都要立刻撤掉。
-    if (![(reason ?: @"") isEqualToString:@"complete"] ||
-        !self.appearanceCurtainView.opaqueBase) {
+    if (![(reason ?: @"") isEqualToString:@"complete"] || !finishCardOpaque) {
         [self removeAppearanceCurtain];
     }
     UIView *task = self.appearanceTask;
@@ -829,10 +847,10 @@
     // 动画期间宿主的重排也被挡住了。这里再落一遍，就是"落地后又缩一次"的第二次运动。
     // 真正需要重排的时机交给下一次进后台 / 回桌面（那两条路本来就会 reassert）。
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"%@: task appearance animated scale=%.3f frame=%@ frames=%lu duration=%.3fs card=%d reason=%@ fps=%.1f worst=%.3fs slow=%lu", self.name,
+        @"%@: task appearance animated scale=%.3f frame=%@ frames=%lu duration=%.3fs card=%d base=%d reason=%@ fps=%.1f worst=%.3fs slow=%lu", self.name,
         task.transform.a, NSStringFromCGRect(task.frame), (unsigned long)frames,
         started > 0 ? (CACurrentMediaTime() - started) : 0.0,
-        self.appearanceCurtainView ? 1 : 0,
+        finishHadCard ? 1 : 0, finishCardOpaque ? 1 : 0,
         self.appearanceFinishReason ?: @"unspecified",
         (started > 0 && frames > 0) ? (double)frames / (CACurrentMediaTime() - started) : 0.0,
         self.appearanceWorstGap, (unsigned long)self.appearanceSlowFrames]];
