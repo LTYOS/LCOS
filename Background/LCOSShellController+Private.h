@@ -99,9 +99,10 @@
 @property (nonatomic, assign) BOOL appearanceCurtainRevealed;
 /// 占位卡盖着的那个任务（任务退出时用它决定要不要撤卡）。
 @property (nonatomic, weak) UIView *appearanceCurtainTask;
-/// 点击那一刻占位卡已经走过的缓出进度（0–1）。显示链接第一帧把它 seed 进时间轴，
+/// 点击那一刻占位卡已经走过的几何进度（0–1）。显示链接第一帧把它 seed 进时间轴，
 /// 冷启动的放大就能从"点击后 175ms 该在的位置"无缝接上，不会重新起一次动画。
-/// 只喂几何：卡内透明度不读它（见 .m 的 -appearanceTick:）。
+/// 只喂几何：卡内透明度按时间从 0 起算（见 .m 的 -appearanceTick:）。
+/// 热启动恒为 0：卡是透明的，应用画面从最小卡片、alpha 0 起播。
 @property (nonatomic, assign) CGFloat appearanceSeedEased;
 /// 热启动"卡内画面透明度"判据只记一次。
 @property (nonatomic, assign) BOOL appearanceLiveLogged;
@@ -109,6 +110,9 @@
 @property (nonatomic, assign) BOOL appearanceGeometryRetried;
 /// 首帧已经到了、但缩放还没走完：先记下来，等落地那一帧再换画面。
 @property (nonatomic, assign) BOOL appearancePendingReveal;
+/// 揭卡门禁的重试截止时刻（0 = 没在重试）。落地之后几何没全屏、或首帧戳不够新，
+/// 就先不换画面，16ms 后再问一次；过了这个时刻就不再等——黑卡绝不能留在屏幕上。
+@property (nonatomic, assign) CFTimeInterval appearanceRevealGateUntil;
 - (void)scheduleNativeGeometryLockForTask:(UIView *)task;
 /// 这一次 presentTask 的宿主激活已经在别处做过（注册表的 presentTaskIfReady）。
 @property (nonatomic, assign) BOOL presentedAfterActivation;

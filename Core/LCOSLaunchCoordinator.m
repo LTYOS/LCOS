@@ -438,12 +438,13 @@ static void LCOSLaunchStepClear(void) {
 // 点击那一刻起播的卡由 **CA 关键帧**驱动（不是显示链接）：
 //   1. 主线程在宿主开窗上被占住 170–260ms，显示链接那段一帧都不走；
 //   2. 卡的几何是固定的：客进程窗口比例 440×956、圆角恒为 62，整段只做**等比缩放**
-//      ——从图标中心、宽 = 图标宽（scale ≈ 0.156）滚到全屏。所以既不用插值宽高，
+//      ——圆心 = 图标中心，从最小卡片（scale 0.25）滚到全屏。所以既不用插值宽高，
 //      也不用插值圆角，落地那一帧正好和客进程窗口重合。
-//   3. 时长 0.24 秒、ease-out，和回桌面（LCOSShellController+Edge.m
-//      -finishTransitionHome: 的 0.24 秒 ease-in）就是同一段时间轴、方向相反。
+//   3. 两段共 0.34 秒：前 0.10 秒卡停在最小卡片、alpha 0→1；后 0.24 秒 ease-out
+//      放大到全屏，和回桌面（LCOSShellController+Edge.m -finishTransitionHome:）
+//      就是同一段时间轴、方向相反。
 // 关键帧与卡底淡入都在 LCOSLaunchCurtain 里；这里只负责起播与交接。
-// 时长与里程碑都在 UI/LCOSLaunchTimeline.h：出场卡、卡底淡入、热启动画面、
+// 时长、最小卡片、淡入段都在 UI/LCOSLaunchTimeline.h：出场卡、卡底淡入、热启动画面、
 // 回桌面落地只认那一个真源。这里只留采样密度。
 static const NSInteger kLCOSCurtainSteps = 30;   // 8ms 一个采样，比 120Hz 还密
 
@@ -497,7 +498,7 @@ static const NSInteger kLCOSCurtainSteps = 30;   // 8ms 一个采样，比 120Hz
     [curtain startScaleAnimationFromCenter:self.fromCenter
                                  fromScale:self.fromScale
                                   toCenter:self.toCenter
-                                  duration:LCOSLaunchTimelineDuration
+                                  duration:LCOSLaunchTimelineTotalDuration
                                      steps:kLCOSCurtainSteps];
 }
 
@@ -546,8 +547,8 @@ static const NSInteger kLCOSCurtainSteps = 30;   // 8ms 一个采样，比 120Hz
     CGFloat iconSide = MIN(iconFrame.size.width, iconFrame.size.height);
     if (iconSide < 20.0 || iconSide > hostRect.size.width * 0.6) return;
     CGPoint fromCenter = CGPointMake(CGRectGetMidX(iconFrame), CGRectGetMidY(iconFrame));
-    // 卡宽 = 图标宽；比例固定，所以起点就是一张 68.5×149 的卡。
-    CGFloat fromScale = iconSide / hostRect.size.width;
+    // 起点 = 最小卡片（scale 0.25）；图标比它还大时以图标为准，绝不从更小的位置起。
+    CGFloat fromScale = MAX(LCOSLaunchTimelineMinCardScale, iconSide / hostRect.size.width);
     CGPoint toCenter = CGPointMake(CGRectGetMidX(hostRect), CGRectGetMidY(hostRect));
     // 冷启动优先用应用自己的启动图（缓存过才有）；没渲染过就先黑卡，等下一次
     // runloop 渲染出来再补进卡底把它换掉——起播已经提交，渲染那 10–40ms 被 CA 的动画
@@ -620,8 +621,10 @@ static const NSInteger kLCOSCurtainSteps = 30;   // 8ms 一个采样，比 120Hz
     [self beginDesktopHandoffVisuals];
     LCOSLaunchStepClear();
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launch: curtain up base=%@ alpha=0->1@%.2f",
-        curtain.opaqueBase ? @"opaque" : @"live", LCOSLaunchTimelineCardMilestone]];
+        @"LCOS Launch: curtain up base=%@ min=%.2f fade=%.2fs zoom=%.2fs",
+        curtain.opaqueBase ? @"opaque" : @"live",
+        LCOSLaunchTimelineMinCardScale, LCOSLaunchTimelineFadeDuration,
+        LCOSLaunchTimelineDuration]];
     // 把这一帧真正提交给渲染服务器。
     // 点击之后同一个 runloop 里紧接着就是 `[appModel launch]`，它会同步建窗口并占住
     // 主线程 143–167ms；不在这里 flush，卡片的第一个可见帧就会是 93–97%
@@ -643,15 +646,16 @@ static const NSInteger kLCOSCurtainSteps = 30;   // 8ms 一个采样，比 120Hz
 + (void)beginDesktopHandoffVisuals {
     if (LCOSDesktopHandoffStarted) return;
     LCOSDesktopHandoffStarted = YES;
-    [[LCOSCore sharedInstance] setDesktopPageScale:LCOSDesktopPageScale animated:YES duration:LCOSLaunchTimelineDuration];
-    [[LCOSCore sharedInstance] setDesktopBackdropBlurProgress:1.0 animated:YES duration:LCOSLaunchTimelineDuration];
+    [[LCOSCore sharedInstance] setDesktopPageScale:LCOSDesktopPageScale animated:YES duration:LCOSLaunchTimelineTotalDuration];
+    [[LCOSCore sharedInstance] setDesktopBackdropBlurProgress:1.0 animated:YES duration:LCOSLaunchTimelineTotalDuration];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"LCOS Launch: desktop handoff scale=%.2f blur=1 duration=%.2fs",
-        LCOSDesktopPageScale, LCOSLaunchTimelineDuration]];
+        LCOSDesktopPageScale, LCOSLaunchTimelineTotalDuration]];
 }
 
-// 把卡交给壳。进度只按**起播时刻到现在**算：CA 关键帧用的就是这条 1-(1-t)^3，
-// 读回来的呈现值和算出来的值本来就该一样；而呈现层在"这一帧还没提交过"时（热启动
+// 把卡交给壳。进度只按**起播时刻到现在**算：CA 关键帧用的就是同一个
+// LCOSLaunchTimelineScaleProgress（淡入段恒 0、之后 1-(1-t)^3），读回来的呈现值
+// 和算出来的值本来就该一样；而呈现层在"这一帧还没提交过"时（热启动
 // 接管得比宿主首次提交还早）会报模型层终态（progress≈1）。
 // v1.0.174–178 用的是"presented 判据 + 摆回图标位重播"，那两条都是第二套时间轴：
 // 冷启动的卡先露一帧、再被硬拉回起点重播，真机上就是"变形图标直接闪现"。
@@ -663,8 +667,8 @@ static const NSInteger kLCOSCurtainSteps = 30;   // 8ms 一个采样，比 120Hz
         return nil;
     }
     CFTimeInterval elapsed = driver.startedAt > 0 ? CACurrentMediaTime() - driver.startedAt : 0;
-    CGFloat t = MIN(1.0, MAX(0.0, elapsed / LCOSLaunchTimelineDuration));
-    CGFloat progress = MAX(0.0, MIN(0.999, LCOSLaunchTimelineEased(t)));
+    // 进度只按时间算（淡入段恒 0、之后 ease-out），和卡自己的关键帧同一个函数。
+    CGFloat progress = MAX(0.0, MIN(0.999, LCOSLaunchTimelineScaleProgress(elapsed)));
     CGFloat span = 1.0 - driver.fromScale;
     CGFloat scale = driver.fromScale + span * progress;
     CGPoint center = CGPointMake(driver.fromCenter.x + (driver.toCenter.x - driver.fromCenter.x) * progress,

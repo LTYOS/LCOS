@@ -7,9 +7,10 @@
 //   1. 起播用的 CA 关键帧（transform.scale + position），主线程被宿主建窗占住
 //      时也照走；
 //   2. 卡底：**纯黑**（v1.0.180 起不再用图标主色）；应用有启动图时，启动图晚到就
-//      补进黑底把它换掉。v1.0.183 起卡底的透明度**跟着卡的缩放进度**走（CA 关键帧，
-//      和 transform 同一组 keyTimes）：从 e=0 透明到 e=0.62 正好不透明，之前是
-//      "e=0.15 才开始、图标先走"，卡内那套图标与按压层整组删除；
+//      补进黑底把它换掉。v1.0.184 起卡底的透明度只跟**时间**走（CA 关键帧，和
+//      transform 同一组 keyTimes）：前 0.10 秒卡停在最小卡片、alpha 0→1，之后
+//      只剩缩放。以前透明度挂在缩放进度上，0.24 秒里从 0 淡到实心，热启动接管
+//      时早已过半，屏幕上就是"画面突然半透明地出现"；
 //   3. 逐帧接管与交棒：撤关键帧、按显示链接算出的进度写几何。
 //
 
@@ -34,9 +35,6 @@ static NSString *const LCOSCurtainBaseFadeKey = @"lcos.curtain.base.fade";
 @property (nonatomic, assign) BOOL opaqueBase;
 /// 起播关键帧的采样段数：卡底淡入必须用同一组 keyTimes，两条曲线才对得上。
 @property (nonatomic, assign) NSInteger scaleSteps;
-/// 起播后前 ~100ms 的逐帧判据（只在起播那一次挂）。
-- (void)probeLaunchFrames;
-- (void)logFrameProbeAtIndex:(NSInteger)index;
 @end
 
 @implementation LCOSLaunchCurtain
@@ -90,24 +88,25 @@ static NSString *const LCOSCurtainBaseFadeKey = @"lcos.curtain.base.fade";
     self.baseView.alpha = 0.0;
 }
 
-// 卡底和卡片同一条 CA 曲线：透明度只由进度决定，从最小卡片（e=0）的 0 淡到
-// e=0.62 的 1.0，之后到全屏只剩纯缩放。以前卡里还有正方形图标，卡底要等
-// e=0.15 才敢开始，否则图标周围会先露出两条黑边；图标删掉后这两个起点合一。
+// 卡底和卡片同一条 CA 曲线：透明度只由时间决定——前 0.10 秒（卡停在最小卡片）
+// 从 0 线性到 1，之后到全屏恒定 1。geometry 与 alpha 都从同一个 beginTime 起算，
+// 主线程被宿主建窗占住时渲染服务器自己往前走，两条曲线不会错开。
 - (void)fadeBaseInAlongScaleCurve {
     UIView *base = self.baseView;
     if (!base) return;
     NSInteger steps = MAX(2, self.scaleSteps);
+    CFTimeInterval total = LCOSLaunchTimelineTotalDuration;
     NSMutableArray<NSNumber *> *values = [NSMutableArray arrayWithCapacity:(NSUInteger)steps + 1];
     NSMutableArray<NSNumber *> *times = [NSMutableArray arrayWithCapacity:(NSUInteger)steps + 1];
     for (NSInteger i = 0; i <= steps; i++) {
         CGFloat t = (CGFloat)i / (CGFloat)steps;
         [times addObject:@(t)];
-        [values addObject:@(LCOSLaunchTimelineCardAlpha(LCOSLaunchTimelineEased(t)))];
+        [values addObject:@(LCOSLaunchTimelineCardAlpha(t * total))];
     }
     CAKeyframeAnimation *fade = [CAKeyframeAnimation animationWithKeyPath:@"opacity"];
     fade.values = values;
     fade.keyTimes = times;
-    fade.duration = LCOSLaunchTimelineDuration;
+    fade.duration = total;
     fade.fillMode = kCAFillModeForwards;
     fade.removedOnCompletion = NO;
     base.layer.opacity = 1.0f;
@@ -159,8 +158,9 @@ static NSString *const LCOSCurtainBaseFadeKey = @"lcos.curtain.base.fade";
     NSMutableArray *times = [NSMutableArray arrayWithCapacity:steps + 1];
     for (NSInteger i = 0; i <= steps; i++) {
         CGFloat t = (CGFloat)i / (CGFloat)steps;
-        // ease-out 三次方：和显示链接接管后的曲线是同一条，交接时进度才对得上。
-        CGFloat e = LCOSLaunchTimelineEased(t);
+        // 和显示链接接管后算的是同一个函数（淡入段恒 0、之后 ease-out），
+        // 交接时 scale 与 center 才对得上。
+        CGFloat e = LCOSLaunchTimelineScaleProgress(t * duration);
         [times addObject:@(t)];
         [scales addObject:[NSValue valueWithCATransform3D:
             CATransform3DMakeScale(fromScale + (1.0 - fromScale) * e,
@@ -190,32 +190,6 @@ static NSString *const LCOSCurtainBaseFadeKey = @"lcos.curtain.base.fade";
     [self.layer addAnimation:transformAnimation forKey:LCOSCurtainTransformKey];
     [self.layer addAnimation:keyframe(@"position", positions) forKey:LCOSCurtainPositionKey];
     [CATransaction commit];
-    [self probeLaunchFrames];
-}
-
-// 判据：起播前 ~100ms 里每一帧实际渲染成什么样。scale 走到多少、卡底已经多实、
-// 卡整体还剩多少不透明度——冷启动首帧"有没有先露桌面"只能靠这几帧分辨。
-// scale=-1 表示这一帧还没提交（presentationLayer 为空）。
-- (void)probeLaunchFrames {
-    NSArray<NSNumber *> *stepsMs = @[@0, @8, @16, @32, @56, @96];
-    __weak typeof(self) weakSelf = self;
-    for (NSUInteger i = 0; i < stepsMs.count; i++) {
-        CFTimeInterval delay = stepsMs[i].doubleValue / 1000.0;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            LCOSLaunchCurtain *live = weakSelf;
-            if (!live) return;
-            [live logFrameProbeAtIndex:(NSInteger)i];
-        });
-    }
-}
-
-- (void)logFrameProbeAtIndex:(NSInteger)index {
-    CALayer *presented = self.layer.presentationLayer;
-    CALayer *baseLayer = self.baseView.layer.presentationLayer ?: self.baseView.layer;
-    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launch: frame i=%ld scale=%.3f base=%.2f",
-        (long)index, presented ? presented.transform.m11 : -1.0,
-        baseLayer ? baseLayer.opacity : -1.0f]];
 }
 
 // 判据：动画真正开始（= 这一帧真的提交出去了）距离点击多少毫秒。
@@ -226,8 +200,14 @@ static NSString *const LCOSCurtainBaseFadeKey = @"lcos.curtain.base.fade";
     self.firstFrameLogged = YES;
     CFTimeInterval delay = self.scaleStartTime > 0
         ? (CACurrentMediaTime() - self.scaleStartTime) * 1000.0 : -1.0;
+    // 起播那一刻**真正提交出去的呈现值**：这一行替代 v1.0.183 的 6 个定时探针
+    // （定时器在主线程被占住时全部堆到解卡后，5 个 tick 读的是同一帧，等于没测）。
+    CALayer *presented = self.layer.presentationLayer;
+    CALayer *baseLayer = self.baseView.layer.presentationLayer ?: self.baseView.layer;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launch: card animation started at +%.0fms", delay]];
+        @"LCOS Launch: card animation started at +%.0fms presented scale=%.3f base=%.2f",
+        delay, presented ? presented.transform.m11 : -1.0,
+        baseLayer ? baseLayer.opacity : -1.0f]];
 }
 
 - (void)stopScaleAnimation {
