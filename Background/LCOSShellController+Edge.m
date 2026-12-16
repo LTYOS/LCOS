@@ -34,6 +34,62 @@ static CGRect LCOSRectMappedToFullPage(CGRect rect, CGPoint center, CGFloat scal
 // 真机上看起来像弹一下）。
 static const CGFloat kLCOSHomeLandingScale = 0.94;
 
+// 回桌面这段的透明度关键帧（见 -finishTransitionHome:cancelled:）。
+static NSString * const kLCOSHomeFadeKey = @"lcos.home.fade";
+
+// 淡出起点：卡片缩到"最小卡片"（LCOSSwitcherCardScale）那一刻才开始淡。
+// 松手时已经比最小卡片小就整段淡；最晚到行程的 55% 起步——ease-in 上那是约
+// 0.66 的时间点，还留三分之一时长，不会变成最后一帧才灭。
+static CGFloat LCOSHomeFadeStartFraction(CGFloat startScale, CGFloat endScale) {
+    if (startScale <= LCOSSwitcherCardScale + 0.001 || startScale - endScale <= 0.001) return 0.0;
+    CGFloat fraction = (startScale - LCOSSwitcherCardScale) / (startScale - endScale);
+    return MAX(0.0, MIN(0.55, fraction));
+}
+
+// ease-in = cubic-bezier(0.42, 0, 1, 1)：y(t) = 3t² − 2t³，x(t) = 1.26t + 0.48t² − 0.74t³。
+// 关键帧的 keyTimes 走时间，而"缩到卡片大小"是行程比例，ease-in 下两者不是一回事：
+// 给行程比例，二分反解 y(t)，再返回 x(t)。
+static CGFloat LCOSEaseInTimeForProgress(CGFloat progress) {
+    if (progress <= 0.0) return 0.0;
+    if (progress >= 1.0) return 1.0;
+    CGFloat lo = 0.0, hi = 1.0;
+    for (NSInteger i = 0; i < 20; i++) {
+        CGFloat mid = (lo + hi) * 0.5;
+        CGFloat y = 3.0 * mid * mid - 2.0 * mid * mid * mid;
+        if (y < progress) lo = mid; else hi = mid;
+    }
+    CGFloat t = (lo + hi) * 0.5;
+    return 1.26 * t + 0.48 * t * t - 0.74 * t * t * t;
+}
+
+// 卡片回桌面时的淡出：前段整段保持 1.0（这一段还在缩），缩到最小卡片那一刻
+// 才开始淡到 0。以前直接在 UIView 块里写 alpha = 0，等于从第一帧就淡——
+// 卡片还没缩到卡片位就已经半透明（真机上"没缩完就淡掉了"）。
+static void LCOSInstallHomeFade(UIView *view, CGFloat startScale, CGFloat endScale, CFTimeInterval duration) {
+    if (!view || duration <= 0.001) return;
+    CGFloat fraction = LCOSHomeFadeStartFraction(startScale, endScale);
+    CAKeyframeAnimation *fade = [CAKeyframeAnimation animationWithKeyPath:@"opacity"];
+    if (fraction <= 0.001) {
+        fade.values = @[@1.0, @0.0];
+        fade.keyTimes = @[@0.0, @1.0];
+        fade.timingFunctions = @[[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear]];
+    } else {
+        CGFloat start = MAX(0.001, MIN(0.999, LCOSEaseInTimeForProgress(fraction)));
+        fade.values = @[@1.0, @1.0, @0.0];
+        fade.keyTimes = @[@0.0, @(start), @1.0];
+        fade.timingFunctions = @[[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear],
+                                 [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear]];
+    }
+    fade.duration = duration;
+    fade.beginTime = CACurrentMediaTime();
+    [view.layer addAnimation:fade forKey:kLCOSHomeFadeKey];
+    // 模型值同步写 0：关键帧收尾后落到 0，和以前 alpha=0 的结果一致。
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    view.alpha = 0.0;
+    [CATransaction commit];
+}
+
 
 @implementation LCOSShellController (Edge)
 
@@ -53,13 +109,8 @@ static const CGFloat kLCOSHomeLandingScale = 0.94;
         self.openingSwitcher = YES;
         self.navigationBar.transform = CGAffineTransformIdentity;
         self.navigationBar.alpha = 1;
-        // 桌面滑动：起手就把后台背景装成透明，之后按滑动距离渐显（桌面慢慢变模糊）。
-        UIView *host = [self.tasks runningTasksFromLCOS:self.fromLCOS].firstObject.superview;
-        if (host) {
-            [LCOSBackgroundView installBackdropInHost:host];
-            [LCOSBackgroundView setBackdropAlpha:0 inHost:host duration:0];
-            self.edgeBackdropHost = host;
-        }
+        // 桌面滑动：后台背景就是桌面页自己那层模糊，起手时它还是清晰的，
+        // 之后按滑动距离变模糊（见 -handleEdge: 里那条 blur 进度）。
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: edge begin (desktop to switcher)", self.name]];
         return;
     }
@@ -78,12 +129,14 @@ static const CGFloat kLCOSHomeLandingScale = 0.94;
         self.edgeBlockedTaskWindow = taskWindow;
         taskWindow.userInteractionEnabled = NO;
     }
-    // 手势一起手就把后台背景装上：应用开始变小时，外面已经是后台那一层，
-    // 进后台不换层，模糊不会"啪"地出现。
-    UIView *host = self.activeTask.superview;
-    if (host) {
-        [LCOSBackgroundView installBackdropInHost:host];
-        self.edgeBackdropHost = host;
+    // 手势一起手就把后台背景摆好：应用开始变小时，四周露出来的就是"0.93 + 全模糊"
+    // 的桌面页（v1.0.183 起宿主不再往任务宿主里装第二层材质，后台背景只有这一层）。
+    // 这会儿应用还是整屏，摆档位看不见；不摆的话，从后台点卡片回应用之后桌面
+    // 已经被还原成 1.0/清晰，再滑进来就会看到一张又大又清楚的桌面。
+    if (self.fromLCOS) {
+        [[LCOSCore sharedInstance] showDesktopBehindBackground];
+        [[LCOSCore sharedInstance] setDesktopPageScale:LCOSDesktopPageScale animated:NO duration:0];
+        [[LCOSCore sharedInstance] setDesktopBackdropBlurProgress:1.0 animated:NO duration:0];
     }
     self.navigationBar.transform = CGAffineTransformIdentity;
     self.navigationBar.alpha = 1;
@@ -180,9 +233,7 @@ static const CGFloat kLCOSHomeLandingScale = 0.94;
             // 桌面起手：背景随距离淡入，松手后卡片进场；取消时 resetTransition 会把这一层移除。
             // 到全模糊的距离只需屏宽的 10.5%（440 宽约 46pt），比上一版再短一半。
             CGFloat progress = MIN(1.0, self.travel / MAX(20.0, self.overlay.bounds.size.width * 0.105));
-            if (self.edgeBackdropHost) {
-                [LCOSBackgroundView setBackdropAlpha:progress inHost:self.edgeBackdropHost duration:0];
-            }
+            [[LCOSCore sharedInstance] setDesktopBackdropBlurProgress:progress animated:NO duration:0];
             // 桌面页和模糊同步：100% → 0.93（progress=1），松手由 showBackground 收回到 0.93。
             [[LCOSCore sharedInstance] setDesktopPageScale:(1.0 - (1.0 - LCOSDesktopPageScale) * progress) animated:NO duration:0];
             return;
@@ -330,9 +381,9 @@ static const CGFloat kLCOSHomeLandingScale = 0.94;
 
 - (void)finishTransitionHome:(BOOL)home cancelled:(BOOL)cancelled {
     if (!home) {
-        // 这次手势没有进后台：背景层先留着，等应用铺满屏幕再撤。
-        // 先撤的话，卡片缩回全屏这一路上四周露出来的是壁纸，不是统一的后台背景。
-        UIView *heldBackdropHost = self.edgeBackdropHost;
+        // 这次手势没有进后台：应用弹回全屏。后台背景现在是桌面页本身，它一直在
+        // 任务层下面，应用一铺满就看不见了——以前那层"按住材质、等应用铺满再淡出"
+        // 的尾巴（0.12 秒淡出 + 0.16 秒后清理）连同材质一起删掉。
         CGAffineTransform original = self.taskState ? [self.taskState[@"transform"] CGAffineTransformValue] : CGAffineTransformIdentity;
         CGFloat originalAlpha = self.taskState ? [self.taskState[@"alpha"] doubleValue] : 1;
         CGFloat originalRadius = self.taskState ? [self.taskState[@"radius"] doubleValue] : 0;
@@ -342,11 +393,6 @@ static const CGFloat kLCOSHomeLandingScale = 0.94;
             self.activeTask.layer.cornerRadius = originalRadius;
             self.navigationBar.transform = CGAffineTransformIdentity;
         } completion:^(BOOL finished) {
-            // 应用已经铺满：背景用 0.12 秒淡出，再真正清掉。
-            [LCOSBackgroundView setBackdropAlpha:0 inHost:heldBackdropHost duration:0.12];
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.16 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                [self clearEdgeBackdrop];
-            });
             [self cancelTransition];
             // 手势没走成也要留下"条在这里"的提示：交给 core 的单一调度，1.5 秒后淡出，
             // 而不是自己再排一个没人取消的定时器。
@@ -357,7 +403,6 @@ static const CGFloat kLCOSHomeLandingScale = 0.94;
     }
     if (!LCOSCore.sharedInstance.desktopInHostWindow) {
         // 退回模式：桌面藏在 overlay 里，任何淡出都会先露出 LiveContainer。
-        [self clearEdgeBackdrop];
         [self returnHome];
         return;
     }
@@ -373,10 +418,9 @@ static const CGFloat kLCOSHomeLandingScale = 0.94;
         // 「卡到图标还在 缩放模糊3，然后桌面才出来」。
         [[LCOSCore sharedInstance] setDesktopBackdropBlurProgress:0 animated:YES duration:0.24];
     }
-    // 结构式层级：桌面就在任务层下面，任务缩小、淡出时露出的是桌面。
+    // 结构式层级：桌面就在任务层下面，任务缩小、淡出时露出的是桌面页本身。
     // 从当前缩放继续缩一点再淡出，不能先弹回 0.94 再淡（那会先放大一下）。
     CGFloat currentScale = self.activeTask.transform.a;
-    UIView *backdropHost = self.edgeBackdropHost;
     // 应用回桌面：它在当前页有图标就缩回图标位置，没有就维持原来的中心收缩。
     CGRect homeIcon = CGRectZero;
     LCOSAppModel *homeModel = nil;
@@ -413,35 +457,36 @@ static const CGFloat kLCOSHomeLandingScale = 0.94;
         LCOSLauncherView *launcher = LCOSCore.sharedInstance.launcherView;
         // 这段是我们自己在缩任务视图：原生回弹看门狗必须让路，收尾时再放开。
         [[LCOSVirtualWindowCoordinator shared] beginHostTransformHold];
+        UIView *fadingTask = self.activeTask;
         [UIView animateWithDuration:0.24 delay:0 options:UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionBeginFromCurrentState animations:^{
-            self.activeTask.transform = CGAffineTransformMakeScale(landingScale, landingScale);
-            self.activeTask.center = CGPointMake(CGRectGetMidX(finalIcon), CGRectGetMidY(finalIcon));
-            self.activeTask.alpha = 0;
+            fadingTask.transform = CGAffineTransformMakeScale(landingScale, landingScale);
+            fadingTask.center = CGPointMake(CGRectGetMidX(finalIcon), CGRectGetMidY(finalIcon));
             self.navigationBar.alpha = 0;
-            [LCOSBackgroundView setBackdropAlpha:0 inHost:backdropHost duration:0];
             // 真图标自己缩到落地大小：和任务同一条曲线，落地那一帧它正好等于任务落点。
             [launcher setIconScale:kLCOSHomeLandingScale forAppModel:homeModel];
         } completion:^(BOOL finished) {
+            [fadingTask.layer removeAnimationForKey:kLCOSHomeFadeKey];
             [[LCOSVirtualWindowCoordinator shared] endHostTransformHold];
-            [self clearEdgeBackdrop];
             [self returnHome];
             // 图标落地：停在 0.94，从同一个 0.94 长回 1.0（单向，不回缩）。
             if (homeModel) [launcher bounceIconForAppModel:homeModel fromScale:kLCOSHomeLandingScale];
         }];
+        // 透明度单独一条关键帧：先实心缩小，缩到最小卡片那一档才开始淡。
+        LCOSInstallHomeFade(fadingTask, currentScale, landingScale, 0.24);
         return;
     }
+    CGFloat endScale = currentScale * 0.86;
     [[LCOSVirtualWindowCoordinator shared] beginHostTransformHold];
+    UIView *fadingTask = self.activeTask;
     [UIView animateWithDuration:0.24 delay:0 options:UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionBeginFromCurrentState animations:^{
-        self.activeTask.transform = CGAffineTransformMakeScale(currentScale * 0.86, currentScale * 0.86);
-        self.activeTask.alpha = 0;
+        fadingTask.transform = CGAffineTransformMakeScale(endScale, endScale);
         self.navigationBar.alpha = 0;
-        // 背景和应用同一段淡出，露出的是已经长回 100% 的桌面。
-        [LCOSBackgroundView setBackdropAlpha:0 inHost:backdropHost duration:0];
     } completion:^(BOOL finished) {
+        [fadingTask.layer removeAnimationForKey:kLCOSHomeFadeKey];
         [[LCOSVirtualWindowCoordinator shared] endHostTransformHold];
-        [self clearEdgeBackdrop];
         [self returnHome];
     }];
+    LCOSInstallHomeFade(fadingTask, currentScale, endScale, 0.24);
     return;
 }
 
