@@ -64,7 +64,7 @@
 @property (nonatomic, assign) CFTimeInterval appearanceStartTime;
 /// 上一帧的时刻。主线程被冷启动的工作占满时，用它算出卡顿时长。
 @property (nonatomic, assign) CFTimeInterval appearanceLastTick;
-/// 动画自己的累计时间（毫秒级累加，单帧封顶），卡顿时慢放而不是跳过一整段。
+/// 这一段已经走过的时间（= 现在 - 点击时刻），和卡在 CA 里走的是同一面墙钟。
 @property (nonatomic, assign) CFTimeInterval appearanceElapsed;
 /// 真正画过的帧数（判据日志用：0 表示一帧都没播）。
 @property (nonatomic, assign) NSUInteger appearanceTickCount;
@@ -72,7 +72,7 @@
 /// 收尾时一起写日志——只有它能把"系统把显示链接按在 60Hz"和"主线程没跟上"分开。
 @property (nonatomic, assign) CFTimeInterval appearanceWorstGap;
 @property (nonatomic, assign) NSUInteger appearanceSlowFrames;
-/// 上一帧的缓出进度 e。单帧步进封顶从这里算，60Hz 下每帧最多推进 0.055。
+/// 上一帧的路径进度。只用来防回退（浮点抖动），不再做单帧封顶。
 @property (nonatomic, assign) CGFloat appearanceLastEased;
 /// 这一次是"等不到首帧"的兜底：从 0.92 居中快速淡入（0.18 秒），
 /// 不再把一张白纸从图标位置放大。
@@ -99,11 +99,10 @@
 @property (nonatomic, assign) BOOL appearanceCurtainRevealed;
 /// 占位卡盖着的那个任务（任务退出时用它决定要不要撤卡）。
 @property (nonatomic, weak) UIView *appearanceCurtainTask;
-/// 点击那一刻占位卡已经走过的几何进度（0–1）。显示链接第一帧把它 seed 进时间轴，
-/// 冷启动的放大就能从"点击后 175ms 该在的位置"无缝接上，不会重新起一次动画。
-/// 只喂几何：卡内透明度按时间从 0 起算（见 .m 的 -appearanceTick:）。
-/// 热启动恒为 0：卡是透明的，应用画面从最小卡片、alpha 0 起播。
-@property (nonatomic, assign) CGFloat appearanceSeedEased;
+/// 点击那一刻到接管时刻的秒数（= 占位卡已经走过的时间）。显示链接用它把计时基准
+/// 挪到点击那一刻：热启动不再从自己的第一帧重播 0.34 秒，冷启动接管时卡已到全屏
+/// 就直接落在全屏。没有点击卡（兜底）时为 0。
+@property (nonatomic, assign) CFTimeInterval appearanceTapElapsed;
 /// 热启动"卡内画面透明度"判据只记一次。
 @property (nonatomic, assign) BOOL appearanceLiveLogged;
 /// 揭卡前几何不对时 re-assert 过一次没有（只修一次，修不动也照常揭卡）。
@@ -123,11 +122,9 @@
 - (void)awaitAppearanceContentForTask:(UIView *)task;
 /// 兜底：点击那张卡没接住（超时撤掉/被顶掉）时自己建一张，挂在 overlay 上。
 - (void)attachAppearanceCurtainForTask:(UIView *)task model:(LCOSAppModel *)model;
-/// 接管点击那一刻起播的占位卡：动画从它的进度接着走（overlay 里的卡由 tick 接过来）。
-- (void)adoptAppearanceCurtain:(LCOSLaunchCurtain *)curtain
-                       forTask:(UIView *)task
-                      progress:(CGFloat)progress;
-/// 首帧到：任务露出来，占位卡 0.12 秒淡出后移除（落地之后才换，免得半空中换画面）。
+/// 接管点击那一刻起播的占位卡：几何抄任务眼前那一格，时间轴由 tick 按墙钟接着走。
+- (void)adoptAppearanceCurtain:(LCOSLaunchCurtain *)curtain forTask:(UIView *)task;
+/// 首帧到：任务露出来，占位卡 0.05 秒淡出后移除（落地之后才换，免得半空中换画面）。
 - (void)revealAppearanceContentForTask:(UIView *)task;
 /// 立刻撤掉占位卡（每一段新出场、回桌面、进后台、动画异常收尾都要调）。
 - (void)removeAppearanceCurtain;
