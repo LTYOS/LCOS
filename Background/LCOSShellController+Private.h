@@ -25,13 +25,9 @@
 @property (nonatomic, strong) UIView *taskStage;
 @property (nonatomic, weak) UIView *activeTask;
 @property (nonatomic, strong) LCOSBackgroundView *switcher;
-/// 这次手势起手时装上背景层的那个任务宿主；取消或退出后台时从这里撤掉。
-@property (nonatomic, weak) UIView *edgeBackdropHost;
 /// 起手时被关掉交互的任务窗口。dwell 把后台拉起来的那根手指还在按着，
 /// 起手就关窗，尾巴落不到应用上；后台呈现前先恢复，再由触摸幕统一接管。
 @property (nonatomic, weak) UIWindow *edgeBlockedTaskWindow;
-/// 撤掉背景层（取消、回桌面、退出后台）。
-- (void)clearEdgeBackdrop;
 @property (nonatomic, strong) NSTimer *dwellTimer;
 @property (nonatomic, assign) BOOL transitionActive;
 /// 本次触摸是否还在手指下（Began..Ended）。转场自愈要用它区分"正在滑"和"卡住"。
@@ -105,15 +101,13 @@
 @property (nonatomic, weak) UIView *appearanceCurtainTask;
 /// 点击那一刻占位卡已经走过的缓出进度（0–1）。显示链接第一帧把它 seed 进时间轴，
 /// 冷启动的放大就能从"点击后 175ms 该在的位置"无缝接上，不会重新起一次动画。
+/// 只喂几何：卡内透明度不读它（见 .m 的 -appearanceTick:）。
 @property (nonatomic, assign) CGFloat appearanceSeedEased;
-/// 热启动应用画面的淡入起点（= 接管那一刻的进度）。画面从这一帧起算、到卡片里程碑
-/// 正好实心；它必须留在整个出场段，所以不能复用会被首帧清零的 appearanceSeedEased。
-@property (nonatomic, assign) CGFloat appearanceLiveSeed;
-/// 热启动"画面透明度"判据只记一次。
+/// 热启动"卡内画面透明度"判据只记一次。
 @property (nonatomic, assign) BOOL appearanceLiveLogged;
 /// 揭卡前几何不对时 re-assert 过一次没有（只修一次，修不动也照常揭卡）。
 @property (nonatomic, assign) BOOL appearanceGeometryRetried;
-/// 首帧已经到了、但缩放还没走完：先记下来，到 90% 那一帧再换画面。
+/// 首帧已经到了、但缩放还没走完：先记下来，等落地那一帧再换画面。
 @property (nonatomic, assign) BOOL appearancePendingReveal;
 - (void)scheduleNativeGeometryLockForTask:(UIView *)task;
 /// 这一次 presentTask 的宿主激活已经在别处做过（注册表的 presentTaskIfReady）。
@@ -129,7 +123,7 @@
 - (void)adoptAppearanceCurtain:(LCOSLaunchCurtain *)curtain
                        forTask:(UIView *)task
                       progress:(CGFloat)progress;
-/// 首帧到：任务露出来，占位卡 0.12 秒淡出后移除（90% 之前不换，免得半空中换画面）。
+/// 首帧到：任务露出来，占位卡 0.12 秒淡出后移除（落地之后才换，免得半空中换画面）。
 - (void)revealAppearanceContentForTask:(UIView *)task;
 /// 立刻撤掉占位卡（每一段新出场、回桌面、进后台、动画异常收尾都要调）。
 - (void)removeAppearanceCurtain;

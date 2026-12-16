@@ -442,18 +442,10 @@ static void LCOSLaunchStepClear(void) {
 //      也不用插值圆角，落地那一帧正好和客进程窗口重合。
 //   3. 时长 0.24 秒、ease-out，和回桌面（LCOSShellController+Edge.m
 //      -finishTransitionHome: 的 0.24 秒 ease-in）就是同一段时间轴、方向相反。
-// 关键帧与图标进出都在 LCOSLaunchCurtain 里；这里只负责起播与交接。
+// 关键帧与卡底淡入都在 LCOSLaunchCurtain 里；这里只负责起播与交接。
 // 时长与里程碑都在 UI/LCOSLaunchTimeline.h：出场卡、卡底淡入、热启动画面、
 // 回桌面落地只认那一个真源。这里只留采样密度。
 static const NSInteger kLCOSCurtainSteps = 30;   // 8ms 一个采样，比 120Hz 还密
-// 按压反馈：起播第一帧图标就带着桌面上那 30% 的暗，随即和桌面那颗一起回亮。
-// v1.0.180 起不再先停 0.04 秒——图标很快就淡出，停顿只会让"暗一下"变成"暗着不动"。
-static const CFTimeInterval kLCOSCurtainPressRecover = 0.06;
-// 图标淡出：v1.0.182 起从起播第一帧就开始、0.03 秒走完。以前是 0.02 秒后开始、
-// 0.04 秒走完（0.06 秒才消失），和卡底不透明几乎同一刻——真机上就是
-// "图标一直亮着放大，到卡变黑才走"。
-static const CFTimeInterval kLCOSCurtainIconFadeOutDelay = 0.00;
-static const CFTimeInterval kLCOSCurtainIconFadeOut = 0.03;
 
 @interface LCOSLaunchCurtainDriver : NSObject
 @property (nonatomic, strong, nullable) LCOSLaunchCurtain *curtain;
@@ -559,17 +551,15 @@ static const CFTimeInterval kLCOSCurtainIconFadeOut = 0.03;
     CGPoint toCenter = CGPointMake(CGRectGetMidX(hostRect), CGRectGetMidY(hostRect));
     // 冷启动优先用应用自己的启动图（缓存过才有）；没渲染过就先黑卡，等下一次
     // runloop 渲染出来再补进卡底把它换掉——起播已经提交，渲染那 10–40ms 被 CA 的动画
-    // 和卡底的淡入（0.12 秒）盖住。
+    // 和卡底的淡入（0.24 秒同一条曲线）盖住。
     UIImage *baseImage = opaqueBase ? [model cachedLaunchImage] : nil;
     LCOSLaunchStepMark(1);
     LCOSLaunchCurtain *curtain = [LCOSLaunchCurtain curtainWithBaseImage:baseImage
-                                                                    icon:model.icon
                                                               opaqueBase:opaqueBase];
     curtain.frame = hostRect;
-    // 卡底藏起来、图标的按压暗度接过来：这一刻屏幕上还是桌面自己的图标，
-    // 两者像素级一样，卡上屏时不会有任何"换了一张图"的痕迹。
+    // 卡底先归零：这一刻屏幕上还是桌面自己的图标，卡上屏时是透明的，不会先闪一块黑。
     [curtain prepareForTapReveal];
-    // 起播（-kickoffLaunchVisualsForModel:）就在同一个 runloop 的下一句，
+    // 起播（-kickoffLaunchVisuals）就在同一个 runloop 的下一句，
     // 这一帧永远不会被提交。
     curtain.alpha = 0.0;
     LCOSLaunchStepMark(2);
@@ -581,9 +571,9 @@ static const CFTimeInterval kLCOSCurtainIconFadeOut = 0.03;
                                                     toCenter:toCenter];
     LCOSLaunchStepClear();
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launch: curtain prepared base=%@ from=%@ scale=%.3f icon=%d",
+        @"LCOS Launch: curtain prepared base=%@ from=%@ scale=%.3f",
         baseImage ? @"launch" : (opaqueBase ? @"black" : @"live"),
-        NSStringFromCGPoint(fromCenter), fromScale, model.icon ? 1 : 0]];
+        NSStringFromCGPoint(fromCenter), fromScale]];
     if (opaqueBase && !baseImage) {
         // 启动图还没渲染过：补一次。渲染成功就换成启动图（baseView 里的图跟着容器
         // 的 alpha 走，卡底正在淡入时补进来也不会掉一帧）；没渲染出来就一直是黑卡。
@@ -610,9 +600,9 @@ static const CFTimeInterval kLCOSCurtainIconFadeOut = 0.03;
 // v1.0.176–178 是"点击那一刻建卡（alpha=0）→ 70ms 后按压反馈走完再起播"。真机上
 // 热启动整条链（点击 → 启动请求 → 宿主回调 → presentTask）在同一个 runloop 里跑完，
 // 那 70ms 块跑到时桌面早让给应用了，于是判"已让位"把卡撤掉——热启动一帧卡都没有。
-// 现在按压反馈由卡里的图标自己承接（见 LCOSLaunchCurtain -prepareForTapReveal），
-// 起播不再等任何人，也就不会再有"起播块被跳过"这条路。
-+ (BOOL)kickoffLaunchVisualsForModel:(LCOSAppModel *)model {
+// 现在起播不再等任何人（卡里没有图标，第一帧就是透明的卡底，见
+// LCOSLaunchCurtain -prepareForTapReveal），也就不会再有"起播块被跳过"这条路。
++ (BOOL)kickoffLaunchVisuals {
     CFTimeInterval kickoff = CACurrentMediaTime();
     LCOSLaunchCurtainDriver *driver = [LCOSLaunchCurtainDriver sharedDriver];
     LCOSLaunchCurtain *curtain = driver.curtain;
@@ -627,17 +617,11 @@ static const CFTimeInterval kLCOSCurtainIconFadeOut = 0.03;
     LCOSLaunchStepClear();
     LCOSLaunchStepMark(4);
     [curtain fadeBaseInAlongScaleCurve];
-    // 按压反馈的尾巴：和桌面那颗图标一起回亮（0.06 秒），不再先停 0.04 秒。
-    [curtain recoverIconPressAfter:0 duration:kLCOSCurtainPressRecover];
-    // 图标从起播第一帧就淡出（0.03 秒走完），必须比卡底先消失。
-    [curtain fadeIconOutIn:kLCOSCurtainIconFadeOut delay:kLCOSCurtainIconFadeOutDelay];
     [self beginDesktopHandoffVisuals];
     LCOSLaunchStepClear();
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launch: curtain up base=%@ icon=%d iconFade=%.2f@%.2f baseAlpha=1@%.2f",
-        curtain.opaqueBase ? @"opaque" : @"live", model.icon ? 1 : 0,
-        kLCOSCurtainIconFadeOut, kLCOSCurtainIconFadeOutDelay,
-        LCOSLaunchTimelineCardMilestone]];
+        @"LCOS Launch: curtain up base=%@ alpha=0->1@%.2f",
+        curtain.opaqueBase ? @"opaque" : @"live", LCOSLaunchTimelineCardMilestone]];
     // 把这一帧真正提交给渲染服务器。
     // 点击之后同一个 runloop 里紧接着就是 `[appModel launch]`，它会同步建窗口并占住
     // 主线程 143–167ms；不在这里 flush，卡片的第一个可见帧就会是 93–97%

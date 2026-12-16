@@ -409,9 +409,9 @@
     // 滚到全屏；卡和任务写同一组 scale / center，所以永远严丝合缝。
     // 起播态直接摆到"卡已经走到的位置"：先摆回图标位、下一帧再跳过来，
     // 屏幕上就是热启动那下"很小的跳动"。
+    // 这个 seed 只喂几何：卡内透明度不在这里起算，它按"从点击那一刻算起的进度"
+    // 走（见 -appearanceTick:）——接管得晚也不会把画面挤到后半段才实心。
     CGFloat seed = MAX(0.0, MIN(0.999, self.appearanceSeedEased));
-    // 热启动的画面透明度从这一帧起算（见 -appearanceTick:）。
-    self.appearanceLiveSeed = seed;
     CGFloat seededScale = self.appearanceFromScale + (1.0 - self.appearanceFromScale) * seed;
     CGPoint seededCenter = CGPointMake(self.appearanceFromCenter.x + (self.appearanceToCenter.x - self.appearanceFromCenter.x) * seed,
                                        self.appearanceFromCenter.y + (self.appearanceToCenter.y - self.appearanceFromCenter.y) * seed);
@@ -447,7 +447,6 @@
     if (hostRect.size.width < 1 || hostRect.size.height < 1) return;
     UIImage *base = [model cachedLaunchImage];
     LCOSLaunchCurtain *curtain = [LCOSLaunchCurtain curtainWithBaseImage:base
-                                                                    icon:model.icon
                                                               opaqueBase:YES];
     curtain.frame = hostRect;
     [curtain layoutIfNeeded];
@@ -456,13 +455,11 @@
     self.appearanceCurtainTask = task;
     self.appearanceCurtainShownAt = CACurrentMediaTime();
     self.appearanceCurtainRevealed = NO;
-    [curtain fadeIconOutIn:1.0 / 30.0 delay:0];
     // 卡和任务在同一帧摆同一个 scale / center，第一帧就重合。
     [curtain applyScale:MAX(0.02, task.transform.a)
                  center:[task.superview convertPoint:task.center toView:overlay]];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"%@: appearance curtain fallback icon=%d base=%d", self.name,
-        model.icon ? 1 : 0, base ? 1 : 0]];
+        @"%@: appearance curtain fallback base=%d", self.name, base ? 1 : 0]];
 }
 
 // 接管点击那一刻起播的卡。卡全程留在 overlay：以前在这里把它搬进任务父视图，
@@ -493,16 +490,30 @@
     LCOSLaunchCurtain *curtain = self.appearanceCurtainView;
     if (!curtain) return;
     if (self.appearanceCurtainRevealed) return;
-    // 卡还没走到 90%：先记下来，到那一帧再换。半空中换画面会被看成
-    // "内容先出来、卡再落地"；但也不能一直等到落地——v1.0.173 日志里
-    // 内容要 0.48–0.59 秒才出来，卡在全屏上干等 0.2 秒。
-    // v1.0.175：用户要"缩放到 90% 就开始淡入"，门槛从 85% 提到 90%。
-    if (self.appearanceLink && self.appearanceLastEased < 0.90) {
+    // v1.0.183：换画面只等一件事——这一段缩放走完。以前是"e ≥ 0.90 就换"，
+    // 卡还差最后那几帧没落地，屏幕四周露出来的就是应用自己的画面（真机上的
+    // "卡片全屏后最上面边缘一条缝"）。半空中换画面本来就是两套几何，
+    // 现在一律等落地：卡和任务都在 1.0，换的只是内容。
+    if (self.appearanceLink) {
         self.appearancePendingReveal = YES;
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"%@: appearance reveal deferred to 90%%", self.name]];
+            @"%@: appearance reveal deferred to landing", self.name]];
         return;
     }
+    // 淡出之前先把卡按任务眼前的几何摆一次，并留一条判据：逐帧抄的 scale/center
+    // 只要差 0.001（956pt 高就是 0.6pt，3x 屏上一像素），淡出那一帧四周
+    // 露出来的就是应用画面。
+    CGRect taskRect = task ? [task.superview convertRect:task.bounds toView:curtain.superview] : CGRectZero;
+    CGFloat taskScale = (task && task.bounds.size.width > 1.0)
+        ? taskRect.size.width / task.bounds.size.width : 0.0;
+    CGPoint taskCenter = CGPointMake(CGRectGetMidX(taskRect), CGRectGetMidY(taskRect));
+    CGPoint cardCenter = curtain.center;
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"%@: appearance seam card=%.4f@%@ task=%.4f@%@ d=%.2f,%.2f", self.name,
+        curtain.transform.a, NSStringFromCGPoint(cardCenter),
+        taskScale, NSStringFromCGPoint(taskCenter),
+        cardCenter.x - taskCenter.x, cardCenter.y - taskCenter.y]];
+    if (taskScale > 0.0) [curtain applyScale:MAX(0.02, taskScale) center:taskCenter];
     self.appearanceCurtainRevealed = YES;
     CFTimeInterval shown = self.appearanceCurtainShownAt;
     // 判据：客进程首帧戳有多新。"内容等太久"和"换了画面又闪一下"要靠这一条分辨：
@@ -784,6 +795,9 @@
     if (!self.appearanceFastFallback && e - self.appearanceLastEased > 0.055) {
         e = self.appearanceLastEased + 0.055;
     }
+    // 落点钳到 1.0：曲线上最后几帧是 0.9992–0.9994，956pt 高的卡就是 0.6pt 的缝。
+    // 到这一档直接写 1.0，最后那一帧卡和任务都是满屏。
+    if (e >= 0.999) e = 1.0;
     self.appearanceLastEased = e;
     CGFloat scale = self.appearanceFromScale + (1.0 - self.appearanceFromScale) * e;
     task.transform = CGAffineTransformMakeScale(scale, scale);
@@ -796,11 +810,6 @@
         [curtain applyScale:scale
                      center:[task.superview convertPoint:task.center toView:self.overlay]];
     }
-    // 卡已经走到 90%、首帧也到了：立刻换画面，不等落地。
-    if (self.appearancePendingReveal && e >= 0.90) {
-        self.appearancePendingReveal = NO;
-        [self revealAppearanceContentForTask:task];
-    }
     // 冷启动（不透明卡）起播就实心：首帧门禁（contentReady=1）已经保证画面在了。
     // 以前用 MIN(1, e*1.8)，e 要走到 0.556 才完全不透明，也就是 61ms 之后——
     // 那时卡片已经从 0.164 长到 0.62（273×593），"从图标出来"的那一段全在
@@ -808,8 +817,8 @@
     // 只有等不到首帧的兜底（fast=1）继续用后半段淡入，避免白纸长大。
     //
     // 热启动（透明卡，card.opaqueBase=NO）是**从透明淡入**的：卡底就是应用自己的
-    // 活画面，-poseAppearanceForTask: 把它置成 alpha=0，v1.0.182 起透明度只由进度决定
-    // （接管那一帧的 seed → 里程碑 0.62），时间基准仍然是显示链接第一帧
+    // 活画面，-poseAppearanceForTask: 把它置成 alpha=0，透明度只由进度决定
+    // （e=0 → 里程碑 0.62 实心），时间基准仍然是显示链接第一帧
     //（应用窗口到这一刻才存在，从点击算会一上来就是半透明画面）。
     CGFloat alpha;
     if (self.appearanceFastFallback) {
@@ -817,12 +826,12 @@
     } else if (self.appearanceCurtainView.opaqueBase) {
         alpha = 1.0;
     } else {
-        // 热启动：应用画面就是这张卡的底。它和卡底同一个里程碑——从接管那一帧的
-        // 进度 seed 起算，e 到 0.62（后台焦点卡大小）正好不透明。
-        // v1.0.181 及以前这里是"从接管起 0.12 秒"的时间轴：接管在点击后 33–48ms，
-        // 画面要到约 160ms 才 1.0，而卡片 66ms 就已经是最小卡片——真机上就是
-        // "到最小卡片应用画面还没到不透明、图标淡出后画面才慢慢出来"。
-        alpha = LCOSLaunchTimelineLiveAlpha(e, self.appearanceLiveSeed);
+        // 热启动：应用画面就是这张卡的底，和冷启动的黑卡/启动图**共用同一条**
+        // LCOSLaunchTimelineCardAlpha（e=0 全透明 → e=0.62 实心）。
+        // v1.0.182 是"从接管那一帧的 seed 起算"，接管已经在 e≈0.43–0.60，
+        // 画面要再过小半段才实心，中间那几帧只剩桌面上被按暗的图标——真机上的
+        // "图标淡出后应用画面才淡入"。现在从 e=0 起算：首帧可见时 e≈0.43 → alpha≈0.69。
+        alpha = LCOSLaunchTimelineCardAlpha(e);
     }
     if (alpha < 0.0) alpha = 0.0;
     if (alpha > 1.0) alpha = 1.0;
@@ -834,8 +843,8 @@
     if (!self.appearanceLiveLogged && !self.appearanceCurtainView.opaqueBase) {
         self.appearanceLiveLogged = YES;
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"%@: appearance live base seed=%.3f e=%.3f alpha=%.2f milestone=%.2f",
-            self.name, self.appearanceLiveSeed, e, alpha, LCOSLaunchTimelineCardMilestone]];
+            @"%@: appearance live card alpha e=%.3f alpha=%.2f milestone=%.2f",
+            self.name, e, alpha, LCOSLaunchTimelineCardMilestone]];
     }
     // 任务视图自己的圆角整段不动（见 -poseAppearanceForTask:）：它装的是客进程的
     // 窗口图层，可见半径 = 62 × scale，落地那一帧正好 62；卡是同一比例同一圆角，
@@ -872,7 +881,6 @@
     self.appearanceTickCount = 0;
     self.appearanceDetachedCount = 0;
     self.appearanceFastFallback = NO;
-    self.appearanceLiveSeed = 0;
     self.appearanceLiveLogged = NO;
     self.appearanceGeometryRetried = NO;
     self.appearanceGuestIdentifier = nil;
@@ -1049,8 +1057,6 @@
     if (!self.isBackgroundVisible) self.navigationBar.transform = CGAffineTransformIdentity;
     // 这里不再碰 alpha：条的亮与淡只由 LCOSCore 的 flashEdgeBar / fadeEdgeBar 管。
     // 以前清零，后台点卡片回应用时条刚被 presentTask 点亮就被抹掉，要等下一次事件才出现。
-    // 背景层只在"起手 → 进后台"这段存在：取消、回桌面、退出后台一律撤掉。
-    if (!self.isBackgroundVisible) [self clearEdgeBackdrop];
     // 起手时关掉的窗口交互：没进后台就还回去（进了后台由触摸幕接管，退出后台时统一恢复）。
     if (!self.isBackgroundVisible && self.edgeBlockedTaskWindow) {
         self.edgeBlockedTaskWindow.userInteractionEnabled = YES;
@@ -1069,11 +1075,6 @@
         }
     }
     [self updateNavigation];
-}
-
-- (void)clearEdgeBackdrop {
-    [LCOSBackgroundView removeBackdropFromHost:self.edgeBackdropHost];
-    self.edgeBackdropHost = nil;
 }
 
 - (void)scheduleDwellAtPoint:(CGPoint)point {
@@ -1127,17 +1128,21 @@
         self.edgeBlockedTaskWindow.userInteractionEnabled = YES;
         self.edgeBlockedTaskWindow = nil;
     }
-    // 后台背景就是桌面页本身的模糊：应用在前台时桌面是 hidden 的，这里把它显示回来
-    // （仍在任务窗口之下），否则背景层模糊到的是一层空窗口，看着就是一块深色材质。
+    // 后台背景 = 桌面页自己那一层模糊：应用在前台时桌面是 hidden 的，这里把它
+    // 显示回来（仍在任务窗口之下）。v1.0.183 起宿主不再往任务宿主里装第二层材质，
+    // 屏幕上只有这一层模糊，进后台不换层、也不再额外压暗。
     // 原生界面（fromLCOS=NO）的归途是 LiveContainer，不属于桌面页这一套。
     if (self.fromLCOS) {
         [[LCOSCore sharedInstance] showDesktopBehindBackground];
         // 松手进后台：桌面页从拖动中的位置收回到 LCOSDesktopPageScale（0.93）。
         [[LCOSCore sharedInstance] setDesktopPageScale:LCOSDesktopPageScale animated:YES duration:0.30];
-        // 后台背景只能有一层模糊：桌面自己那层（radius 26）是"打开应用"时拉满、
-        // 回桌面才归零的，从应用直接右滑进后台时它还是 1.0。不清掉就是
-        // "26pt 模糊 + SystemThinMaterialDark"两层叠在一起——真机上图标连色块都不剩。
-        [[LCOSCore sharedInstance] setDesktopBackdropBlurProgress:0 animated:NO duration:0];
+        // 从桌面起手（openingSwitcher）时模糊只随拖动走到中途，这里补满；从应用
+        // 起手时它本来就是 1.0（打开应用那一刻拉满的），在目标值上就不再发动画。
+        // 绝不能在这里清零：清零等于把后台背景变回清晰桌面。
+        LCOSLauncherView *desktop = [LCOSCore sharedInstance].launcherView;
+        if (!desktop || !desktop.isViewLoaded || desktop.backdropBlurProgress < 0.998) {
+            [[LCOSCore sharedInstance] setDesktopBackdropBlurProgress:1.0 animated:YES duration:0.24];
+        }
     }
     self.isBackgroundVisible = YES;
     // 卡片就是活任务视图（舞台每帧在写它们的 transform），"原生回弹看门狗"必须让路。
@@ -1175,7 +1180,7 @@
         if (app.icon) info[@"icon"] = app.icon;
         return info.count > 0 ? [info copy] : nil;
     };
-    // 后台页整页透明：背景由任务宿主里的那一层高斯模糊负责，卡片是活视图。
+    // 后台页整页透明：背景是桌面页自己那层模糊，卡片是活视图，宿主不留底色。
     self.switcher.backgroundColor = UIColor.clearColor;
     // The desktop is never re-parented. It stays inside its container and the
     // layer contract puts it below the switcher and the chrome.

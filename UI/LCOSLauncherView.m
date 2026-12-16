@@ -15,6 +15,9 @@
 #import "LCOSVirtualWindowCoordinator.h"
 #import "LCOSWallpaper.h"
 
+// 桌面这层模糊的半径：只在这个文件里用（后台背景就是它，见下面的注释）。
+static const CGFloat kLCOSDesktopBlurRadius = 26.0;
+
 // 纯高斯模糊、不带系统灰色调（和 dock 用的是同一个私有类）。
 @interface UICustomBlurEffect : UIBlurEffect
 + (instancetype)effectWithBlurRadius:(CGFloat)radius;
@@ -99,8 +102,8 @@
         // 从 0 重播——v1.0.178 冷启动那下"变形图标直接闪现"就是它。
         // ③ 不允许被任何动画押后：v1.0.176 把 launch 放进 70ms 的块里，等于"动画路径
         // 一坏，应用就打不开"，真机上每次从桌面打开应用都把宿主带走。
-        // 按压反馈不再靠"押后起播"实现：卡里的图标一开始就带着那 30% 的暗，
-        // 起播后 0.04 秒停一下、再用 0.06 秒回亮（见 LCOSLaunchCurtain）。
+        // 按压反馈不再靠"押后起播"实现：v1.0.183 起卡里没有图标，按下去变暗的
+        // 就是桌面上这颗图标本人（UI/LCOSAppIconView），卡从透明底开始淡入。
         BOOL running = appModel.containerFolderName.length > 0 &&
             [[LCOSTaskRegistry shared] hasRunningTaskWithUUID:appModel.containerFolderName];
         if (launcher && launcher.view.window && appModel.containerFolderName.length > 0) {
@@ -108,7 +111,7 @@
             [LCOSLaunchCoordinator prepareLaunchCurtainForModel:appModel
                                                       iconFrame:tapIcon
                                                      opaqueBase:!running];
-            [LCOSLaunchCoordinator kickoffLaunchVisualsForModel:appModel];
+            [LCOSLaunchCoordinator kickoffLaunchVisuals];
         }
         [appModel launch];
     };
@@ -191,14 +194,22 @@
 }
 
 // 整页失焦用的模糊层：挂在最上面，盖住壁纸、图标、dock；不接收触摸。
+// v1.0.183 起它同时就是"后台背景"——后台不再往任务宿主里装第二层材质，
+// 所以全应用只有这一层模糊，且不带任何压暗（material 自带的暗色 tint 会发闷）。
 - (void)installBackdropBlurIfNeeded {
     if (self.backdropBlurView) return;
     Class customBlur = NSClassFromString(@"UICustomBlurEffect");
     UIBlurEffect *effect = nil;
+    BOOL custom = NO;
     if (customBlur && [customBlur respondsToSelector:@selector(effectWithBlurRadius:)]) {
-        effect = [customBlur effectWithBlurRadius:26.0];
+        effect = [customBlur effectWithBlurRadius:kLCOSDesktopBlurRadius];
+        custom = effect != nil;
     }
     if (!effect) effect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial];
+    // 判据：桌面这层到底是"一层纯高斯"还是退回了 material（退回时没有 dim，只是糊得不一样）。
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS BG: desktop blur=%.0f custom=%d",
+        custom ? kLCOSDesktopBlurRadius : -1.0, custom ? 1 : 0]];
     UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:effect];
     blur.userInteractionEnabled = NO;
     blur.accessibilityElementsHidden = YES;

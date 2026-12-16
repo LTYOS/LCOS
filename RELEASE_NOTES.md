@@ -1,62 +1,72 @@
-# LCOS v1.0.182
+# LCOS v1.0.183
 
-主题：把"打开应用 / 回到桌面"的动画收成**一条时间轴**，并把后台背景从两层材质换回**一层高斯模糊**。
+主题：卡内不再有任何图标（冷启动透明黑卡 / 热启动透明应用卡），后台背景只剩桌面页那一层模糊。
 
-## 一条时间轴：UI/LCOSLaunchTimeline.h/.m（新增）
-- 0 = 图标位、0.62 = 后台焦点卡（`LCOSSwitcherCardScale` 0.681 在 ease-out 曲线上的进度）、
-  1.0 = 全屏；时长 0.24 秒。
-- 出场卡关键帧、卡底淡入、热启动应用画面、回桌面落地、桌面页收缩全部引用这里。
-- 以前 `0.24` / `0.62` / `1-(1-t)^3` 在协调器、出场卡、壳的显示链接、回桌面四处各写一份。
+## 卡内不再有图标
+- 冷启动：透明黑卡从最小卡片位以 alpha 0→1 淡入，再放大到全屏。
+- 热启动：透明应用卡同样 alpha 0→1、从最小卡片位放大；应用画面直接铺在卡里。
+- 回桌面：卡片 alpha 保持 1 缩到最小卡片位，再 alpha 1→0 淡出。
+- 卡里那颗图标、按压层、以及"起播后图标淡出 / 回桌面图标淡入"两条时间轴整段删除。
 
-## 冷启动"卡片边缘闪一下"
-1. **卡底透明度改跟卡的缩放同一条 CA 曲线**（同一组 30 段 keyTimes）：e = 0.15 才开始、
-   e = 0.62（后台焦点卡大小）正好不透明。以前是独立的 0.066 秒 UIView ease-out 定时器，
-   第 2 帧就 56% 黑、第 4 帧 88%，而那几帧卡片才 138×300、图标还满亮——卡的两条上下边
-   是在图标周围"啪"地出现的。
-2. **图标淡出提前**：起播第一帧就开始、0.03 秒走完（以前 0.02 秒起、0.06 秒才没，
-   和卡底不透明几乎同一刻，真机上就是"图标一直亮着放大，到卡变黑才走"）。
-3. **揭卡门禁加两条**：首帧戳同一行带上客进程那一帧的安全区，宿主判"已按全屏安全区排好"
-   并且任务视图已落成整个父视图（440×956）才揭卡。客进程第一帧常常排在 `{31,0,3}` /
-   `{0,0,34}` 上，0.05–0.20 秒才 drift 到 `{62,0,34}`，在这之前揭卡露出来的就是它正在
-   重排的那一帧。结构式全屏第一次落点若是 `{{0,62},{440,894}}`，揭卡前 re-assert 一次并记判据。
+## 一条 alpha 曲线
+- `LCOSLaunchTimelineCardAlpha(eased)`：`eased / 0.62` 钳在 0…1（0.62 = 后台焦点卡）。
+  冷启动卡底、热启动卡内画面共用这一条。
+- 删除 `LCOSLaunchTimelineBaseAlpha`、`LCOSLaunchTimelineLiveAlpha(eased,seed)`、
+  `kLCOSLaunchTimelineBaseStart`：热启动不再拿"接管那一刻的 seed"另算一条亮度。
 
-## 热启动：到最小卡片就实心
-- 应用画面的淡入从"接管起 0.12 秒"改成**进度驱动**：从接管那一帧的 seed 到里程碑 0.62
-  正好 1.0。真机日志接管在点击后 33–48ms（e = 0.356–0.492），旧时间轴要到约 160ms 才 1.0，
-  而卡片 66ms 就已经是最小卡片——"到最小卡片应用画面还没到不透明、图标淡出后画面才出来"就是它。
+## 热启动不再先空一帧桌面
+- 热启动卡的 alpha 也从这条曲线起步（首帧可见时 e≈0.43 → alpha≈0.69），
+  不再出现"卡还没上屏、先看到一帧桌面"。
+- 判据改成 `appearance live card alpha e=… alpha=… milestone=…`。
 
-## 回桌面：图标只留一份 owner
-- 不再另建"图标副本卡"：真桌面图标在同一个 0.24 秒动画块里从 1.0 缩到 0.94（`kLCOSHomeLandingScale`），
-  落地后在 0.20 秒内长回 1.0。副本（0.94）压在真图标（1.0）上、最后 0.11 秒露 6% 边、
-  落地那一帧真图标又被掰到 0.94——"卡片图标挡住了桌面图标的缩小放大"就是这条。
-- `homeModel` 先查任务记录（新增 `-attachAppModel:toTask:`），不再依赖 168ms 才建好的后台索引；
-  取不到模型就不做落地动画，不再出现"半份动画"。
+## 回桌面：先实心缩小，到最小卡片才淡
+- 新增 `LCOSInstallHomeFade(view, startScale, endScale, duration)`：一条 opacity 关键帧，
+  前段恒 1.0（这一段还在缩），缩到 `LCOSSwitcherCardScale`（0.681）那一刻才开始淡到 0。
+  起点按 ease-in（cubic-bezier 0.42,0,1,1）把"行程比例"反解成 keyTime。
+- 以前直接在 UIView 块里写 `alpha = 0`，等于从第一帧就淡——卡片还没缩到卡片位就已半透明。
+- 模型 alpha 同步写 0，动画收尾后落到 0；取消时（completion）先移除这条关键帧。
 
-## 后台背景：一层高斯 + 10% 压暗
-- 从 `UIBlurEffectStyleSystemThinMaterialDark` 换成 `UICustomBlurEffect`（半径 18）+ 10% 黑；
-  私有类拿不到时退回 `UltraThinMaterialDark`。material 自带暗色 tint 且半径远大于 iOS，
-  背景里图标连色块都不剩。
-- 进后台时把桌面自身那层 26pt 模糊归零：它只在"打开应用"时拉满、回桌面才归零，
-  从应用直接右滑进后台还是 1.0，会和后台材质叠成两层模糊。
+## 后台背景只剩一层
+- 后台背景就是桌面页自己那层模糊：桌面页 0.93 + 26pt 纯高斯，不再额外压暗。
+- 删除任务宿主里的第二层材质（`installBackdropInHost:` / `setBackdropAlpha:inHost:duration:` /
+  `removeBackdropFromHost:` / `installBackdropForTasks:`）与它的边界常量、`LCOS BG: backdrop` 日志。
+  从应用起手时四周露出来的就是这一层，进后台不换层。
+- 从应用起手：把桌面页摆到 0.93 + 模糊 1.0（此刻应用整屏盖着，看不见），拖动过程中不再"缩一下"。
+- 从桌面起手：模糊随滑动距离涨到满，`showBackground` 只补满（低于 0.998 才发 0.24 秒动画），
+  绝不再清零——清零等于把后台背景变回清晰桌面。
+- `showBackground` 和 `finishTransitionHome` 都不再"撤掉一层背景"，所以删除
+  "0.12 秒淡出材质 + 0.16 秒后清理"那条尾巴。
+- `resetTransition` 不再在 `!isBackgroundVisible` 时清背景（材质已删）。
+
+## 冷启动落地统一换画面
+- `revealAppearanceContentForTask:` 的门槛从"进度 ≥ 0.90"改成"出场链路还在（`appearanceLink`）"：
+  链路还在就先记 pending，落地（`finishAppearanceZoomWithReason:`）那一刻统一换画面。
+- 换画面之前先按任务"当前缩放"把卡片几何对上去（`applyScale:center:`），并记判据
+  `appearance seam card=… task=… d=…`；差得多就是换画面会跳一格。
+- 逐帧判据日志去掉 icon 字段：`LCOS Launch: frame i=%ld scale=%.3f base=%.2f`。
 
 ## 判据
-- `LCOS Launch: frame i=0..5 scale=… base=… icon=…`（起播前 ~100ms 的逐帧实渲染值）。
-- `curtain up … iconFade=0.03@0.00 baseAlpha=1@0.62`。
-- `appearance live base seed=0.452 e=0.620 alpha=1.00 milestone=0.62`。
-- `appearance content ready … insets={62,0,34} settled=1 geometry=1`。
-- `appearance reveal geometry fixed applied=… frame=… bounds=…`。
+- `LCOS Launch: frame i=0..5 scale=… base=…`。
+- `LCOS Launch: curtain prepared base=… from=… scale=…` / `curtain up base=… alpha=0->1@…`。
+- `LCOS BG: desktop blur=26 custom=1`（custom=0 = 私有类拿不到、退回 material）。
+- `appearance seam card=… task=… d=…`、`appearance live card alpha e=… alpha=… milestone=…`。
 - `home shrink … landing=0.146 model=1`。
-- `LCOS BG: backdrop blur=18 dim=0.10 custom=1`。
-- `appearance stamp reset=1 exists=1 err=0`。
 
 ## 删除与合并
-- 删除 `LCOSCurtainBaseFadeDuration()` 与协调器里的 `kLCOSCurtainCardMilestone`（并入 `LCOSLaunchTimeline`）。
-- 删除 `LCOSLaunchCurtain -fadeBaseIn:`，换成 `-fadeBaseInAlongScaleCurve`。
-- 删除 `LCOSLaunchCurtain -revealIconIn:delay:`（回桌面不再需要图标副本）。
-- 删除 `LCOSLaunchCoordinator` 里的 `kLCOSCurtainDuration`（改用时间轴常量）。
-- 删除 `LCOSShellController` 里的 `kLiveBaseFadeIn`（热启动改成进度驱动）。
-- 删除 `-finishTransitionHome:` 里的图标副本卡（`curtainWithBaseImage:icon:opaqueBase:` 那一整段）。
-- 删除 `SystemThinMaterialDark` 与写死的 0.06 压暗。
-- `guest geometry drift` 探针改成"一次出场只留一条"，同一条 drift 不再在同一秒出现两次。
-- `prepareAppIndex` 时机不动：真机日志里那 168ms 落在应用前台第 5 秒、不在 LCOS 动画里；
-  本版只断掉"回桌面依赖索引"，分批建索引留到下一版。
+- 删除 `LCOSLaunchCurtain` 的图标层与按压层：`iconView` / `pressView` / `iconFadeStarted`、
+  3 个图标常量、`LCOSCurtainIconCornerRatio()`、`-recoverIconPressAfter:duration:`、`-fadeIconOutIn:delay:`。
+- `+curtainWithBaseImage:icon:opaqueBase:` → `+curtainWithBaseImage:opaqueBase:`（四处调用同步）。
+- 删除协调器 `kLCOSCurtainPressRecover` / `kLCOSCurtainIconFadeOutDelay` / `kLCOSCurtainIconFadeOut`。
+- `+kickoffLaunchVisualsForModel:` → `+kickoffLaunchVisuals`（model 参数已无用途）。
+- 删除 `LCOSLaunchTimelineBaseAlpha`、`LCOSLaunchTimelineLiveAlpha`、`kLCOSLaunchTimelineBaseStart`。
+- 删除壳里的 `appearanceLiveSeed`（这个 seed 只喂几何，不再喂透明度）。
+- 删除 `appearancePendingReveal` 的"0.90 门槛"分支（改成落地统一换画面）。
+- 删除 `edgeBackdropHost`、`-clearEdgeBackdrop` 与任务宿主里的整层后台材质。
+- 删除 `SystemThinMaterialDark` 与 10% 压暗常量。
+
+## 待真机验证
+- 冷启动落地那一帧 `appearance seam` 的 card 与 task 的 scale/center 必须完全相等，否则换画面跳一格。
+- 冷热启动首帧不得先看到一帧桌面 / LiveContainer 原生界面。
+- 回桌面尾段：卡片先实心缩到最小卡片，再淡出；不得"没缩完就淡掉"。
+- 全应用 `LCOS BG:` 只剩 desktop 一条（`custom=1`；退回时`custom=0` 且无压暗）。
+- 本版只做了静态核对，以上四条需真机日志确认。
