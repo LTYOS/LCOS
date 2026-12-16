@@ -618,7 +618,12 @@
     if (!task || !task.superview) return NO;
     CGSize hostSize = task.superview.bounds.size;
     CGSize taskSize = task.bounds.size;
-    return fabs(taskSize.width - hostSize.width) < 0.5 && fabs(taskSize.height - hostSize.height) < 0.5;
+    if (taskSize.width < 1.0 || taskSize.height < 1.0) return NO;
+    // 只问"宿主把任务铺到宿主尺寸了没有"，不问"完全相等"：真机上任务窗口比宿主
+    // 多出几 pt（就是顶部那条缝）也是一种落定状态，拿它去等会每趟都等到 0.40 秒
+    // 兜底——黑卡一直盖着，比缝更难接受。多出来的部分由换画面前那次
+    // `appearance seam` 对齐（按任务眼前的几何把卡摆过去）负责。
+    return taskSize.width >= hostSize.width - 0.5 && taskSize.height >= hostSize.height - 0.5;
 }
 
 - (void)pollAppearanceFirstFrameForTask:(UIView *)task deadline:(CFTimeInterval)deadline polls:(NSUInteger)polls {
