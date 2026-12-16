@@ -30,69 +30,24 @@ static CGRect LCOSRectMappedToFullPage(CGRect rect, CGPoint center, CGFloat scal
                       rect.size.width / scale, rect.size.height / scale);
 }
 
-// 落地比例：卡片和任务缩到"图标大小 × 0.94"，停一帧，再把桌面图标从 0.94 长回 1.0。
-// 这样最后一帧是"放大回桌面图标大小"，不再是 v1.0.180 的 1.0 → 1.06 → 1.0（最后在缩，
-// 真机上看起来像弹一下）。
-static const CGFloat kLCOSHomeLandingScale = 0.94;
+// 回桌面 = 起播反向三段，总 0.28 秒（起播 0.34 = 淡入 0.10 + 放大 0.24）：
+//
+//   0    → 0.18s  ease-in   ：实心，全屏 → 最小卡片（alpha 恒 1）
+//   0.18 → 0.28s  ease-out  ：最小卡片 → 图标大小，alpha 1 → 0.25
+//   完成帧                    ：alpha 0，撤任务层，回桌面
+//
+// 落点是**精确的图标矩形**（v1.0.185 起不再乘 0.94 落地系数）：v1.0.182–184
+// 让卡落在 0.94 倍图标上、再让真图标从 0.94 长回 1.0，等于落地后又动一次，
+// 真机看到的就是"卡没有淡进图标里、图标自己又弹了一下"。
+// 真图标现在是 1.0，卡落在它身上时两者重合，全程不动它。
+//
+// 透明度也不再单独挂一条 CA 关键帧：拆成两段 UIView 动画以后，alpha 只在
+// 第二段从 1 走到 0.25，正好等于起播的 alpha 0.25→1 反过来。
+static const CFTimeInterval kLCOSHomeShrinkDuration = 0.18;
 
-// 回桌面这段的透明度关键帧（见 -finishTransitionHome:cancelled:）。
-static NSString * const kLCOSHomeFadeKey = @"lcos.home.fade";
-
-// 淡出起点：卡片缩到"最小卡片"（LCOSLaunchTimelineMinCardScale，0.25 = 110×239）
-// 那一刻才开始淡，和起播的 alpha 0→1 正好相反。
-// 松手时已经比最小卡片小就整段淡（fraction = 0）。
-// v1.0.184 去掉了"最晚 55% 起步"的上限：0.25 已经比后台卡片位（0.681）低得多，
-// 从全屏缩到它要走完 87.8% 的行程（ease-in 上约 0.75 的时间点），还留 25% 时长
-// 淡出——上限留着反而会把 0.878 夹回 0.55，在后台卡片大小就开始淡。
-static CGFloat LCOSHomeFadeStartFraction(CGFloat startScale, CGFloat endScale) {
-    if (startScale <= LCOSLaunchTimelineMinCardScale + 0.001 || startScale - endScale <= 0.001) return 0.0;
-    CGFloat fraction = (startScale - LCOSLaunchTimelineMinCardScale) / (startScale - endScale);
-    return MAX(0.0, MIN(1.0, fraction));
-}
-
-// ease-in = cubic-bezier(0.42, 0, 1, 1)：y(t) = 3t² − 2t³，x(t) = 1.26t + 0.48t² − 0.74t³。
-// 关键帧的 keyTimes 走时间，而"缩到卡片大小"是行程比例，ease-in 下两者不是一回事：
-// 给行程比例，二分反解 y(t)，再返回 x(t)。
-static CGFloat LCOSEaseInTimeForProgress(CGFloat progress) {
-    if (progress <= 0.0) return 0.0;
-    if (progress >= 1.0) return 1.0;
-    CGFloat lo = 0.0, hi = 1.0;
-    for (NSInteger i = 0; i < 20; i++) {
-        CGFloat mid = (lo + hi) * 0.5;
-        CGFloat y = 3.0 * mid * mid - 2.0 * mid * mid * mid;
-        if (y < progress) lo = mid; else hi = mid;
-    }
-    CGFloat t = (lo + hi) * 0.5;
-    return 1.26 * t + 0.48 * t * t - 0.74 * t * t * t;
-}
-
-// 卡片回桌面时的淡出：前段整段保持 1.0（这一段还在缩），缩到最小卡片那一刻
-// 才开始淡到 0。以前直接在 UIView 块里写 alpha = 0，等于从第一帧就淡——
-// 卡片还没缩到卡片位就已经半透明（真机上"没缩完就淡掉了"）。
-static void LCOSInstallHomeFade(UIView *view, CGFloat startScale, CGFloat endScale, CFTimeInterval duration) {
-    if (!view || duration <= 0.001) return;
-    CGFloat fraction = LCOSHomeFadeStartFraction(startScale, endScale);
-    CAKeyframeAnimation *fade = [CAKeyframeAnimation animationWithKeyPath:@"opacity"];
-    if (fraction <= 0.001) {
-        fade.values = @[@1.0, @0.0];
-        fade.keyTimes = @[@0.0, @1.0];
-        fade.timingFunctions = @[[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear]];
-    } else {
-        CGFloat start = MAX(0.001, MIN(0.999, LCOSEaseInTimeForProgress(fraction)));
-        fade.values = @[@1.0, @1.0, @0.0];
-        fade.keyTimes = @[@0.0, @(start), @1.0];
-        fade.timingFunctions = @[[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear],
-                                 [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear]];
-    }
-    fade.duration = duration;
-    fade.beginTime = CACurrentMediaTime();
-    [view.layer addAnimation:fade forKey:kLCOSHomeFadeKey];
-    // 模型值同步写 0：关键帧收尾后落到 0，和以前 alpha=0 的结果一致。
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    view.alpha = 0.0;
-    [CATransaction commit];
-}
+// 回桌面总时长：第一段 + 第二段（= LCOSLaunchTimelineFadeDuration）。桌面页缩放
+// 与背景模糊都用这同一个时长，落地那一帧三者同时到位。
+#define kLCOSHomeTotalDuration (kLCOSHomeShrinkDuration + LCOSLaunchTimelineFadeDuration)
 
 
 @implementation LCOSShellController (Edge)
@@ -413,20 +368,20 @@ static void LCOSInstallHomeFade(UIView *view, CGFloat startScale, CGFloat endSca
         [self returnHome];
         return;
     }
-    // 应用直接回桌面：桌面从 0.93 长回 100%，和应用淡出、背景模糊淡出同一条 0.24 秒曲线。
+    // 应用直接回桌面：桌面从 0.93 长回 100%，和卡片、背景模糊同一条 0.28 秒曲线。
     // 桌面先显示出来（仍在任务层之下），淡出过程中才看得到它在放大。
     // 原生界面（fromLCOS=NO）回的是 LiveContainer，不属于桌面页这一套。
     if (self.fromLCOS) {
         [[LCOSCore sharedInstance] showDesktopBehindBackground];
         [[LCOSCore sharedInstance] setDesktopPageScale:LCOSDesktopPageScale animated:NO duration:0];
-        [[LCOSCore sharedInstance] setDesktopPageScale:1.0 animated:YES duration:0.24];
+        [[LCOSCore sharedInstance] setDesktopPageScale:1.0 animated:YES duration:kLCOSHomeTotalDuration];
         // 模糊必须和收缩同一条曲线退掉。以前它只在收尾的 -resetTransition 里才归 0，
         // 也就是卡片已经落到图标之后才「解模糊」——真机上看到的就是
         // 「卡到图标还在 缩放模糊3，然后桌面才出来」。
-        [[LCOSCore sharedInstance] setDesktopBackdropBlurProgress:0 animated:YES duration:0.24];
+        [[LCOSCore sharedInstance] setDesktopBackdropBlurProgress:0 animated:YES duration:kLCOSHomeTotalDuration];
     }
     // 结构式层级：桌面就在任务层下面，任务缩小、淡出时露出的是桌面页本身。
-    // 从当前缩放继续缩一点再淡出，不能先弹回 0.94 再淡（那会先放大一下）。
+    // 从当前缩放继续缩，不能先弹回 1.0 再缩（那会先放大一下）。
     CGFloat currentScale = self.activeTask.transform.a;
     // 应用回桌面：它在当前页有图标就缩回图标位置，没有就维持原来的中心收缩。
     CGRect homeIcon = CGRectZero;
@@ -450,51 +405,69 @@ static void LCOSInstallHomeFade(UIView *view, CGFloat startScale, CGFloat endSca
         ? 0.0 : finalIcon.size.width / self.activeTask.bounds.size.width;
     BOOL iconShrink = homeIconScale >= 0.05 && homeIconScale <= 0.6;
     if (iconShrink) {
-        CGFloat landingScale = homeIconScale * kLCOSHomeLandingScale;
+        CGPoint iconCenter = CGPointMake(CGRectGetMidX(finalIcon), CGRectGetMidY(finalIcon));
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"LCOSShell: home shrink icon=%@ scale=%.3f landing=%.3f pageScale=%.3f model=%d",
-            NSStringFromCGRect(finalIcon), homeIconScale, landingScale, pageScale, homeModel ? 1 : 0]];
-        // 回桌面 = 出场反向：任务视图（应用内容）等比缩回图标位、同一条曲线。
-        // v1.0.182：不再另建一张"图标副本卡"。副本（落地 0.94）压在真图标（1.0）上，
-        // 最后 0.11 秒真图标四周露 6%，落地那一帧真图标又从 1.0 掰到 0.94——
-        // 一份图标两条时间轴，真机上就是"卡片图标挡住了桌面图标的缩小放大"。
-        // 现在只有一个 owner：真图标跟着同一个动画块缩到 0.94，落地后再长回 1.0。
+            @"LCOSShell: home shrink icon=%@ scale=%.3f from=%.3f pageScale=%.3f model=%d",
+            NSStringFromCGRect(finalIcon), homeIconScale, currentScale, pageScale, homeModel ? 1 : 0]];
+        // v1.0.182 的"图标副本卡"已经删掉：一份图标不许有两条时间轴。
         [self.activeTask.layer removeAllAnimations];
         self.activeTask.backgroundColor = UIColor.clearColor;
-        LCOSLauncherView *launcher = LCOSCore.sharedInstance.launcherView;
         // 这段是我们自己在缩任务视图：原生回弹看门狗必须让路，收尾时再放开。
         [[LCOSVirtualWindowCoordinator shared] beginHostTransformHold];
         UIView *fadingTask = self.activeTask;
-        [UIView animateWithDuration:0.24 delay:0 options:UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionBeginFromCurrentState animations:^{
-            fadingTask.transform = CGAffineTransformMakeScale(landingScale, landingScale);
-            fadingTask.center = CGPointMake(CGRectGetMidX(finalIcon), CGRectGetMidY(finalIcon));
-            self.navigationBar.alpha = 0;
-            // 真图标自己缩到落地大小：和任务同一条曲线，落地那一帧它正好等于任务落点。
-            [launcher setIconScale:kLCOSHomeLandingScale forAppModel:homeModel];
-        } completion:^(BOOL finished) {
-            [fadingTask.layer removeAnimationForKey:kLCOSHomeFadeKey];
-            [[LCOSVirtualWindowCoordinator shared] endHostTransformHold];
-            [self returnHome];
-            // 图标落地：停在 0.94，从同一个 0.94 长回 1.0（单向，不回缩）。
-            if (homeModel) [launcher bounceIconForAppModel:homeModel fromScale:kLCOSHomeLandingScale];
-        }];
-        // 透明度单独一条关键帧：先实心缩小，缩到最小卡片那一档才开始淡。
-        LCOSInstallHomeFade(fadingTask, currentScale, landingScale, 0.24);
+        // 第二段：最小卡片 → 图标大小，同时 alpha 1 → 0.25；完成帧写 0 再撤层。
+        void (^LCOSHomeLandOnIcon)(void) = ^{
+            [UIView animateWithDuration:LCOSLaunchTimelineFadeDuration delay:0
+                                options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState
+                             animations:^{
+                fadingTask.transform = CGAffineTransformMakeScale(homeIconScale, homeIconScale);
+                fadingTask.center = iconCenter;
+                fadingTask.alpha = LCOSLaunchTimelineStartAlpha;
+                self.navigationBar.alpha = 0;
+            } completion:^(BOOL finished) {
+                [UIView performWithoutAnimation:^{ fadingTask.alpha = 0.0; }];
+                [[LCOSVirtualWindowCoordinator shared] endHostTransformHold];
+                [self returnHome];
+            }];
+        };
+        if (currentScale > LCOSLaunchTimelineMinCardScale + 0.001) {
+            // 第一段：实心缩到最小卡片（alpha 恒 1）。中心按行程比例同步走，卡面
+            // 不会一边缩一边和中心错位；画面上就是从全屏笔直缩向那颗图标。
+            CGFloat span = currentScale - homeIconScale;
+            CGFloat shrinkFraction = span > 0.001
+                ? (currentScale - LCOSLaunchTimelineMinCardScale) / span : 1.0;
+            CGPoint shrinkCenter = CGPointMake(fadingTask.center.x + (iconCenter.x - fadingTask.center.x) * shrinkFraction,
+                                               fadingTask.center.y + (iconCenter.y - fadingTask.center.y) * shrinkFraction);
+            [UIView animateWithDuration:kLCOSHomeShrinkDuration delay:0
+                                options:UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionBeginFromCurrentState
+                             animations:^{
+                fadingTask.transform = CGAffineTransformMakeScale(LCOSLaunchTimelineMinCardScale, LCOSLaunchTimelineMinCardScale);
+                fadingTask.center = shrinkCenter;
+                self.navigationBar.alpha = 0;
+            } completion:^(BOOL finished) {
+                LCOSHomeLandOnIcon();
+            }];
+        } else {
+            // 松手时已经比最小卡片小（手指拖得比 0.25 还深）：跳过第一段直接落。
+            // 同一次手势，不另起一条时间轴。
+            LCOSHomeLandOnIcon();
+        }
         return;
     }
+    // 没有图标可落（当前页没有这个应用）：维持原来的中心收缩，只缩不落。
     CGFloat endScale = currentScale * 0.86;
     [[LCOSVirtualWindowCoordinator shared] beginHostTransformHold];
     UIView *fadingTask = self.activeTask;
-    [UIView animateWithDuration:0.24 delay:0 options:UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionBeginFromCurrentState animations:^{
+    [UIView animateWithDuration:kLCOSHomeTotalDuration delay:0
+                        options:UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionBeginFromCurrentState
+                     animations:^{
         fadingTask.transform = CGAffineTransformMakeScale(endScale, endScale);
+        fadingTask.alpha = 0;
         self.navigationBar.alpha = 0;
     } completion:^(BOOL finished) {
-        [fadingTask.layer removeAnimationForKey:kLCOSHomeFadeKey];
         [[LCOSVirtualWindowCoordinator shared] endHostTransformHold];
         [self returnHome];
     }];
-    LCOSInstallHomeFade(fadingTask, currentScale, endScale, 0.24);
-    return;
 }
 
 @end
