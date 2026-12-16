@@ -4,7 +4,6 @@
 #import "LCOSTaskRegistry.h"
 #import "LCOSAppModel.h"
 #import <QuartzCore/QuartzCore.h>
-#import <objc/runtime.h>
 #import <math.h>
 
 /// 由 LCOSCore+Window 的窗口级门禁维护：后台在台上时任何非 LCOS 窗口都不接受触摸。
@@ -17,10 +16,6 @@ CGFloat const LCOSSwitcherCardScale = 0.681;
 
 // 卡片垂直中心（占屏高）。折叠槽位都以屏宽比例定义，换机型不用改代码。
 static const CGFloat kLCOSCardCenterY = 0.49;
-/// 后台背景：一层纯高斯模糊的半径 + 自己给的一点压暗（替代 SystemThinMaterialDark）。
-/// 半径越大越"糊"，iOS 截图里整排图标仍是色块 → 起始值 18。
-static const CGFloat kLCOSSwitcherBackdropRadius = 18.0;
-static const CGFloat kLCOSSwitcherBackdropDim = 0.10;
 // d = -2 / -1 / 0 / +1 四个槽位的左边缘：0、10%、20%、68%。
 static const CGFloat kLCOSSlotRatios[4] = {0.00, 0.10, 0.20, 0.68};
 // 4 张卡时的水平微调：2 号左移 18（1 号图标正好贴住 2 号图标），
@@ -248,7 +243,6 @@ static const CGFloat kLCOSCompactTravel = 80.0;
 @property (nonatomic, assign) CFTimeInterval relayStartTime;
 @property (nonatomic, assign) CFTimeInterval relayLastTime;
 - (UIView *)commonHostForTasks:(NSArray<UIView *> *)tasks;
-- (void)installBackdropForTasks:(NSArray<UIView *> *)tasks;
 - (LCOSCardBadge *)badgeForTask:(UIView *)task;
 - (void)layoutCards;
 /// 连续槽位：delta 是浮点卡数（index - deckPos），在两档锚点之间线性插值。
@@ -347,80 +341,6 @@ static const CGFloat kLCOSCompactTravel = 80.0;
         host = candidate;
     }
     return host;
-}
-
-// 后台只有一层：任务宿主里的一层高斯模糊 + 一点压暗。所有卡片共享，
-// overlay 保持透明。起手（armEdgeTransition）就装，进后台复用同一层，不再换层。
-//
-// v1.0.182：以前用的是 UIBlurEffectStyleSystemThinMaterialDark —— material 自带
-// 暗色 tint、模糊半径也远大于 iOS，桌面图标在背景里连色块都不剩（对照 iOS 截图
-// 仍能看出整排图标色块）。现在换成纯高斯模糊（UICustomBlurEffect，和 dock 同一个
-// 私有类）+ 自己给的一点点压暗，半径与浓度是两个可直接调的常量。
-static const void *kLCOSBackdropKey = &kLCOSBackdropKey;
-
-+ (void)installBackdropInHost:(UIView *)host {
-    if (!host) return;
-    // 每次都新建：复用上次的视图会把"上一次残留的透明度"带回来，
-    // 表现就是"第一次滑动能看到后台背景、第二次不会"。先彻底移除旧的一层。
-    NSArray<UIView *> *old = objc_getAssociatedObject(host, kLCOSBackdropKey);
-    if ([old isKindOfClass:NSArray.class]) {
-        for (UIView *view in old) [view removeFromSuperview];
-    }
-    // 纯高斯模糊优先；私有类拿不到时退回 UltraThinMaterialDark（比 Thin 通透得多）。
-    UIBlurEffect *effect = nil;
-    BOOL custom = NO;
-    Class customBlur = NSClassFromString(@"UICustomBlurEffect");
-    if (customBlur && [customBlur respondsToSelector:@selector(effectWithBlurRadius:)]) {
-        effect = [customBlur effectWithBlurRadius:kLCOSSwitcherBackdropRadius];
-        custom = effect != nil;
-    }
-    if (!effect) effect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark];
-    UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:effect];
-    blur.userInteractionEnabled = NO;
-    blur.accessibilityElementsHidden = YES;
-    UIView *dim = [[UIView alloc] init];
-    dim.backgroundColor = [UIColor colorWithWhite:0 alpha:kLCOSSwitcherBackdropDim];
-    dim.userInteractionEnabled = NO;
-    // 判据：背景到底是"一层高斯 + 10% 压暗"还是退回了 material，一眼能看出来。
-    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS BG: backdrop blur=%.0f dim=%.2f custom=%d host=%@",
-        custom ? kLCOSSwitcherBackdropRadius : -1.0, kLCOSSwitcherBackdropDim,
-        custom ? 1 : 0, NSStringFromClass(host.class)]];
-    NSArray<UIView *> *views = @[blur, dim];
-    objc_setAssociatedObject(host, kLCOSBackdropKey, views, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    for (UIView *view in views) {
-        view.frame = host.bounds;
-        view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        view.alpha = 1.0;
-    }
-    [host insertSubview:blur atIndex:0];
-    [host insertSubview:dim aboveSubview:blur];
-}
-
-// 退场时背景跟卡片一起淡化。
-+ (void)setBackdropAlpha:(CGFloat)alpha inHost:(UIView *)host duration:(NSTimeInterval)duration {
-    if (!host) return;
-    NSArray<UIView *> *views = objc_getAssociatedObject(host, kLCOSBackdropKey);
-    if (![views isKindOfClass:NSArray.class]) return;
-    for (UIView *view in views) {
-        if (duration <= 0) { view.alpha = alpha; continue; }
-        [UIView animateWithDuration:duration animations:^{ view.alpha = alpha; }];
-    }
-}
-
-+ (void)removeBackdropFromHost:(UIView *)host {
-    if (!host) return;
-    NSArray<UIView *> *views = objc_getAssociatedObject(host, kLCOSBackdropKey);
-    if (![views isKindOfClass:NSArray.class]) return;
-    for (UIView *view in views) [view removeFromSuperview];
-}
-
-- (void)installBackdropForTasks:(NSArray<UIView *> *)tasks {
-    UIView *host = [self commonHostForTasks:tasks];
-    if (!host || host == self) host = nil;
-    self.taskHost = host;
-    if (!host) return;
-    [LCOSBackgroundView installBackdropInHost:host];
 }
 
 // 卡片视觉半径 = kLCOSCardVisualRadius，所以图层半径要按 scale 反算：
@@ -754,7 +674,10 @@ static uint32_t LCOSBridgeHashString(NSString *text) {
     self.deckPos = (CGFloat)self.focusIndex;
     self.deckStartPos = self.deckPos;
     self.deckTargetPos = self.deckPos;
-    [self installBackdropForTasks:validTasks];
+    // 后台背景由桌面页自己那层模糊负责（v1.0.183 起宿主里不再装第二层），
+    // 这里只记住任务宿主：卡片左上角的标签要插进同一个宿主，坐标才对得上。
+    UIView *commonHost = [self commonHostForTasks:validTasks];
+    self.taskHost = (commonHost && commonHost != self) ? commonHost : nil;
     [self clearAncestorRoundingForTasks:validTasks];
     [self blockTaskWindowsForTasks:validTasks];
     [self installTouchProbesForTasks:validTasks];
@@ -1181,7 +1104,6 @@ static uint32_t LCOSBridgeHashString(NSString *text) {
         }
     }
     [self.placements removeAllObjects];
-    [LCOSBackgroundView removeBackdropFromHost:self.taskHost];
     [self restoreAncestorRounding];
     [self restoreBlockedWindows];
     self.taskHost = nil;
@@ -1403,7 +1325,6 @@ static uint32_t LCOSBridgeHashString(NSString *text) {
             }
         } completion:nil];
     }
-    [LCOSBackgroundView setBackdropAlpha:0 inHost:self.taskHost duration:0.30];
     // 期间不要再被 layoutSubviews 把卡片拉回原位；等最慢的那张飞出去再收尾。
     self.presentingTask = YES;
     self.exiting = YES;
@@ -1433,7 +1354,6 @@ static uint32_t LCOSBridgeHashString(NSString *text) {
             placement.label.alpha = 0;
         } completion:nil];
     }
-    [LCOSBackgroundView setBackdropAlpha:0 inHost:self.taskHost duration:0.30];
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.32 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         LCOSBackgroundView *strongSelf = weakSelf;
