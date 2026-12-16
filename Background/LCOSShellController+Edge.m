@@ -16,6 +16,7 @@
 #import "LCOSBackgroundView.h"
 #import "LCOSLauncherView.h"
 #import "LCOSVirtualWindowCoordinator.h"
+#import "LCOSLaunchTimeline.h"
 #import <QuartzCore/QuartzCore.h>
 #import <math.h>
 
@@ -37,13 +38,16 @@ static const CGFloat kLCOSHomeLandingScale = 0.94;
 // 回桌面这段的透明度关键帧（见 -finishTransitionHome:cancelled:）。
 static NSString * const kLCOSHomeFadeKey = @"lcos.home.fade";
 
-// 淡出起点：卡片缩到"最小卡片"（LCOSSwitcherCardScale）那一刻才开始淡。
-// 松手时已经比最小卡片小就整段淡；最晚到行程的 55% 起步——ease-in 上那是约
-// 0.66 的时间点，还留三分之一时长，不会变成最后一帧才灭。
+// 淡出起点：卡片缩到"最小卡片"（LCOSLaunchTimelineMinCardScale，0.25 = 110×239）
+// 那一刻才开始淡，和起播的 alpha 0→1 正好相反。
+// 松手时已经比最小卡片小就整段淡（fraction = 0）。
+// v1.0.184 去掉了"最晚 55% 起步"的上限：0.25 已经比后台卡片位（0.681）低得多，
+// 从全屏缩到它要走完 87.8% 的行程（ease-in 上约 0.75 的时间点），还留 25% 时长
+// 淡出——上限留着反而会把 0.878 夹回 0.55，在后台卡片大小就开始淡。
 static CGFloat LCOSHomeFadeStartFraction(CGFloat startScale, CGFloat endScale) {
-    if (startScale <= LCOSSwitcherCardScale + 0.001 || startScale - endScale <= 0.001) return 0.0;
-    CGFloat fraction = (startScale - LCOSSwitcherCardScale) / (startScale - endScale);
-    return MAX(0.0, MIN(0.55, fraction));
+    if (startScale <= LCOSLaunchTimelineMinCardScale + 0.001 || startScale - endScale <= 0.001) return 0.0;
+    CGFloat fraction = (startScale - LCOSLaunchTimelineMinCardScale) / (startScale - endScale);
+    return MAX(0.0, MIN(1.0, fraction));
 }
 
 // ease-in = cubic-bezier(0.42, 0, 1, 1)：y(t) = 3t² − 2t³，x(t) = 1.26t + 0.48t² − 0.74t³。
@@ -320,7 +324,8 @@ static void LCOSInstallHomeFade(UIView *view, CGFloat startScale, CGFloat endSca
         CGFloat cardScale = LCOSSwitcherCardScale;
         CGFloat appliedScale = (progress <= 1.0)
             ? 1.0 - (1.0 - cardScale) * progress
-            : MAX(0.25, cardScale + (0.25 - cardScale) * MIN(1.0, (progress - 1.0) / 0.5));
+            : MAX(LCOSLaunchTimelineMinCardScale,
+                  cardScale + (LCOSLaunchTimelineMinCardScale - cardScale) * MIN(1.0, (progress - 1.0) / 0.5));
         CGFloat band = (1.0 - cardScale) * 0.5;
         BOOL backToApp = appliedScale > 1.0 - band;
         BOOL backHomeScale = appliedScale < cardScale - band;
@@ -363,13 +368,15 @@ static void LCOSInstallHomeFade(UIView *view, CGFloat startScale, CGFloat endSca
     // 跟手缩放：进度只由位移决定。以前 dwell 一到就整段 return，视图会先弹回
     // 1.0 再进后台，看起来像"按了没反应，然后突然跳一下"。
     CGFloat progress = [self interactiveProgress];
-    // p=1 正好缩到卡片位；继续往下拖到 p=1.5 时缩到卡片大小的 0.25 倍。
+    // p=1 正好缩到卡片位；继续往下拖到 p=1.5 缩到最小卡片（0.25）。
+    // 下限就是起播那张卡的起点：两个方向在同一个尺寸上交接。
     CGFloat cardScale = LCOSSwitcherCardScale;
     CGFloat scale = 1.0;
     if (progress <= 1.0) {
         scale = 1.0 - (1.0 - cardScale) * progress;
     } else {
-        scale = MAX(0.25, cardScale + (0.25 - cardScale) * MIN(1.0, (progress - 1.0) / 0.5));
+        scale = MAX(LCOSLaunchTimelineMinCardScale,
+                    cardScale + (LCOSLaunchTimelineMinCardScale - cardScale) * MIN(1.0, (progress - 1.0) / 0.5));
     }
     self.activeTask.transform = CGAffineTransformMakeScale(scale, scale);
     self.activeTask.alpha = 1;
