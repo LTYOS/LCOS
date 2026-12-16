@@ -7,10 +7,10 @@
 //   1. 起播用的 CA 关键帧（transform.scale + position），主线程被宿主建窗占住
 //      时也照走；
 //   2. 卡底：**纯黑**（v1.0.180 起不再用图标主色）；应用有启动图时，启动图晚到就
-//      补进黑底把它换掉。v1.0.184 起卡底的透明度只跟**时间**走（CA 关键帧，和
-//      transform 同一组 keyTimes）：前 0.10 秒卡停在最小卡片、alpha 0→1，之后
-//      只剩缩放。以前透明度挂在缩放进度上，0.24 秒里从 0 淡到实心，热启动接管
-//      时早已过半，屏幕上就是"画面突然半透明地出现"；
+//      补进黑底把它换掉。v1.0.185 起卡底的透明度只跟**时间**走（CA 关键帧，和
+//      transform 同一组 keyTimes）：前 0.10 秒卡从图标大小缩到最小卡片、alpha
+//      0.25→1，之后只剩缩放、alpha 恒 1。以前透明度挂在缩放进度上，0.24 秒里
+//      从 0 淡到实心，热启动接管时早已过半，屏幕上就是"画面突然半透明地出现"；
 //   3. 逐帧接管与交棒：撤关键帧、按显示链接算出的进度写几何。
 //
 
@@ -84,12 +84,13 @@ static NSString *const LCOSCurtainBaseFadeKey = @"lcos.curtain.base.fade";
 #pragma mark - 点击反馈与卡底
 
 - (void)prepareForTapReveal {
-    // 卡底第一帧不可见：屏幕上这一刻只有桌面（和它那颗变暗的图标）。
+    // 卡底模型层先归零：这一刻屏幕上只有桌面（和它那颗变暗的图标）。
+    // 起播时 CA 关键帧从 StartAlpha（0.25）起跑，第一帧就是"和图标同大小、四分之一透明"。
     self.baseView.alpha = 0.0;
 }
 
-// 卡底和卡片同一条 CA 曲线：透明度只由时间决定——前 0.10 秒（卡停在最小卡片）
-// 从 0 线性到 1，之后到全屏恒定 1。geometry 与 alpha 都从同一个 beginTime 起算，
+// 卡底和卡片同一条 CA 曲线：透明度只由时间决定——前 0.10 秒（图标大小 → 最小卡片）
+// 从 0.25 线性到 1，之后到全屏恒定 1。geometry 与 alpha 都从同一个 beginTime 起算，
 // 主线程被宿主建窗占住时渲染服务器自己往前走，两条曲线不会错开。
 - (void)fadeBaseInAlongScaleCurve {
     UIView *base = self.baseView;
@@ -158,16 +159,17 @@ static NSString *const LCOSCurtainBaseFadeKey = @"lcos.curtain.base.fade";
     NSMutableArray *times = [NSMutableArray arrayWithCapacity:steps + 1];
     for (NSInteger i = 0; i <= steps; i++) {
         CGFloat t = (CGFloat)i / (CGFloat)steps;
-        // 和显示链接接管后算的是同一个函数（淡入段恒 0、之后 ease-out），
+        // 和显示链接接管后算的是同一组函数（图标大小 → 最小卡片 → 全屏），
         // 交接时 scale 与 center 才对得上。
-        CGFloat e = LCOSLaunchTimelineScaleProgress(t * duration);
+        CFTimeInterval elapsed = t * duration;
+        CGFloat scale = LCOSLaunchTimelineScaleForElapsed(elapsed, fromScale);
+        CGFloat progress = LCOSLaunchTimelineProgressForElapsed(elapsed, fromScale);
         [times addObject:@(t)];
         [scales addObject:[NSValue valueWithCATransform3D:
-            CATransform3DMakeScale(fromScale + (1.0 - fromScale) * e,
-                                   fromScale + (1.0 - fromScale) * e, 1.0)]];
+            CATransform3DMakeScale(scale, scale, 1.0)]];
         [positions addObject:[NSValue valueWithCGPoint:
-            CGPointMake(fromCenter.x + (toCenter.x - fromCenter.x) * e,
-                        fromCenter.y + (toCenter.y - fromCenter.y) * e)]];
+            CGPointMake(fromCenter.x + (toCenter.x - fromCenter.x) * progress,
+                        fromCenter.y + (toCenter.y - fromCenter.y) * progress)]];
     }
     CAKeyframeAnimation *(^keyframe)(NSString *, NSArray *) = ^CAKeyframeAnimation *(NSString *key, NSArray *values) {
         CAKeyframeAnimation *animation = [CAKeyframeAnimation animationWithKeyPath:key];

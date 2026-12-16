@@ -133,9 +133,10 @@
     }
     // 换了一个任务：上一段放大如果还没走完，先落定，别让两条显示链接同时写同一块几何。
     if (self.appearanceLink) [self finishAppearanceZoomWithReason:@"superseded"];
-    // 冷启动的应用在首帧之前是一张空窗口，而桌面就在它下面。从"不在台上"变成
-    // 前台时用一次缩放淡入盖住那几帧：用户看到的是应用长出来，不是整屏黑一下。
-    BOOL wasOffStage = task.hidden || task.alpha < 0.1;
+    // 冷启动从开窗到起播态摆好之间有整整一帧的窗口默认底色（真机"最后一个冷启动
+    // 打开会闪屏"）。进门先把任务压成透明，起播态由 -poseAppearanceForTask: 摆好后
+    // 才给它 alpha（透明卡 = 0.25 起算，不透明卡 = 0 等揭示），中间不露任何一帧。
+    if (task.alpha != 0.0) task.alpha = 0.0;
     self.activeTask = task;
     self.hasActiveTask = YES;
     LCOSVirtualWindowCoordinator *coordinator = [LCOSVirtualWindowCoordinator shared];
@@ -143,7 +144,7 @@
     // 原生列表启动的窗口由宿主自己的 animateViewAppearance 负责出场，不要抢。
     // 从后台卡片回来的任务几何已经在 showBackground 前恢复，不再播"冷启动放大"。
     // 从桌面图标启动一律走出场动画：回桌面后任务只是几何被复位，hidden/alpha 仍是 1，
-    // 原来的 wasOffStage 判据在这条路径上永远是 NO，所以"再点同一个应用没有缩放"。
+    // 判据不能看这两样（"再点同一个应用没有缩放"就是这么来的），只能看启动来源。
     BOOL appearing = !self.returningFromSwitcher && (deferred || self.fromLCOS);
     // 图标矩形要在 activateTask 之前取：activateTask 会先撤桌面、再登记任务，
     // 之后桌面已经不在前台，取不到这一页的图标。
@@ -229,8 +230,10 @@
         CGFloat startScale = 0.92;
         if (iconZoom) {
             startCenter = CGPointMake(CGRectGetMidX(launchIconInHost), CGRectGetMidY(launchIconInHost));
-            // 起点 = 最小卡片（0.25）；图标比它还大时以图标为准，和协调器建卡同一个取法。
-            startScale = MAX(LCOSLaunchTimelineMinCardScale, iconScale);
+            // 起点 = 桌面图标本体（v1.0.185）：≈0.156。以前抬到最小卡片 0.25，
+            // 热启动第一帧就是从 110×239 起，屏幕上"卡先闪现一下"。
+            // 和协调器建卡用同一个取法（图标宽 ÷ 屏宽）。
+            startScale = MAX(0.02, iconScale);
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
                 @"LCOS Desktop: app launch from icon=%@ scale=%.3f handoff=%d",
                 NSStringFromCGRect(launchIconInHost), iconScale, deferred ? 1 : 0]];
@@ -252,21 +255,38 @@
         // 点击那一刻已经起播的那张卡：冷启动（窗口里还是白纸）和热启动（已经有活画面）
         // 都接管它，两条路从此只有"卡里装什么"的区别。先把它从驱动器里取回来再摆
         // 任务起播态——顺序反了就等于接管一张已经被摘掉的卡。
-        CGFloat curtainProgress = 0;
-        LCOSLaunchCurtain *tapCurtain = [LCOSLaunchCoordinator takeLaunchCurtainWithProgress:&curtainProgress];
+        CFTimeInterval tapElapsed = 0;
+        LCOSLaunchCurtain *tapCurtain = [LCOSLaunchCoordinator takeLaunchCurtainWithElapsed:&tapElapsed];
         if (!tapCurtain) {
             // 没有点击卡：上一段出场遗留的卡（比如被顶掉的那次）在这里撤掉。
             [self removeAppearanceCurtain];
+            tapElapsed = 0;
         }
-        // 冷启动：卡是实心的，起播态直接摆到"卡已经走到的位置"，一帧不差地接上。
-        // 热启动：卡是透明的、应用画面到这一帧才可见——时间轴从 0 起（最小卡片、
-        // alpha 0，再淡入）。v1.0.182/183 把接管进度当种子，画面一出现就在 0.65，
-        // 屏幕上就是"应用卡片直接闪现成快后台卡片大小"。
-        BOOL hotCurtain = tapCurtain && !tapCurtain.opaqueBase;
-        self.appearanceSeedEased = hotCurtain ? 0.0 : MAX(0.0, MIN(0.999, curtainProgress));
+        // 显示链接和卡共用**同一个时钟**：起点 = 点击那一刻，不是壳自己的第一帧。
+        // v1.0.184 从第一帧重新播 0.34 秒，热启动就比冷启动慢了整整一段
+        //（真机"热启动很慢才全屏"）；冷启动这时卡已经走到全屏，就直接落在全屏。
+        self.appearanceTapElapsed = MAX(0.0, tapElapsed);
+        // 时间轴基准永远是**路径起点**（图标大小），pose 也按它摆；接管时再把
+        // 这一帧的几何摆到"卡已经走到的位置"（下面 posedScale/posedCenter），
+        // 第一帧起显示链接按同一个进度接着走，一帧不差。
         [self poseAppearanceForTask:task fromCenter:startCenter scale:startScale];
+        CFTimeInterval posedProgress = (iconZoom && tapElapsed > 0.001)
+            ? LCOSLaunchTimelineProgressForElapsed(tapElapsed, startScale) : 0.0;
+        if (posedProgress > 0.001) {
+            CGFloat posedScale = startScale + (1.0 - startScale) * posedProgress;
+            CGSize hostSize = task.superview.bounds.size;
+            CGPoint posedCenter = CGPointMake(startCenter.x + (hostSize.width / 2.0 - startCenter.x) * posedProgress,
+                                              startCenter.y + (hostSize.height / 2.0 - startCenter.y) * posedProgress);
+            [UIView performWithoutAnimation:^{
+                task.transform = CGAffineTransformMakeScale(posedScale, posedScale);
+                task.center = posedCenter;
+            }];
+        }
         if (tapCurtain) {
-            [self adoptAppearanceCurtain:tapCurtain forTask:task progress:curtainProgress];
+            // 不透明卡（冷启动）由卡负责画面，任务在揭示前一直是 0；透明卡（热启动）
+            // 底下就是活画面，alpha 直接跟上时间轴，中间不黑一帧。
+            task.alpha = tapCurtain.opaqueBase ? 0.0 : LCOSLaunchTimelineCardAlpha(self.appearanceTapElapsed);
+            [self adoptAppearanceCurtain:tapCurtain forTask:task];
         } else if (deferred) {
             [self attachAppearanceCurtainForTask:task model:launchModel];
         }
@@ -365,7 +385,6 @@
             [[LCOSLogManager sharedManager] forceLog:@"APP repaired (task chain restored to interactive)"];
         }
     });
-    (void)wasOffStage;
 }
 
 #pragma mark - 出场放大（逐帧驱动）
@@ -401,8 +420,8 @@
     self.appearanceFromScale = MAX(0.02, scale);
     self.appearanceToCenter = CGPointMake(task.superview.bounds.size.width / 2.0,
                                           task.superview.bounds.size.height / 2.0);
-    // 计时不在这里开始：主线程接下来很可能被冷启动的工作占住，写死的起始时刻
-    // 会让第一帧就算到终点。起播时刻由 -appearanceTick: 在第一帧里写。
+    // 计时基准 = 点击那一刻（-appearanceTick: 第一帧里按 appearanceTapElapsed 反推）；
+    // 没有点击卡时才从这一帧起算。
     self.appearanceStartTime = 0;
     self.appearanceLastTick = 0;
     self.appearanceElapsed = 0;
@@ -411,17 +430,12 @@
     [task.layer removeAllAnimations];
     // 等比缩放：卡片的比例就是这个任务的比例（440×956），从图标中心、宽 = 图标宽
     // 滚到全屏；卡和任务写同一组 scale / center，所以永远严丝合缝。
-    // 起播态直接摆到"卡已经走到的位置"：先摆回图标位、下一帧再跳过来，
-    // 屏幕上就是热启动那下"很小的跳动"。
-    // 这个 seed 只喂几何：卡内透明度不在这里起算，它按**时间**从 0 起算
-    // （见 -appearanceTick:）——热启动不会一出现就是半透明的大卡。
-    CGFloat seed = MAX(0.0, MIN(0.999, self.appearanceSeedEased));
-    CGFloat seededScale = self.appearanceFromScale + (1.0 - self.appearanceFromScale) * seed;
-    CGPoint seededCenter = CGPointMake(self.appearanceFromCenter.x + (self.appearanceToCenter.x - self.appearanceFromCenter.x) * seed,
-                                       self.appearanceFromCenter.y + (self.appearanceToCenter.y - self.appearanceFromCenter.y) * seed);
-    task.transform = CGAffineTransformMakeScale(seededScale, seededScale);
-    task.center = seededCenter;
-    task.alpha = 0.0f;
+    // 起播态 = 调用方算好的那一格：路径起点是图标位，接管时调用方再把它摆到
+    // "卡眼前的位置"。这里绝不再二次插值——先摆图标位、下一帧再跳过来，屏幕上
+    // 就是热启动那下"很小的跳动"。
+    task.transform = CGAffineTransformMakeScale(self.appearanceFromScale, self.appearanceFromScale);
+    task.center = self.appearanceFromCenter;
+    task.alpha = LCOSLaunchTimelineStartAlpha;
     // 圆角只有客进程窗口一个 owner（常驻 62，屏幕上看到的是 62 × scale）。
     // 宿主这一层绝不加遮罩：它装的是另一个进程的图层，加遮罩等于每帧多一次离屏
     // 合成；而且遮罩半径和画面半径只要差一点，四个角就露出宿主底色——v1.0.173
@@ -470,24 +484,20 @@
 // 两个窗口、两套坐标，宿主容器晚一帧或者带着 transform，屏幕上就是"卡消失一帧"
 // ——冷启动那下偶发的闪。
 - (void)adoptAppearanceCurtain:(LCOSLaunchCurtain *)curtain
-                       forTask:(UIView *)task
-                      progress:(CGFloat)progress {
+                       forTask:(UIView *)task {
     [self removeAppearanceCurtain];
     if (!curtain || !task || !task.superview) return;
     self.appearanceCurtainView = curtain;
     self.appearanceCurtainTask = task;
     self.appearanceCurtainShownAt = CACurrentMediaTime();
     self.appearanceCurtainRevealed = NO;
-    // 冷启动的卡是实心的：按它的进度把时间轴摆到同一格；热启动的卡透明，
-    // 应用画面从 0 起算（见 -appearanceTick: 的 alpha）。
-    self.appearanceSeedEased = curtain.opaqueBase ? MAX(0.0, MIN(0.999, progress)) : 0.0;
     // 接管这一刻直接抄任务眼前的缩放与中心：同一帧就和应用画面严丝合缝，
     // 等下一帧显示链接再算的话，中间会有一帧错位。
     [curtain applyScale:MAX(0.02, task.transform.a)
                  center:[task.superview convertPoint:task.center toView:self.overlay]];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"%@: appearance curtain adopted base=%d progress=%.3f scale=%.3f", self.name,
-        curtain.opaqueBase ? 1 : 0, progress, task.transform.a]];
+        @"%@: appearance curtain adopted base=%d elapsed=%.0fms scale=%.3f", self.name,
+        curtain.opaqueBase ? 1 : 0, self.appearanceTapElapsed * 1000.0, task.transform.a]];
 }
 
 // 首帧到了：真画面露出来，占位卡淡出。两者此刻同尺寸、同位、同圆角，
@@ -568,9 +578,10 @@
         shown > 0 ? (now - shown) * 1000.0 : -1.0, self.appearanceLastEased,
         stamp > 0 ? (now - stamp) * 1000.0 : -1.0]];
     __weak typeof(self) weakSelf = self;
-    // 淡出 0.12 秒（v1.0.174 是 0.10）：首帧可能才刚画出来一两帧，拉长一点，
-    // 客进程自己那颗启动屏/白帧不会一下被看成"回闪"。
-    [UIView animateWithDuration:0.12 delay:0 options:UIViewAnimationOptionCurveEaseIn
+    // 换画面淡出 0.05 秒（v1.0.174 是 0.10、v1.0.184 是 0.12）：卡和任务此刻在同
+    // 一格（全屏、同中心、同圆角），换的只是内容。拖到 0.12 秒，卡上那张启动图会和
+    // 应用的活画面叠出一层半透明，客进程那一帧还是启动屏时就是"冷启动闪一下"。
+    [UIView animateWithDuration:0.05 delay:0 options:UIViewAnimationOptionCurveLinear
                      animations:^{ curtain.alpha = 0.0; }
                      completion:^(BOOL finished) {
         LCOSShellController *strongSelf = weakSelf;
@@ -782,30 +793,22 @@
         return;
     }
     self.appearanceDetachedCount = 0;
-    // 和 UI/LCOSLaunchTimeline.h 是同一段时间轴：0.10 秒淡入（几何不动）+
-    // 0.24 秒 ease-out 放大，共 0.34 秒。差一帧就是热启动时应用比卡慢半拍。
-    CFTimeInterval kDuration = LCOSLaunchTimelineTotalDuration;
+    // 和 UI/LCOSLaunchTimeline.h 是同一段时间轴：0.10 秒（图标大小 → 最小卡片，
+    // alpha 0.25→1）+ 0.24 秒 ease-out 放大到全屏，共 0.34 秒。
     // 等不到首帧的兜底：0.18 秒淡入，不再从图标位置放大一张白纸。
     static const CFTimeInterval kFastDuration = 0.18;
     // 正常一帧 16.7ms；超过 100ms 就按"主线程被占住"处理，记一条判据日志。
     static const CFTimeInterval kHitch = 0.10;
     CFTimeInterval now = CACurrentMediaTime();
     if (self.appearanceStartTime <= 0) {
-        // 第一帧：到这里主线程才空出来——冷启动建窗口、拉客进程、宿主布局都在这之前。
-        // 现在才开始计时，保证整段动画一定能被看见。桌面页收缩挪到第二帧，
-        // 不和任务 transform 的第一次提交挤在同一帧上。
-        self.appearanceStartTime = now;
+        // 基准 = 点击那一刻，不是这一帧：CA 卡片从点击起跑，主线程被冷启动占住时
+        // 它已经走完了。v1.0.184 从这里重新开始计时，于是每次热启动都要再播一遍
+        // 0.34 秒（真机"热启动很慢才全屏"），冷启动则是"落地后又补了一遍缩放"。
+        self.appearanceStartTime = now - MAX(0.0, self.appearanceTapElapsed);
         self.appearanceLastTick = now;
-        self.appearanceElapsed = 0;
-        // 从点击那张卡接管过来的进度：把时间轴直接摆到同一位置，缩放与位置一帧不差。
-        if (self.appearanceSeedEased > 0.001) {
-            CGFloat seedEased = MIN(0.999, self.appearanceSeedEased);
-            self.appearanceElapsed = LCOSLaunchTimelineElapsedForScaleProgress(seedEased);
-            self.appearanceLastEased = seedEased;
-            self.appearanceSeedEased = 0;
-        }
+        // 桌面页收缩挪到第二帧，不和任务 transform 的第一次提交挤在同一帧上。
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"%@: appearance first tick", self.name]];
+            @"%@: appearance first tick tap=%.0fms", self.name, self.appearanceTapElapsed * 1000.0]];
         [self armAppearanceWatchdogForTask:task];
     } else {
         CFTimeInterval gap = now - self.appearanceLastTick;
@@ -813,39 +816,31 @@
         // 帧间隔判据：最差值 + 丢帧数（60Hz 下正常间隔 16.7ms，>20ms 就是丢了至少一帧）。
         if (gap > self.appearanceWorstGap) self.appearanceWorstGap = gap;
         if (gap > 0.020) self.appearanceSlowFrames += 1;
-        // 单帧最多推进 50ms：主线程被占住时动画放慢播放，而不是跳过一大段
-        // （按真实间隔直接算，卡 0.5 秒就等于一次性跳到终点）。
-        CFTimeInterval step = gap;
-        if (step > 0.05) step = 0.05;
-        if (step < 0) step = 0;
-        self.appearanceElapsed += step;
         if (gap > kHitch) {
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                @"%@: appearance hitch %.3fs (timeline held)", self.name, gap]];
+                @"%@: appearance hitch %.3fs (timeline follows wall clock)", self.name, gap]];
         }
         // 桌面页的 0.93 只由 LCOSLaunchCoordinator 发一次（和卡起播同一帧），
         // 这里绝不补第二段：BeginFromCurrentState 只是把跳变小，真机上就是热启动
         // 那下很小的跳动。
     }
-    // 等不到首帧的兜底走短版：它只是"应用淡入"，不需要 0.24 秒的放大行程。
-    CFTimeInterval duration = self.appearanceFastFallback ? kFastDuration : kDuration;
+    // 绝对时间：卡在 CA 里走的是墙钟，这里按同一面钟取同一格。主线程卡顿的那
+    // 几百毫秒不再让应用比卡晚一整段（单帧 50ms 封顶那段也就没用了）。
+    self.appearanceElapsed = MAX(0.0, now - self.appearanceStartTime);
+    // 等不到首帧的兜底走短版：它只是"应用淡入"，不需要 0.34 秒那趟放大行程。
     CGFloat e;
     if (self.appearanceFastFallback) {
-        CGFloat t = (CGFloat)(self.appearanceElapsed / duration);
+        CGFloat t = (CGFloat)(self.appearanceElapsed / kFastDuration);
         if (t < 0) t = 0;
         if (t > 1) t = 1;
         e = LCOSLaunchTimelineEased(t);
     } else {
-        // 两段：前 0.10 秒卡停在最小卡片（只有 alpha 在走），之后 ease-out 放大。
-        e = LCOSLaunchTimelineScaleProgress(self.appearanceElapsed);
+        // 三段：图标大小 → 最小卡片（alpha 淡入）+ 最小卡片 → 全屏，和卡同一组函数。
+        e = LCOSLaunchTimelineProgressForElapsed(self.appearanceElapsed, self.appearanceFromScale);
     }
     if (e < self.appearanceLastEased) e = self.appearanceLastEased;
-    // 单帧步进封顶：60Hz 下 0.24 秒只有 14 帧，缓出曲线起步那几帧一帧要长 0.12
-    // 倍，眼睛读成"台阶"。压到每帧 0.055 后，60Hz 会自动多走几帧（≈0.33 秒），
-    // 120Hz 下这段封顶够不着，仍然是 0.24 秒——两种刷新率都顺。
-    if (!self.appearanceFastFallback && e - self.appearanceLastEased > 0.055) {
-        e = self.appearanceLastEased + 0.055;
-    }
+    // v1.0.185 去掉了"每帧最多 0.055"的封顶：它让 60Hz 把 0.34 秒拖成 0.33 秒以上，
+    // 冷启动（CA 真曲线）和热启动（这里）速度就不一样了。现在两边都是墙钟真曲线。
     // 落点钳到 1.0：曲线上最后几帧是 0.9992–0.9994，956pt 高的卡就是 0.6pt 的缝。
     // 到这一档直接写 1.0，最后那一帧卡和任务都是满屏。
     if (e >= 0.999) e = 1.0;
@@ -861,14 +856,12 @@
         [curtain applyScale:scale
                      center:[task.superview convertPoint:task.center toView:self.overlay]];
     }
-    // 冷启动（不透明卡）起播就实心：首帧门禁（contentReady=1）已经保证画面在了。
-    // 卡底自己的 0→1 由 LCOSLaunchCurtain 的 CA 关键帧走完（时间轴同一段）。
-    // 只有等不到首帧的兜底（fast=1）继续用后半段淡入，避免白纸长大。
+    // 冷启动（不透明卡）整段压住任务：卡上那张黑底/启动图才是画面，任务在下面还是
+    // 客进程的白纸，露出来就是白卡。只有等不到首帧的兜底（fast=1）用后半段淡入。
     //
-    // 热启动（透明卡，card.opaqueBase=NO）是**从透明淡入**的：卡底就是应用自己的
-    // 活画面，-poseAppearanceForTask: 把它置成 alpha=0，透明度只由进度决定
-    // （e=0 → 里程碑 0.62 实心），时间基准仍然是显示链接第一帧
-    //（应用窗口到这一刻才存在，从点击算会一上来就是半透明画面）。
+    // 热启动（透明卡，card.opaqueBase=NO）：卡底就是应用自己的活画面，
+    // -poseAppearanceForTask: 从 alpha 0.25 起，之后完全跟**时间**走——
+    // 0.10 秒到 1，和冷启动卡底是同一个 LCOSLaunchTimelineCardAlpha。
     CGFloat alpha;
     if (self.appearanceFastFallback) {
         alpha = (e - 0.25) / 0.75;
@@ -876,8 +869,8 @@
         alpha = 1.0;
     } else {
         // 热启动：应用画面就是这张卡的底，和冷启动的黑卡/启动图**共用同一条**
-        // LCOSLaunchTimelineCardAlpha，但按**时间**算：首帧 alpha 0，0.10 秒到 1，
-        // 这 0.10 秒里卡一直停在最小卡片。以前挂在缩放进度上，接管时进度已过半，
+        // LCOSLaunchTimelineCardAlpha，按时间算：0.25 起、0.10 秒到 1（这一段卡
+        // 正从图标大小缩到最小卡片）。以前挂在缩放进度上，接管时进度已过半，
         // 画面一出现就是半透明的大卡——真机上的"图标淡出后应用才淡入"。
         alpha = LCOSLaunchTimelineCardAlpha(self.appearanceElapsed);
     }
@@ -920,6 +913,7 @@
     }
     UIView *task = self.appearanceTask;
     CFTimeInterval started = self.appearanceStartTime;
+    CFTimeInterval tapElapsed = self.appearanceTapElapsed;
     NSUInteger frames = self.appearanceTickCount;
     [self stopAppearanceZoom];
     self.appearanceTask = nil;
@@ -929,6 +923,7 @@
     self.appearanceTickCount = 0;
     self.appearanceDetachedCount = 0;
     self.appearanceFastFallback = NO;
+    self.appearanceTapElapsed = 0;
     self.appearanceLiveLogged = NO;
     self.appearanceGeometryRetried = NO;
     self.appearanceRevealGateUntil = 0;
@@ -956,13 +951,18 @@
     // 落位这一帧不再做任何结构式全屏：几何已经在起播前落定（appearance pre-settle），
     // 动画期间宿主的重排也被挡住了。这里再落一遍，就是"落地后又缩一次"的第二次运动。
     // 真正需要重排的时机交给下一次进后台 / 回桌面（那两条路本来就会 reassert）。
+    // fromTap = 从点击到落地（时间轴的真正长度）；duration = 显示链接真正接管的那段，
+    // fps 按后者算，否则热启动接管得晚，帧率会被算低。
+    CFTimeInterval finishedAt = CACurrentMediaTime();
+    CFTimeInterval fromTap = started > 0 ? (finishedAt - started) : 0.0;
+    CFTimeInterval tickSpan = MAX(0.001, fromTap - tapElapsed);
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"%@: task appearance animated scale=%.3f frame=%@ frames=%lu duration=%.3fs card=%d base=%d reason=%@ fps=%.1f worst=%.3fs slow=%lu", self.name,
+        @"%@: task appearance animated scale=%.3f frame=%@ frames=%lu fromTap=%.3fs tap=%.0fms card=%d base=%d reason=%@ fps=%.1f worst=%.3fs slow=%lu", self.name,
         task.transform.a, NSStringFromCGRect(task.frame), (unsigned long)frames,
-        started > 0 ? (CACurrentMediaTime() - started) : 0.0,
+        fromTap, tapElapsed * 1000.0,
         finishHadCard ? 1 : 0, finishCardOpaque ? 1 : 0,
         self.appearanceFinishReason ?: @"unspecified",
-        (started > 0 && frames > 0) ? (double)frames / (CACurrentMediaTime() - started) : 0.0,
+        (started > 0 && frames > 0) ? (double)frames / tickSpan : 0.0,
         self.appearanceWorstGap, (unsigned long)self.appearanceSlowFrames]];
     self.appearanceFinishReason = nil;
     // 首帧早到了、但被"等落地"挡下来的那次：现在已经在全屏，换画面。
@@ -1184,14 +1184,27 @@
     if (self.fromLCOS) {
         [[LCOSCore sharedInstance] showDesktopBehindBackground];
         // 松手进后台：桌面页从拖动中的位置收回到 LCOSDesktopPageScale（0.93）。
-        [[LCOSCore sharedInstance] setDesktopPageScale:LCOSDesktopPageScale animated:YES duration:0.30];
-        // 从桌面起手（openingSwitcher）时模糊只随拖动走到中途，这里补满；从应用
-        // 起手时它本来就是 1.0（打开应用那一刻拉满的），在目标值上就不再发动画。
-        // 绝不能在这里清零：清零等于把后台背景变回清晰桌面。
+        // v1.0.185 起缩放与模糊用**同一个时长**，并且目标值已经在那一档就不再发：
+        // 以前是 0.30 秒缩放 + 0.24 秒模糊两条曲线，从应用进后台时缩放还在走、
+        // 模糊早已到位（也可能是反过来），屏幕上就是"背景动了两次"。
+        // 目标值判断：从应用进后台时桌面本来就是 0.93/全模糊（打开那一刻拉满的），
+        // 整段跳过；从桌面起手时两样都在拖动中途，一起用同一条曲线补齐。
         LCOSLauncherView *desktop = [LCOSCore sharedInstance].launcherView;
-        if (!desktop || !desktop.isViewLoaded || desktop.backdropBlurProgress < 0.998) {
+        BOOL desktopLoaded = desktop && desktop.isViewLoaded;
+        BOOL pageAtTarget = desktopLoaded && fabs(desktop.pageScale - LCOSDesktopPageScale) < 0.002;
+        BOOL blurAtTarget = desktopLoaded && desktop.backdropBlurProgress > 0.998;
+        if (!pageAtTarget) {
+            [[LCOSCore sharedInstance] setDesktopPageScale:LCOSDesktopPageScale animated:YES duration:0.24];
+        }
+        if (!blurAtTarget) {
             [[LCOSCore sharedInstance] setDesktopBackdropBlurProgress:1.0 animated:YES duration:0.24];
         }
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"%@: switcher backdrop settle applied=%d scale=%.3f blur=%.2f", self.name,
+            (pageAtTarget && blurAtTarget) ? 0 : 1,
+            desktopLoaded ? desktop.pageScale : -1.0,
+            desktopLoaded ? desktop.backdropBlurProgress : -1.0]];
+        // 绝不能在这里清零：清零等于把后台背景变回清晰桌面。
     }
     self.isBackgroundVisible = YES;
     // 卡片就是活任务视图（舞台每帧在写它们的 transform），"原生回弹看门狗"必须让路。

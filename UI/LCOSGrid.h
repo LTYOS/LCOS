@@ -27,15 +27,6 @@ NS_ASSUME_NONNULL_BEGIN
  */
 - (CGRect)iconFrameForAppModel:(LCOSAppModel *)appModel inView:(UIView *)view;
 
-/** 应用回到桌面时图标的那一下回弹（参考 iOS 26：图标先缩一点再弹回原尺寸）。 */
-/// 回桌面落地：图标从 fromScale 长回 1.0（单向、不回缩）。fromScale 由壳给出，
-/// 和卡片落地的缩放是同一个值。
-- (void)bounceIconForAppModel:(LCOSAppModel *)appModel fromScale:(CGFloat)fromScale;
-
-/// 回桌面缩小的那一段：把图标按 scale 摆好（要写在壳的动画块里，跟着同一条曲线缩），
-/// 落地时再由 -bounceIconForAppModel:fromScale: 长回去。一份图标、一条时间轴。
-- (void)setIconScale:(CGFloat)scale forAppModel:(LCOSAppModel *)appModel;
-
 /**
  应用图标在**当前页**的矩形（换算到 view 坐标）。用于从应用缩回桌面图标。
  当前页没有该应用、或应用在别的页时返回 CGRectZero。
