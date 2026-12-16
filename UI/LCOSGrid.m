@@ -217,49 +217,6 @@
     return CGRectZero;
 }
 
-// 应用刚缩回桌面：卡片落在 fromScale（0.94），图标从同一个值长回 1.0。
-// v1.0.180 及以前是 1.0 → 1.06 → 1.0：落地后 0.2 秒全在"缩回来"，看起来像弹一下；
-// 用户要的是"缩小后放大回桌面图标大小、结束，最后不要再缩"。
-- (void)bounceIconForAppModel:(LCOSAppModel *)appModel fromScale:(CGFloat)fromScale {
-    if (!appModel) return;
-    for (UIView *page in self.pages) {
-        for (UIView *subview in page.subviews) {
-            if (![subview isKindOfClass:LCOSAppIconView.class]) continue;
-            LCOSAppIconView *icon = (LCOSAppIconView *)subview;
-            if (icon.appModel != appModel &&
-                ![icon.appModel.bundleIdentifier isEqualToString:appModel.bundleIdentifier]) continue;
-            // 交棒那一帧尺寸不变：卡片落点是 fromScale，图标先从同一个值起步，
-            // 然后单调长回 1.0——没有过冲，也没有"最后缩一下"。
-            CGFloat start = (fromScale >= 0.5 && fromScale <= 1.0) ? fromScale : 1.0;
-            icon.transform = CGAffineTransformMakeScale(start, start);
-            [UIView animateWithDuration:0.20 delay:0
-                                 options:UIViewAnimationOptionCurveEaseOut |
-                                         UIViewAnimationOptionAllowUserInteraction |
-                                         UIViewAnimationOptionBeginFromCurrentState
-                              animations:^{ icon.transform = CGAffineTransformIdentity; }
-                              completion:nil];
-            return;
-        }
-    }
-}
-
-// 回桌面缩小这一段只摆值，不起自己的动画：调用方在同一个 UIView 动画块里
-// 同时写任务和图标，两者才是同一条曲线、同一帧落地。
-- (void)setIconScale:(CGFloat)scale forAppModel:(LCOSAppModel *)appModel {
-    if (!appModel) return;
-    CGFloat clamped = MAX(0.5, MIN(1.0, scale));
-    for (UIView *page in self.pages) {
-        for (UIView *subview in page.subviews) {
-            if (![subview isKindOfClass:LCOSAppIconView.class]) continue;
-            LCOSAppIconView *icon = (LCOSAppIconView *)subview;
-            if (icon.appModel != appModel &&
-                ![icon.appModel.bundleIdentifier isEqualToString:appModel.bundleIdentifier]) continue;
-            icon.transform = CGAffineTransformMakeScale(clamped, clamped);
-            return;
-        }
-    }
-}
-
 - (CGRect)iconFrameForAppModel:(LCOSAppModel *)appModel inView:(UIView *)view {
     if (!appModel || !view || self.pages.count == 0) return CGRectZero;
     for (UIView *page in self.pages) {
