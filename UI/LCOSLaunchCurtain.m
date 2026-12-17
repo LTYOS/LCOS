@@ -5,12 +5,14 @@
 //  卡片本体。几何见头文件：固定比例 440×956、固定圆角 62、只做等比缩放。
 //  这里只有三组东西：
 //   1. 起播用的 CA 关键帧（transform.scale + position），主线程被宿主建窗占住
-//      时也照走；
+//      时也照走。v1.0.186 起 beginTime 推到提交后 FirstFrameDelay（0.05 秒）：
+//      点击那一刻主线程马上被建窗占住，第一个可见帧要到 +40~+70ms 才上屏，不留
+//      这一段，卡一露面就已经走到 0.24（v1.0.185 的实际判据），看不到"从图标
+//      长出来"，只看到闪一下；
 //   2. 卡底：**纯黑**（v1.0.180 起不再用图标主色）；应用有启动图时，启动图晚到就
-//      补进黑底把它换掉。v1.0.185 起卡底的透明度只跟**时间**走（CA 关键帧，和
-//      transform 同一组 keyTimes）：前 0.10 秒卡从图标大小缩到最小卡片、alpha
-//      0.25→1，之后只剩缩放、alpha 恒 1。以前透明度挂在缩放进度上，0.24 秒里
-//      从 0 淡到实心，热启动接管时早已过半，屏幕上就是"画面突然半透明地出现"；
+//      补进黑底把它换掉（晚到补图这条路保留）。卡底透明度挂在**行程**上
+//      （LCOSLaunchTimelineCardAlphaForElapsed），和 transform 同一组 keyTimes、同一个
+//      beginTime：起点 alpha 0，到最小卡片那一档正好 1，之后一路上屏实心；
 //   3. 逐帧接管与交棒：撤关键帧、按显示链接算出的进度写几何。
 //
 
@@ -35,6 +37,11 @@ static NSString *const LCOSCurtainBaseFadeKey = @"lcos.curtain.base.fade";
 @property (nonatomic, assign) BOOL opaqueBase;
 /// 起播关键帧的采样段数：卡底淡入必须用同一组 keyTimes，两条曲线才对得上。
 @property (nonatomic, assign) NSInteger scaleSteps;
+/// 关键帧真正的 beginTime（= 提交时刻 + FirstFrameDelay）。卡底淡入用同一个，
+/// 两条曲线才是同一格起跑。
+@property (nonatomic, assign) CFTimeInterval animationBeginTime;
+/// 这一趟的起点比例：alpha 的"最小卡片"换算要用它（-fadeBaseInAlongScaleCurve）。
+@property (nonatomic, assign) CGFloat animationFromScale;
 @end
 
 @implementation LCOSLaunchCurtain
@@ -85,31 +92,38 @@ static NSString *const LCOSCurtainBaseFadeKey = @"lcos.curtain.base.fade";
 
 - (void)prepareForTapReveal {
     // 卡底模型层先归零：这一刻屏幕上只有桌面（和它那颗变暗的图标）。
-    // 起播时 CA 关键帧从 StartAlpha（0.25）起跑，第一帧就是"和图标同大小、四分之一透明"。
+    // 起播关键帧从 alpha 0（LCOSLaunchTimelineStartAlpha）起跑，第一个可见帧是
+    // "和图标同大小、全透明"，到最小卡片那一档正好实心。
     self.baseView.alpha = 0.0;
 }
 
-// 卡底和卡片同一条 CA 曲线：透明度只由时间决定——前 0.10 秒（图标大小 → 最小卡片）
-// 从 0.25 线性到 1，之后到全屏恒定 1。geometry 与 alpha 都从同一个 beginTime 起算，
+// 卡底和卡片同一条 CA 曲线：透明度挂在**行程**上（图标大小 alpha 0 → 最小卡片正好 1
+// → 全屏恒 1），采样点和 transform 完全一致。geometry 与 alpha 用同一个 beginTime，
 // 主线程被宿主建窗占住时渲染服务器自己往前走，两条曲线不会错开。
 - (void)fadeBaseInAlongScaleCurve {
     UIView *base = self.baseView;
     if (!base) return;
     NSInteger steps = MAX(2, self.scaleSteps);
     CFTimeInterval total = LCOSLaunchTimelineTotalDuration;
+    CGFloat fromScale = self.animationFromScale;
     NSMutableArray<NSNumber *> *values = [NSMutableArray arrayWithCapacity:(NSUInteger)steps + 1];
     NSMutableArray<NSNumber *> *times = [NSMutableArray arrayWithCapacity:(NSUInteger)steps + 1];
     for (NSInteger i = 0; i <= steps; i++) {
         CGFloat t = (CGFloat)i / (CGFloat)steps;
         [times addObject:@(t)];
-        [values addObject:@(LCOSLaunchTimelineCardAlpha(t * total))];
+        [values addObject:@(LCOSLaunchTimelineCardAlphaForElapsed(t * total, fromScale))];
     }
     CAKeyframeAnimation *fade = [CAKeyframeAnimation animationWithKeyPath:@"opacity"];
     fade.values = values;
     fade.keyTimes = times;
     fade.duration = total;
-    fade.fillMode = kCAFillModeForwards;
+    // beginTime 在 0.05 秒后：这段空档里 fillMode=both 顶着第 0 帧（alpha 0），
+    // 卡不会先黑一下再淡入。
+    fade.fillMode = kCAFillModeBoth;
     fade.removedOnCompletion = NO;
+    fade.beginTime = self.animationBeginTime > 0
+        ? self.animationBeginTime
+        : CACurrentMediaTime() + LCOSLaunchTimelineFirstFrameDelay;
     base.layer.opacity = 1.0f;
     [base.layer addAnimation:fade forKey:LCOSCurtainBaseFadeKey];
 }
@@ -176,39 +190,51 @@ static NSString *const LCOSCurtainBaseFadeKey = @"lcos.curtain.base.fade";
         animation.values = values;
         animation.keyTimes = times;
         animation.duration = duration;
-        animation.fillMode = kCAFillModeForwards;
+        // fillMode=both：beginTime 之前的空档顶着第 0 帧（图标大小），
+        // 走完之后顶着最后一帧（全屏），接管方随时读到的都是正确几何。
+        animation.fillMode = kCAFillModeBoth;
         animation.removedOnCompletion = NO;
         return animation;
     };
     // 必须同一个事务提交：宿主开窗那段同步代码就在下一行开始，晚一帧卡片就定住一下。
+    CFTimeInterval beginTime = CACurrentMediaTime() + LCOSLaunchTimelineFirstFrameDelay;
     self.scaleStartTime = CACurrentMediaTime();
+    self.animationBeginTime = beginTime;
+    self.animationFromScale = fromScale;
     self.scaleSteps = steps;
     CAKeyframeAnimation *transformAnimation = keyframe(@"transform", scales);
+    transformAnimation.beginTime = beginTime;
     transformAnimation.delegate = self;
+    CAKeyframeAnimation *positionAnimation = keyframe(@"position", positions);
+    positionAnimation.beginTime = beginTime;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     self.layer.transform = CATransform3DMakeScale(1.0, 1.0, 1.0);
     self.center = toCenter;
     [self.layer addAnimation:transformAnimation forKey:LCOSCurtainTransformKey];
-    [self.layer addAnimation:keyframe(@"position", positions) forKey:LCOSCurtainPositionKey];
+    [self.layer addAnimation:positionAnimation forKey:LCOSCurtainPositionKey];
     [CATransaction commit];
 }
 
-// 判据：动画真正开始（= 这一帧真的提交出去了）距离点击多少毫秒。
-// v1.0.180 上这个值会是 140–170ms——那说明卡片在 `[appModel launch]` 阻塞之后才提交，
-// 第一个可见帧已经是 93–97%；v1.0.181 在起播末尾 flush 过，这里应该是个位数。
+// 判据：动画真正开始（= 这一帧真的上屏了）距离提交多少毫秒。
+// 有 beginTime 以后这个回调在"空档走完、真正开始动"的那一帧才来，所以 delay 里
+// 包含 FirstFrameDelay；fill 单独打出来（应该 ≈50ms），presented scale 应该 ≈起点
+// 0.156、base ≈0.00——这一行就能判断"第一个可见帧到底是不是从图标大小起跑"。
 - (void)animationDidStart:(CAAnimation *)anim {
     if (self.firstFrameLogged) return;
     self.firstFrameLogged = YES;
+    CFTimeInterval now = CACurrentMediaTime();
     CFTimeInterval delay = self.scaleStartTime > 0
-        ? (CACurrentMediaTime() - self.scaleStartTime) * 1000.0 : -1.0;
+        ? (now - self.scaleStartTime) * 1000.0 : -1.0;
+    CFTimeInterval fill = self.animationBeginTime > 0
+        ? (self.animationBeginTime - self.scaleStartTime) * 1000.0 : -1.0;
     // 起播那一刻**真正提交出去的呈现值**：这一行替代 v1.0.183 的 6 个定时探针
     // （定时器在主线程被占住时全部堆到解卡后，5 个 tick 读的是同一帧，等于没测）。
     CALayer *presented = self.layer.presentationLayer;
     CALayer *baseLayer = self.baseView.layer.presentationLayer ?: self.baseView.layer;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launch: card animation started at +%.0fms presented scale=%.3f base=%.2f",
-        delay, presented ? presented.transform.m11 : -1.0,
+        @"LCOS Launch: card animation started at +%.0fms fill=%.0fms presented scale=%.3f base=%.2f",
+        delay, fill, presented ? presented.transform.m11 : -1.0,
         baseLayer ? baseLayer.opacity : -1.0f]];
 }
 

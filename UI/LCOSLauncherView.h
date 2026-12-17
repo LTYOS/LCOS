@@ -26,6 +26,10 @@
 - (void)setBackdropBlurProgress:(CGFloat)progress animated:(BOOL)animated duration:(NSTimeInterval)duration;
 /// 应用图标在所有页里的矩形（换算到 view 坐标）；找不到返回 CGRectZero。
 - (CGRect)iconFrameForAppModel:(LCOSAppModel *)appModel inView:(UIView *)view;
+/// 回桌面落地后图标的那一下回弹（0.94 → 1.0，单向）。
+- (void)bounceIconForAppModel:(LCOSAppModel *)appModel fromScale:(CGFloat)fromScale;
+/// 回桌面缩小的那一段：只摆图标的 transform，动画由壳的动画块负责。
+- (void)setIconScale:(CGFloat)scale forAppModel:(LCOSAppModel *)appModel;
 /// 应用图标在当前页的矩形（换算到 view 坐标）；当前页没有它返回 CGRectZero。
 - (CGRect)iconFrameForAppModel:(LCOSAppModel *)appModel onCurrentPageInView:(UIView *)view;
 

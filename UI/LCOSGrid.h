@@ -33,6 +33,17 @@ NS_ASSUME_NONNULL_BEGIN
  */
 - (CGRect)iconFrameForAppModel:(LCOSAppModel *)appModel onCurrentPageInView:(UIView *)view;
 
+/**
+ 回桌面缩小这一段：只摆图标的 transform（0.5–1.0），动画由壳的动画块负责——
+ 调用方在同一个 UIView 动画块里写任务和图标，两者才是同一条曲线、同一帧落地。
+ */
+- (void)setIconScale:(CGFloat)scale forAppModel:(LCOSAppModel *)appModel;
+
+/**
+ 回桌面落地后图标的那一下回弹：从 fromScale（clamp 到 0.5–1.0）单向长回 1.0，
+ 0.20 秒 ease-out，不过冲、不回缩。
+ */
+- (void)bounceIconForAppModel:(LCOSAppModel *)appModel fromScale:(CGFloat)fromScale;
 
 @end
 

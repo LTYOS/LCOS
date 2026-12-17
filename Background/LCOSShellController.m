@@ -263,6 +263,8 @@
             tapElapsed = 0;
         }
         // 显示链接和卡共用**同一个时钟**：起点 = 点击那一刻，不是壳自己的第一帧。
+        // v1.0.186 起取回来的是**时间轴时间**（协调器已经扣掉 FirstFrameDelay），
+        // 卡的关键帧也是晚这 0.05 秒才起跑，所以这里拿它当 elapsed 不用再换算。
         // v1.0.184 从第一帧重新播 0.34 秒，热启动就比冷启动慢了整整一段
         //（真机"热启动很慢才全屏"）；冷启动这时卡已经走到全屏，就直接落在全屏。
         self.appearanceTapElapsed = MAX(0.0, tapElapsed);
@@ -285,7 +287,9 @@
         if (tapCurtain) {
             // 不透明卡（冷启动）由卡负责画面，任务在揭示前一直是 0；透明卡（热启动）
             // 底下就是活画面，alpha 直接跟上时间轴，中间不黑一帧。
-            task.alpha = tapCurtain.opaqueBase ? 0.0 : LCOSLaunchTimelineCardAlpha(self.appearanceTapElapsed);
+            task.alpha = tapCurtain.opaqueBase
+                ? 0.0
+                : LCOSLaunchTimelineCardAlphaForElapsed(self.appearanceTapElapsed, startScale);
             [self adoptAppearanceCurtain:tapCurtain forTask:task];
         } else if (deferred) {
             [self attachAppearanceCurtainForTask:task model:launchModel];
@@ -506,14 +510,17 @@
     LCOSLaunchCurtain *curtain = self.appearanceCurtainView;
     if (!curtain) return;
     if (self.appearanceCurtainRevealed) return;
-    // v1.0.183：换画面只等一件事——这一段缩放走完。以前是"e ≥ 0.90 就换"，
-    // 卡还差最后那几帧没落地，屏幕四周露出来的就是应用自己的画面（真机上的
-    // "卡片全屏后最上面边缘一条缝"）。半空中换画面本来就是两套几何，
-    // 现在一律等落地：卡和任务都在 1.0，换的只是内容。
-    if (self.appearanceLink) {
-        self.appearancePendingReveal = YES;
-        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"%@: appearance reveal deferred to landing", self.name]];
+    // 换画面早于 90%，卡还差最后几帧没落地，屏幕四周露出来的就是应用自己的画面
+    // （183 真机的"卡片全屏后最上面边缘一条缝"）；晚于 90% 又变成"卡都全屏了，
+    // 画面才换"（185 真机）。v1.0.186 取 90%：这一档离全屏只差 4%，缝已经看不见，
+    // 而画面上屏还赶得上这段缩放的尾巴。到了这一档由 -appearanceTick: 当场换，
+    // 不再干等 0.34 秒收尾。
+    if (self.appearanceLink && self.appearanceLastEased < 0.90) {
+        if (!self.appearancePendingReveal) {
+            self.appearancePendingReveal = YES;
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"%@: appearance reveal deferred to 90%% (e=%.3f)", self.name, self.appearanceLastEased]];
+        }
         return;
     }
     // v1.0.184 门禁：落地之后还要等**宿主任务窗口真的全屏**。
@@ -578,10 +585,10 @@
         shown > 0 ? (now - shown) * 1000.0 : -1.0, self.appearanceLastEased,
         stamp > 0 ? (now - stamp) * 1000.0 : -1.0]];
     __weak typeof(self) weakSelf = self;
-    // 换画面淡出 0.05 秒（v1.0.174 是 0.10、v1.0.184 是 0.12）：卡和任务此刻在同
-    // 一格（全屏、同中心、同圆角），换的只是内容。拖到 0.12 秒，卡上那张启动图会和
-    // 应用的活画面叠出一层半透明，客进程那一帧还是启动屏时就是"冷启动闪一下"。
-    [UIView animateWithDuration:0.05 delay:0 options:UIViewAnimationOptionCurveLinear
+    // 换画面淡出 0.12 秒 + easeIn（v1.0.185 是 0.05 线性）：0.05 秒在真机上就是硬切，
+    // 卡上那张启动图和应用的活画面之间没有过渡，冷启动看着"闪一下"；
+    // 线性起手就是全速，也和缩放收尾的减速对不上。
+    [UIView animateWithDuration:0.12 delay:0 options:UIViewAnimationOptionCurveEaseIn
                      animations:^{ curtain.alpha = 0.0; }
                      completion:^(BOOL finished) {
         LCOSShellController *strongSelf = weakSelf;
@@ -793,8 +800,8 @@
         return;
     }
     self.appearanceDetachedCount = 0;
-    // 和 UI/LCOSLaunchTimeline.h 是同一段时间轴：0.10 秒（图标大小 → 最小卡片，
-    // alpha 0.25→1）+ 0.24 秒 ease-out 放大到全屏，共 0.34 秒。
+    // 和 UI/LCOSLaunchTimeline.h 是同一条时间轴：一条 easeInOut 曲线 0.34 秒，
+    // 图标大小 → 最小卡片 → 全屏；alpha 挂在行程上（起点 0，最小卡片正好 1）。
     // 等不到首帧的兜底：0.18 秒淡入，不再从图标位置放大一张白纸。
     static const CFTimeInterval kFastDuration = 0.18;
     // 正常一帧 16.7ms；超过 100ms 就按"主线程被占住"处理，记一条判据日志。
@@ -835,7 +842,7 @@
         if (t > 1) t = 1;
         e = LCOSLaunchTimelineEased(t);
     } else {
-        // 三段：图标大小 → 最小卡片（alpha 淡入）+ 最小卡片 → 全屏，和卡同一组函数。
+        // 一条曲线：图标大小 → 最小卡片 → 全屏，和卡的关键帧同一组函数、同一个时钟。
         e = LCOSLaunchTimelineProgressForElapsed(self.appearanceElapsed, self.appearanceFromScale);
     }
     if (e < self.appearanceLastEased) e = self.appearanceLastEased;
@@ -856,12 +863,18 @@
         [curtain applyScale:scale
                      center:[task.superview convertPoint:task.center toView:self.overlay]];
     }
+    // 首帧早就到了、当时被 90% 门槛挡下来的那次：到这一档当场换画面。
+    // 等 0.34 秒收尾才换，就是 185 真机上的"卡都全屏了，画面才换"。
+    if (self.appearancePendingReveal && e >= 0.90) {
+        self.appearancePendingReveal = NO;
+        [self revealAppearanceContentForTask:task];
+    }
     // 冷启动（不透明卡）整段压住任务：卡上那张黑底/启动图才是画面，任务在下面还是
     // 客进程的白纸，露出来就是白卡。只有等不到首帧的兜底（fast=1）用后半段淡入。
     //
     // 热启动（透明卡，card.opaqueBase=NO）：卡底就是应用自己的活画面，
-    // -poseAppearanceForTask: 从 alpha 0.25 起，之后完全跟**时间**走——
-    // 0.10 秒到 1，和冷启动卡底是同一个 LCOSLaunchTimelineCardAlpha。
+    // -poseAppearanceForTask: 从 alpha 0 起，之后挂**行程**走（LCOSLaunchTimeline
+    // CardAlphaForElapsed），到最小卡片那一档正好 1——和冷启动卡底同一条曲线。
     CGFloat alpha;
     if (self.appearanceFastFallback) {
         alpha = (e - 0.25) / 0.75;
@@ -869,10 +882,8 @@
         alpha = 1.0;
     } else {
         // 热启动：应用画面就是这张卡的底，和冷启动的黑卡/启动图**共用同一条**
-        // LCOSLaunchTimelineCardAlpha，按时间算：0.25 起、0.10 秒到 1（这一段卡
-        // 正从图标大小缩到最小卡片）。以前挂在缩放进度上，接管时进度已过半，
-        // 画面一出现就是半透明的大卡——真机上的"图标淡出后应用才淡入"。
-        alpha = LCOSLaunchTimelineCardAlpha(self.appearanceElapsed);
+        // 行程曲线：起点 0，缩到最小卡片那一档正好 1，之后保持实心到全屏。
+        alpha = LCOSLaunchTimelineCardAlphaForElapsed(self.appearanceElapsed, self.appearanceFromScale);
     }
     if (alpha < 0.0) alpha = 0.0;
     if (alpha > 1.0) alpha = 1.0;

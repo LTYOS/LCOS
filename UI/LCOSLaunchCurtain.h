@@ -12,9 +12,10 @@
 //  3. 卡里**只有一层内容**（v1.0.183 起卡内不再放图标、不再有按压层）：
 //       - 底：冷启动 → **纯黑卡**；应用有启动图时，启动图晚到就把黑底换成启动图
 //             （换的是图，不是颜色）。热启动 → 没有底，底下就是应用的活画面。
-//       - 透明度：冷热共用 LCOSLaunchTimelineCardAlpha——前 0.10 秒（图标大小缩到
-//             最小卡片）从 0.25 到 1，之后只剩缩放、alpha 恒 1。整段和卡片同一条
-//             CA 时间轴，主线程被宿主建窗占住时也不会提前变实。
+//       - 透明度：冷热共用 LCOSLaunchTimelineCardAlphaForElapsed——挂在**行程**上：起点 0，
+//             缩到最小卡片（scale 0.25）那一档正好 1，之后只剩缩放、alpha 恒 1。
+//             整段和卡片同一条 CA 时间轴、同一个 beginTime，主线程被宿主建窗
+//             占住时也不会提前变实。
 //     桌面上那颗被按的图标（连同它的按压反馈）留在桌面自己身上，卡不接它。
 //
 //  为什么卡不跟着图标变形：图标变形是"卡里的一张图在拉伸"，卡本身永远是一个
@@ -37,18 +38,19 @@ NS_ASSUME_NONNULL_BEGIN
 
 @property (nonatomic, readonly) BOOL opaqueBase;
 
-/// 点击起播的第一步：卡底模型层先归零（起播关键帧从 StartAlpha 0.25 起跑）。
+/// 点击起播的第一步：卡底模型层先归零（起播关键帧从 alpha 0 起跑）。
 /// 必须在卡上屏之前调用（和建卡同一个 runloop），屏幕上不会看到任何中间态。
 - (void)prepareForTapReveal;
 
-/// 起播：卡底按时间淡入（CA 关键帧，和 transform 同一组 keyTimes）。
-/// 前 0.10 秒（图标大小 → 最小卡片）0.25→1，之后到全屏恒定不透明。
+/// 起播：卡底按行程淡入（CA 关键帧，和 transform 同一组 keyTimes、同一个 beginTime）。
+/// 图标大小 0 → 最小卡片 1，之后到全屏恒定不透明。
 - (void)fadeBaseInAlongScaleCurve;
 
 /// 启动图晚到（点击那一刻还没渲染完）：补进底层，不掉 alpha（跟着卡底的淡入走）。
 - (void)setBaseImage:(nullable UIImage *)image;
 
 /// 起播：等比缩放 + 位移，CA 关键帧（宿主建窗时主线程被占住，显示链接一帧都不走）。
+/// beginTime 会推到调用后 LCOSLaunchTimelineFirstFrameDelay，空档里顶着第 0 帧。
 - (void)startScaleAnimationFromCenter:(CGPoint)fromCenter
                             fromScale:(CGFloat)fromScale
                              toCenter:(CGPoint)toCenter
