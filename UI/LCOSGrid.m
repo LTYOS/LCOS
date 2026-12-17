@@ -233,6 +233,46 @@
     return [self iconFrameForAppModel:appModel page:pageView inView:view];
 }
 
+// 回桌面缩小这一段只摆值，不起自己的动画：调用方在同一个 UIView 动画块里
+// 同时写任务和图标，两者才是同一条曲线、同一帧落地。
+- (void)setIconScale:(CGFloat)scale forAppModel:(LCOSAppModel *)appModel {
+    if (!appModel) return;
+    CGFloat clamped = MAX(0.5, MIN(1.0, scale));
+    for (UIView *page in self.pages) {
+        for (UIView *subview in page.subviews) {
+            if (![subview isKindOfClass:LCOSAppIconView.class]) continue;
+            LCOSAppIconView *icon = (LCOSAppIconView *)subview;
+            if (icon.appModel != appModel &&
+                ![icon.appModel.bundleIdentifier isEqualToString:appModel.bundleIdentifier]) continue;
+            icon.transform = CGAffineTransformMakeScale(clamped, clamped);
+            return;
+        }
+    }
+}
+
+- (void)bounceIconForAppModel:(LCOSAppModel *)appModel fromScale:(CGFloat)fromScale {
+    if (!appModel) return;
+    for (UIView *page in self.pages) {
+        for (UIView *subview in page.subviews) {
+            if (![subview isKindOfClass:LCOSAppIconView.class]) continue;
+            LCOSAppIconView *icon = (LCOSAppIconView *)subview;
+            if (icon.appModel != appModel &&
+                ![icon.appModel.bundleIdentifier isEqualToString:appModel.bundleIdentifier]) continue;
+            // 交棒那一帧尺寸不变：卡片落点是 fromScale，图标先从同一个值起步，
+            // 然后单调长回 1.0——没有过冲，也没有"最后缩一下"。
+            CGFloat start = (fromScale >= 0.5 && fromScale <= 1.0) ? fromScale : 1.0;
+            icon.transform = CGAffineTransformMakeScale(start, start);
+            [UIView animateWithDuration:0.20 delay:0
+                                 options:UIViewAnimationOptionCurveEaseOut |
+                                         UIViewAnimationOptionAllowUserInteraction |
+                                         UIViewAnimationOptionBeginFromCurrentState
+                              animations:^{ icon.transform = CGAffineTransformIdentity; }
+                              completion:nil];
+            return;
+        }
+    }
+}
+
 - (void)scrollToPage:(NSInteger)page animated:(BOOL)animated {
     if (page < 0 || page >= self.pages.count) return;
     self.currentPage = page;
