@@ -440,9 +440,10 @@ static void LCOSLaunchStepClear(void) {
 //   2. 卡的几何是固定的：客进程窗口比例 440×956、圆角恒为 62，整段只做**等比缩放**
 //      ——圆心 = 图标中心，从图标大小（≈0.156）缩到最小卡片（0.25）再放大到全屏。
 //      所以既不用插值宽高，也不用插值圆角，落地那一帧正好和客进程窗口重合。
-//   3. 三段共 0.34 秒：前 0.10 秒从图标大小缩到最小卡片、alpha 0.25→1；
-//      后 0.24 秒保持 alpha 1 放大到全屏。和回桌面
-//      （LCOSShellController+Edge.m -finishTransitionHome:）就是同一段时间轴、方向相反。
+//   3. 整段一条曲线 0.34 秒（easeInOutCubic）：图标大小 → 最小卡片 → 全屏，
+//      alpha 挂在行程上（起点 0，到最小卡片正好 1）。CA 的 beginTime 推到提交后
+//      FirstFrameDelay（0.05 秒），第一个可见帧才是"从图标大小起跑"。和回桌面
+//      （LCOSShellController+Edge.m -finishTransitionHome:）就是同一条轴、方向相反。
 // 关键帧与卡底淡入都在 LCOSLaunchCurtain 里；这里只负责起播与交接。
 // 时长、最小卡片、淡入段都在 UI/LCOSLaunchTimeline.h：出场卡、卡底淡入、热启动画面、
 // 回桌面落地只认那一个真源。这里只留采样密度。
@@ -622,11 +623,11 @@ static const NSInteger kLCOSCurtainSteps = 30;   // 11ms 一个采样，比 120H
     [self beginDesktopHandoffVisuals];
     LCOSLaunchStepClear();
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launch: curtain up base=%@ start=%.3f/%.2f min=%.2f fade=%.2fs zoom=%.2fs",
+        @"LCOS Launch: curtain up base=%@ start=%.3f/%.2f min=%.2f total=%.2fs fill=%.0fms",
         curtain.opaqueBase ? @"opaque" : @"live",
         driver.fromScale, LCOSLaunchTimelineStartAlpha,
-        LCOSLaunchTimelineMinCardScale, LCOSLaunchTimelineFadeDuration,
-        LCOSLaunchTimelineDuration]];
+        LCOSLaunchTimelineMinCardScale, LCOSLaunchTimelineTotalDuration,
+        LCOSLaunchTimelineFirstFrameDelay * 1000.0]];
     // 把这一帧真正提交给渲染服务器。
     // 点击之后同一个 runloop 里紧接着就是 `[appModel launch]`，它会同步建窗口并占住
     // 主线程 143–167ms；不在这里 flush，卡片的第一个可见帧就会是 93–97%
@@ -642,7 +643,8 @@ static const NSInteger kLCOSCurtainSteps = 30;   // 11ms 一个采样，比 120H
 
 // 桌面页收缩（1.0 → 0.93）+ 整页失焦：打开应用这一侧**只由这里发出**，并且和"卡起播"
 // 同一帧、同一条 0.34 秒曲线。回桌面（LCOSShellController+Edge.m
-// -finishTransitionHome:）是反向的 0.28 秒（实心缩到最小卡片 0.18 + 落到图标 0.10）。
+// -finishTransitionHome:）是反向的 0.28 秒一条曲线：实心缩到最小卡片、再缩到图标
+// 同时淡到 0，落在 184 的 0.94 倍图标上，真图标从 0.94 长回 1.0。
 // 以前这里是缩放 0.29 秒、模糊 0.10 秒：模糊先到位，
 // 真机上看到的就是"背景直接模糊、没有边缩放边模糊"。
 // 只有第一次调用生效：接管（热启动常见）和起播谁先到都行，后面那个不再重发。
@@ -664,6 +666,9 @@ static const NSInteger kLCOSCurtainSteps = 30;   // 11ms 一个采样，比 120H
 // 冷启动的卡先露一帧、再被硬拉回起点重播，真机上就是"变形图标直接闪现"。
 // v1.0.185 起把**起播到现在的时间**一起交出去：壳的显示链接按同一个时钟走，
 // 热启动才不会从自己的第一帧重新播一遍 0.34 秒（真机上"热启动很慢才全屏"）。
+// v1.0.186 起交出去的是**时间轴时间**（已扣掉 FirstFrameDelay）：卡的关键帧也是
+// 晚 0.05 秒才起跑，壳拿这个值接着走，两边才是同一格。接管早于 0.05 秒时是 0，
+// 也就是"卡还定在图标位没动"，壳从同一帧开始。
 + (nullable LCOSLaunchCurtain *)takeLaunchCurtainWithElapsed:(nullable CFTimeInterval *)outElapsed {
     LCOSLaunchCurtainDriver *driver = [LCOSLaunchCurtainDriver sharedDriver];
     LCOSLaunchCurtain *curtain = driver.curtain;
@@ -672,7 +677,10 @@ static const NSInteger kLCOSCurtainSteps = 30;   // 11ms 一个采样，比 120H
         return nil;
     }
     BOOL started = driver.startedAt > 0;
-    CFTimeInterval elapsed = started ? MAX(0.0, CACurrentMediaTime() - driver.startedAt) : 0;
+    CFTimeInterval sinceStart = started ? MAX(0.0, CACurrentMediaTime() - driver.startedAt) : 0;
+    // 时间轴时间 = 起播到现在 − FirstFrameDelay：卡的关键帧也要等这 0.05 秒才动，
+    // 中间那一段它一直顶着第 0 帧（图标大小、alpha 0）。
+    CFTimeInterval elapsed = MAX(0.0, sinceStart - LCOSLaunchTimelineFirstFrameDelay);
     // 几何只按时间算（图标大小 → 最小卡片 → 全屏），和卡自己的关键帧同一组函数。
     CGFloat progress = LCOSLaunchTimelineProgressForElapsed(elapsed, driver.fromScale);
     CGFloat scale = LCOSLaunchTimelineScaleForElapsed(elapsed, driver.fromScale);
@@ -685,8 +693,8 @@ static const NSInteger kLCOSCurtainSteps = 30;   // 11ms 一个采样，比 120H
     [driver stop];
     if (outElapsed) *outElapsed = elapsed;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launch: curtain adopted started=%d elapsed=%.0fms scale=%.3f progress=%.3f",
-        started ? 1 : 0, elapsed * 1000.0, scale, progress]];
+        @"LCOS Launch: curtain adopted started=%d elapsed=%.0fms(tap=%0.0fms) scale=%.3f progress=%.3f",
+        started ? 1 : 0, elapsed * 1000.0, sinceStart * 1000.0, scale, progress]];
     return curtain;
 }
 
