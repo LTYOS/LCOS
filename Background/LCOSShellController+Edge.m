@@ -74,7 +74,7 @@ static void LCOSInstallHomeAlphaFade(UIView *task, CGFloat startFraction, CFTime
         fade.keyTimes = @[@0.0, @1.0];
     } else {
         fade.values = @[@1.0, @1.0, @0.0];
-        fade.keyTimes = @[@0.0, @start, @1.0];
+        fade.keyTimes = @[@0.0, @(start), @1.0];
     }
     fade.duration = duration;
     fade.fillMode = kCAFillModeForwards;
