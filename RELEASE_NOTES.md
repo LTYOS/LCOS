@@ -1,72 +1,75 @@
-# LCOS v1.0.185
+# LCOS v1.0.186
 
-主题：起播从**桌面图标大小、alpha 0.25** 起，缩到最小卡片时 alpha 到 1，再放大到全屏；
-时间基准改成**点击那一刻**（热启动不再自己重播一遍）；回桌面同一条轴反过来，落点是
-**精确的图标矩形**；揭示换画面压到 0.05 秒；后台背景的缩放与模糊只发一次、同一个时长。
+主题：打开应用**整段一条曲线**（easeInOutCubic，0.34 秒），alpha 挂在**行程**上（起点 0，
+缩到最小卡片那一档正好 1）；起播前留 0.05 秒首帧空档，第一个可见帧才真的是"从图标大小
+起跑"；揭示回到 90% + 0.12 秒淡出；回桌面也是一条 0.28 秒曲线，落地接回 184 的
+图标 0.94 → 1.0 回弹。
 
-## 起播：三段，起点是桌面图标
-- `LCOSLaunchTimeline` 新增 `LCOSLaunchTimelineStartAlpha`（0.25），脚本改成
-  `ScaleForElapsed` / `ProgressForElapsed` / `CardAlpha` 三个按**时间**取值的函数。
-- 第一段 0 → 0.10s：`iconSide/屏宽 ≈ 0.156`（68.5pt）→ 最小卡片 0.25（110×239），
-  alpha 0.25 → 1；第二段 0.10 → 0.34s：0.25 → 1.0，alpha 恒 1。
-- 协调器 `fromScale` 去掉了 `MAX(MinCardScale, …)`：以前图标 0.156 被抬到 0.25，
-  起播第一帧就是 110×239，真机上"卡先闪现一下"（最小卡片被当成了起点）。
-- 出场卡的 CA 关键帧、壳的显示链接、接管时那一帧全部走同一组函数；中心与缩放共用
-  同一个路径进度，卡面不会一边缩一边偏移。
+## 一条曲线，alpha 跟着行程走
+- `LCOSLaunchTimeline` 只留四个常量：`StartAlpha=0`、`MinCardScale=0.25`、
+  `TotalDuration=0.34`、`FirstFrameDelay=0.05`；函数收敛成
+  `Eased` / `ScaleForProgress` / `ScaleForElapsed` / `ProgressForElapsed` /
+  `CardAlphaForProgress` / `CardAlphaForElapsed` / `ReturnAlphaForScale`。
+- 曲线从 `1-(1-t)³`（先快后慢）换成 **easeInOutCubic**：起播时桌面图标刚从按压缩回来，
+  卡接上去要同速起步，两端速度为 0 才不"猛一冲"。
+- alpha 不再按时间线性走（旧：0.10 秒一到就实心，那时 scale 才走到 0.24）：
+  现在 `progressMin = (0.25-fromScale)/(1-fromScale)`，`alpha = progress/progressMin`，
+  到最小卡片正好 1，之后恒 1。冷启动黑卡/启动图、热启动活画面、壳的任务视图共用这一条。
+- 中心与缩放共用同一个 `ProgressForElapsed`，卡面不会一边缩一边偏。
 
-## 时间基准 = 点击那一刻
-- `LCOSLaunchCoordinator` 的 `takeLaunchCurtainWithProgress:` 改成
-  `takeLaunchCurtainWithElapsed:`：把"点击到现在"的秒数一起交给壳。
-- 壳的 `appearanceStartTime = now - appearanceTapElapsed`，`appearanceElapsed` 取绝对时间
-  （墙钟）。v1.0.184 从壳的第一帧重新计时，热启动每次都要再播 0.34 秒——真机
-  "热启动很慢才全屏"；冷启动接管时卡已到全屏，现在还直接落在全屏，不再补一遍缩放。
-- 删除"单帧最多推进 50ms"的封顶：卡在 CA 里走墙钟，壳也必须走墙钟；封顶会让
-  60Hz 把 0.34 秒拖长，冷（CA 真曲线）与热（显示链接）速度就不一致了。
-- 接管时 `appearanceSeedEased` 整条删掉，起播态直接摆到"卡此刻走到的位置"，
-  第一帧就和卡严丝合缝。
+## 首帧空档 0.05 秒
+- 出场卡的三组 CA 关键帧（transform / position / 卡底 opacity）`beginTime` 统一推到
+  提交后 `FirstFrameDelay`，`fillMode = both`：空档里顶着第 0 帧（图标大小、alpha 0），
+  不会再"一露面就是半路"。
+- 协调器 `takeLaunchCurtainWithElapsed:` 交出去的是**时间轴时间**
+  （`now - 起播 - FirstFrameDelay`，≥0）：卡的动画晚 0.05 秒起跑，壳从同一个时刻接着走，
+  接管那一帧写回去的几何和卡自己所在的位置仍然一致。
+- 新判据 `card animation started at +Nms fill=Nms presented scale=… base=…`：
+  `fill≈50ms`、`presented scale≈0.156`、`base≈0.00` 才算首帧正确。
 
-## 冷启动不再闪一下
-- `-presentTask:` 进门就把任务压成 alpha 0，起播态摆好后按卡的类型给 alpha
-  （不透明卡 0、透明卡 `CardAlpha(elapsed)`），中间不露任何一帧窗口底色。
-- 揭示换画面 `0.12 → 0.05` 秒、`CurveLinear`：卡和任务此刻已在同一格，换的只是内容；
-  拖到 0.12 秒，卡上的启动图会和活画面叠出一层半透明（真机"最后一个冷启动打开会闪屏"）。
+## 揭示：回到 90%
+- v1.0.183–185 一律"等落地"再换画面，卡都全屏了才换（真机"最后一个冷启动会闪"）。
+  现在 `e < 0.90` 才延后（`appearancePendingReveal`），到 90% 由 `-appearanceTick:`
+  当场换——那时卡离全屏只差 4%，缝已经看不见，画面上屏还赶得上缩放尾巴。
+- 换画面淡出 `0.05 → 0.12` 秒、`CurveLinear → CurveEaseIn`：0.05 秒在真机上是硬切，
+  线性起手就是全速，和缩放收尾的减速对不上。
+- 184 的"任务窗口必须真的全屏"门禁保留。
 
-## 回桌面：反向三段，落到图标本身
-- 总 0.28 秒：`0 → 0.18s` ease-in 实心缩到最小卡片（alpha 恒 1）；
-  `0.18 → 0.28s` ease-out 缩到图标大小、alpha 1 → 0.25；完成帧 `performWithoutAnimation`
-  写 alpha 0 再撤任务层。松手时已比最小卡片小就跳过第一段。
-- 落点改成**精确图标矩形**，删除 `kLCOSHomeLandingScale`（0.94）：以前卡落在 0.94 倍
-  图标上、真图标再缩到 0.94 又长回 1.0，等于落地后又动一次（真机"卡没有淡进图标里"）。
-  真图标全程 1.0，卡落在它身上时两者重合。
-- 桌面页缩放与背景模糊改成同一条 0.28 秒，和卡同一帧到位。
-
-## 后台背景只发一次
-- `-showBackground:` 从 LCOS 起手时：桌面页 0.93 与模糊 1.0 各判一次目标值，
-  **已在档位就不发**；需要补的时候两样都用 0.24 秒（以前 0.30 缩放 + 0.24 模糊
-  两条曲线，屏幕上就是"背景动了两次"）。
-- 新增判据 `switcher backdrop settle applied=%d scale=… blur=…`。
+## 回桌面：一条曲线 + 图标回弹
+- 总 0.28 秒一条动画（`CurveEaseInOut`）：`currentScale → homeIconScale × 0.94`，
+  中心同步收到图标中心，`navigationBar.alpha = 0`。
+- alpha 单独一条 CA 关键帧（1 → 1 → 0），淡出起点按行程扫出来
+  （`LCOSHomeFadeStartFraction`，不写死常数）；落地那一帧正好 alpha 0。
+- 真图标跟着同一个动画块缩到 0.94（`setIconScale:forAppModel:`），完成帧
+  `bounceIconForAppModel:fromScale:` 从 0.94 单向长回 1.0（0.20 秒 ease-out）。
+- 桌面页缩放与背景模糊仍用同一个 `kLCOSHomeTotalDuration`，落地那一帧三者同时到位。
 
 ## 删除与合并
-- 删除 `LCOSLaunchTimelineScaleProgress`、`LCOSLaunchTimelineElapsedForScaleProgress`（无人调用）。
-- 删除 `LCOSHomeFadeStartFraction`、`LCOSEaseInTimeForProgress`、`LCOSInstallHomeFade`、
-  `kLCOSHomeFadeKey`、`kLCOSHomeLandingScale` —— 回桌面拆成两段 UIView 动画后，
-  透明度不再需要单独的 CA 关键帧。
-- 删除 `bounceIconForAppModel:fromScale:` 与 `setIconScale:forAppModel:`（LCOSGrid /
-  LCOSLauncherView）：落点精确到图标后真图标不再被缩放，两个方法已无调用者。
-- 删除 `-presentTask:` 里只写不读的 `wasOffStage`。
-- 删除 `appearanceSeedEased`，新增 `appearanceTapElapsed`（点击到接管的秒数）。
+- 删除 `LCOSLaunchTimelineFadeDuration`、`LCOSLaunchTimelineDuration` 与旧
+  `LCOSLaunchTimelineCardAlpha`：两段拼接与"按时间算 alpha"一起退场。
+- 删除回桌面的两段 UIView 拆法（`kLCOSHomeShrinkDuration` + `0.10` 收尾、
+  第一段 ease-in 从当前缩放缩到 0.25、第二段 ease-out 到图标、完成帧拍 alpha 0）：
+  两段速度在接缝差 4 倍，最后 0.10 秒卡几乎不动 —— 真机"卡在图标大小停一下"。
+- 恢复 `kLCOSHomeLandingScale`（0.94）、`kLCOSHomeFadeKey`、`LCOSHomeFadeStartFraction`、
+  `LCOSInstallHomeAlphaFade`，以及 `setIconScale:forAppModel:` /
+  `bounceIconForAppModel:fromScale:`（LCOSGrid / LCOSLauncherView）——
+  185 删掉它们的前提是"落点精确到图标、真图标全程 1.0"，本版落地改回 0.94，
+  图标必须跟着缩、跟着回弹。
+- `kickoffLaunchVisuals` 的日志字段从 `fade=/zoom=` 改成 `total=/fill=`（旧常量已删）。
 
 ## 判据
-- `LCOS Launch: curtain adopted started=… elapsed=…ms scale=… progress=…`
-- `appearance curtain adopted base=… elapsed=…ms scale=…`
+- `LCOS Launch: curtain up base=… start=…/0.00 min=0.25 total=0.34s fill=50ms`
+- `LCOS Launch: card animation started at +Nms fill=Nms presented scale=… base=…`
+- `LCOS Launch: curtain adopted started=… elapsed=…ms(tap=…ms) scale=… progress=…`
 - `appearance first tick tap=…ms`
-- `appearance hitch …s (timeline follows wall clock)`
-- `LCOSShell: home shrink icon=… scale=… from=… pageScale=… model=…`
-- `switcher backdrop settle applied=… scale=… blur=…`
+- `appearance reveal deferred to 90% (e=…)` / `appearance content overlaid …ms at 0.9x`
+- `LCOSShell: home shrink icon=… scale=… landing=… from=… pageScale=… model=…`
 
 ## 待真机验证
-- 冷启动：从图标大小 alpha 0.25 起，不闪；全屏后最上面不得有缝。
-- 热启动：缩放速度与冷启动一致（不再慢一整段），起点是图标大小 0.25 透明。
-- 回桌面：实心缩到最小卡片，再缩到图标、淡到 0.25 → 0，最后不弹、不闪。
-- 后台：进后台背景不再动两次；`applied=0` 表示已在档位、整段跳过。
-- 本版只做了静态核对，以上四条需真机日志确认。
+- 冷启动：第一个可见帧的 `presented scale ≈ 0.156`、`base ≈ 0.00`（不再是 0.24 起跑），
+  从图标大小一路长到全屏，全程无闪。
+- 冷启动有启动图的应用：卡底是启动图，不是黑卡；启动图晚到仍会补进来换掉黑底。
+- 热启动：与冷启动同一速度、同一起点，画面从 0 淡入到最小卡片为止。
+- 揭示：`overlaid` 那一行应出现在 `at 0.90–0.95`，不是 1.00。
+- 回桌面：一条曲线缩到图标，不再在图标大小停一下；图标从 0.94 长回 1.0，落地不跳。
+- 本版只做了静态核对，以上五条需真机日志确认。
