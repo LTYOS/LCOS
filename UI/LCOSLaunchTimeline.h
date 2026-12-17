@@ -6,18 +6,28 @@
 //  出场卡、壳的显示链接、回桌面四处各写一份，改一处就漏一处——v1.0.182 起
 //  只在这里定义，四处全部引用。
 //
-//  v1.0.185 起分三段（冷热启动共用，卡内一律不放图标）：
+//  v1.0.186：整段**一条曲线**（easeInOutCubic，0.34 秒），不再拼两段：
 //
-//    0        卡上屏：桌面图标大小（scale ≈ iconSide/屏宽 ≈ 0.156），alpha 0.25，
-//             圆心 = 图标中心
-//    0.10s    缩到最小卡片（scale 0.25 = 110×239），alpha 0.25 → 1
-//    0.34s    保持 alpha 1 继续放大到全屏（440×956，圆角 62）
+//    t = 0      卡上屏：桌面图标大小（scale ≈ 0.156），alpha 0
+//    t ≈ 0.10s  缩到最小卡片（scale 0.25）——alpha 正好在这一档到 1
+//    t = 0.34s  保持 alpha 1 放大到全屏（440×956，圆角 62）
 //
-//  回桌面是同一条轴反过来（总 0.28s，见 LCOSShellController+Edge.m）：
-//  alpha 1 缩到最小卡片，再缩到图标大小、同时 alpha 1 → 0.25，最后淡到 0。
+//  alpha 挂在**行程**上（scale 走到最小卡片 = alpha 1），不按时间算：
+//  起点、最小卡片、全屏三档在任何设备上都对得上，中间怎么分配时间是曲线的事。
+//  以前 alpha 按时间线性走，0.10 秒一到就实心，可那时 scale 只走了全程的一小段
+//  ——同一个"到最小卡片"的约定，两套算法给出两个时刻。
+//
+//  起跑前先留 FirstFrameDelay（0.05 秒）再让 CA 动画开始：点击那一刻主线程马上
+//  被宿主建窗占住，第一个可见帧要到 +40~+70ms 才上屏；不留这一段，卡一露面就已经
+//  走到 0.24（v1.0.185 冷启动判据），用户看不到"从图标长出来"，只看到闪一下。
+//  壳的显示链接把同一段延迟减掉，两条时间轴才是同一格。
 //
 //  时间基准是**点击那一刻**：CA 关键帧、壳的显示链接、接管时的取值全部按
 //  "起播时刻到现在" 计算，热启动才不会比冷启动慢半拍。
+//
+//  回桌面是同一条轴反过来（总 0.28 秒，见 LCOSShellController+Edge.m）：
+//  alpha 1 一路缩到最小卡片，再缩到图标大小、同时 alpha 1 → 0。
+//
 //
 
 #pragma once
@@ -25,33 +35,32 @@
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
 
-/// 起播起点 alpha：卡与桌面图标同大小时那一档。回桌面的淡出终点也是它。
+/// 起播起点 alpha：卡与桌面图标同大小时那一档（v1.0.186 起为 0，即从全透明淡入）。
 FOUNDATION_EXPORT CGFloat const LCOSLaunchTimelineStartAlpha;
 
 /// 最小卡片：左划导航条不放手、卡片缩到底的那一档（scale 0.25 = 110×239）。
-/// 起播第一段缩到它，回桌面第一段也缩到它。
+/// 起播时 alpha 在这一档正好到 1；回桌面时从这一档开始淡出。
 FOUNDATION_EXPORT CGFloat const LCOSLaunchTimelineMinCardScale;
 
-/// 起播第一段：图标大小 → 最小卡片，alpha StartAlpha → 1。
-FOUNDATION_EXPORT CFTimeInterval const LCOSLaunchTimelineFadeDuration;
-
-/// 起播第二段：最小卡片 → 全屏（alpha 恒 1）。
-FOUNDATION_EXPORT CFTimeInterval const LCOSLaunchTimelineDuration;
-
-/// 整段 = 第一段 + 第二段。CA 关键帧、显示链接、桌面页缩放共用。
+/// 整段时长：图标大小 → 最小卡片 → 全屏。CA 关键帧、显示链接、桌面页缩放共用。
 FOUNDATION_EXPORT CFTimeInterval const LCOSLaunchTimelineTotalDuration;
 
-/// ease-out 三次方：1-(1-t)^3。CA 关键帧采样、显示链接逐帧、接管时的反算都在用它。
+/// 起跑前的空档：CA 动画的 beginTime 推到提交后这么久，首帧才不会从半路出现。
+FOUNDATION_EXPORT CFTimeInterval const LCOSLaunchTimelineFirstFrameDelay;
+
+/// easeInOutCubic：t<0.5 用 4t³，否则 1-(2-2t)³/2。两端速度为 0。
+/// CA 关键帧采样、显示链接逐帧、接管时的反算都在用它。
 FOUNDATION_EXPORT CGFloat LCOSLaunchTimelineEased(CGFloat t);
 
-/// 时间 → 缩放。fromScale = 桌面图标那一档（调用方按 图标宽/屏宽 算好传进来），
-/// 第一段从它缩到最小卡片，第二段从最小卡片放大到 1.0。
+/// 时间 → 缩放（elapsed 不含 FirstFrameDelay）。
 FOUNDATION_EXPORT CGFloat LCOSLaunchTimelineScaleForElapsed(CFTimeInterval elapsed, CGFloat fromScale);
 
 /// 时间 → 路径进度（0 = 起点，1 = 全屏）。中心与缩放共用同一个进度，
-/// 卡面才不会一边缩一边和中心错位。接管时按它算圆心。
+/// 卡面才不会一边缩一边和中心错位。
 FOUNDATION_EXPORT CGFloat LCOSLaunchTimelineProgressForElapsed(CFTimeInterval elapsed, CGFloat fromScale);
 
-/// 时间 → 卡内 alpha（第一段 StartAlpha → 1，之后恒 1）。
-/// 冷启动的黑卡/启动图与热启动的应用活画面**共用这一条**。
-FOUNDATION_EXPORT CGFloat LCOSLaunchTimelineCardAlpha(CFTimeInterval elapsed);
+/// 时间 → 卡内 alpha：从 0 线性涨到最小卡片那一档（progress = progressMin）为 1，
+/// 之后恒 1。冷启动的黑卡/启动图与热启动的应用活画面**共用这一条**。
+/// （elapsed 不含 FirstFrameDelay）
+FOUNDATION_EXPORT CGFloat LCOSLaunchTimelineCardAlphaForElapsed(CFTimeInterval elapsed, CGFloat fromScale);
+
