@@ -262,18 +262,23 @@
             [self removeAppearanceCurtain];
             tapElapsed = 0;
         }
-        // 显示链接和卡共用**同一个时钟**：起点 = 点击那一刻，不是壳自己的第一帧。
-        // v1.0.186 起取回来的是**时间轴时间**（协调器已经扣掉 FirstFrameDelay），
-        // 卡的关键帧也是晚这 0.05 秒才起跑，所以这里拿它当 elapsed 不用再换算。
-        // v1.0.184 从第一帧重新播 0.34 秒，热启动就比冷启动慢了整整一段
-        //（真机"热启动很慢才全屏"）；冷启动这时卡已经走到全屏，就直接落在全屏。
+        // 显示链接和卡共用**同一个时钟**：0 点 = 卡那条 CA 时间轴的 beginTime
+        //（点击 + 50ms），不是壳自己的第一帧。交接时用卡自己的 animationBeginTime
+        // 摆位，第一帧起拿它当基准算 elapsed，两边一格不差。
+        // v1.0.184 从第一帧重播 0.34 秒（热启动比冷启动慢一整段）；
+        // v1.0.185–188 从第一帧反推（冷启动落地回退一次）。
         self.appearanceTapElapsed = MAX(0.0, tapElapsed);
         // 时间轴基准永远是**路径起点**（图标大小），pose 也按它摆；接管时再把
         // 这一帧的几何摆到"卡已经走到的位置"（下面 posedScale/posedCenter），
         // 第一帧起显示链接按同一个进度接着走，一帧不差。
         [self poseAppearanceForTask:task fromCenter:startCenter scale:startScale];
-        CFTimeInterval posedProgress = (iconZoom && tapElapsed > 0.001)
-            ? LCOSLaunchTimelineProgressForElapsed(tapElapsed, startScale) : 0.0;
+        // 摆位要用**卡此刻在 CA 上真正走到的那一格**：交接时卡还没撤帧，它按 anchor
+        // 的墙钟走，比协调器交出来的行程多"交接这一瞬"的一点点。拿行程摆位，
+        // 热启动会看到卡比活画面大一圈（差 60ms 行程的那一圈边）。
+        CFTimeInterval posedElapsed = MAX(0.0, tapCurtain.animationBeginTime > 0
+            ? CACurrentMediaTime() - tapCurtain.animationBeginTime : tapElapsed);
+        CFTimeInterval posedProgress = (iconZoom && posedElapsed > 0.001)
+            ? LCOSLaunchTimelineProgressForElapsed(posedElapsed, startScale) : 0.0;
         if (posedProgress > 0.001) {
             CGFloat posedScale = startScale + (1.0 - startScale) * posedProgress;
             CGSize hostSize = task.superview.bounds.size;
@@ -285,11 +290,17 @@
             }];
         }
         if (tapCurtain) {
+            // 交接的绝对锚 = 卡提交给 CA 的那条时间轴的 0 点。显示链接拿它当基准，
+            // 首帧不管比此刻晚多少，算出来都是同一格。用第一帧反推（v1.0.188）会让
+            // 模型整体落后"交接→首帧"这段差，撤关键帧那一帧屏幕上就是卡回溯一次。
+            self.appearanceAnchor = tapCurtain.animationBeginTime;
+            self.appearanceHandoffAt = CACurrentMediaTime();
+            self.appearanceHandoffPending = YES;
             // 不透明卡（冷启动）由卡负责画面，任务在揭示前一直是 0；透明卡（热启动）
             // 底下就是活画面，alpha 直接跟上时间轴，中间不黑一帧。
             task.alpha = tapCurtain.opaqueBase
                 ? 0.0
-                : LCOSLaunchTimelineCardAlphaForElapsed(self.appearanceTapElapsed, startScale);
+                : LCOSLaunchTimelineCardAlphaForElapsed(posedElapsed, startScale);
             [self adoptAppearanceCurtain:tapCurtain forTask:task];
         } else if (deferred) {
             [self attachAppearanceCurtainForTask:task model:launchModel];
@@ -424,10 +435,13 @@
     self.appearanceFromScale = MAX(0.02, scale);
     self.appearanceToCenter = CGPointMake(task.superview.bounds.size.width / 2.0,
                                           task.superview.bounds.size.height / 2.0);
-    // 计时基准 = 点击那一刻（-appearanceTick: 第一帧里按 appearanceTapElapsed 反推）；
-    // 没有点击卡时才从这一帧起算。
+    // 计时基准 = 卡那条 CA 时间轴的 0 点（-appearanceTick: 第一帧里按 appearanceAnchor
+    // 取）；没有点击卡时才从这一帧起算。
     self.appearanceStartTime = 0;
     self.appearanceLastTick = 0;
+    self.appearanceAnchor = 0;
+    self.appearanceHandoffAt = 0;
+    self.appearanceHandoffPending = NO;
     self.appearanceElapsed = 0;
     self.appearanceTickCount = 0;
     self.appearanceDetachedCount = 0;
@@ -778,7 +792,7 @@
     self.appearanceSlowFrames = 0;
     self.appearanceLastEased = 0;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"%@: appearance start from=%@ scale=%.3f card=%d contentReady=%d fast=%d maxFPS=%ld tap=%.0fms", self.name,
+        @"%@: appearance start from=%@ scale=%.3f card=%d contentReady=%d fast=%d maxFPS=%ld sinceStart=%.0fms", self.name,
         NSStringFromCGPoint(self.appearanceFromCenter), self.appearanceFromScale,
         self.appearanceCurtainView ? 1 : 0, contentReady ? 1 : 0, self.appearanceFastFallback ? 1 : 0,
         (long)UIScreen.mainScreen.maximumFramesPerSecond,
@@ -807,15 +821,24 @@
     // 正常一帧 16.7ms；超过 100ms 就按"主线程被占住"处理，记一条判据日志。
     static const CFTimeInterval kHitch = 0.10;
     CFTimeInterval now = CACurrentMediaTime();
-    if (self.appearanceStartTime <= 0) {
-        // 基准 = 点击那一刻，不是这一帧：CA 卡片从点击起跑，主线程被冷启动占住时
-        // 它已经走完了。v1.0.184 从这里重新开始计时，于是每次热启动都要再播一遍
-        // 0.34 秒（真机"热启动很慢才全屏"），冷启动则是"落地后又补了一遍缩放"。
-        self.appearanceStartTime = now - MAX(0.0, self.appearanceTapElapsed);
+    BOOL firstTick = self.appearanceStartTime <= 0;
+    if (firstTick) {
+        // 基准 = 卡那条 CA 时间轴的 **0 点**（起播时提交的 beginTime），不是这一帧：
+        // 显示链接的第一次回调只能排在交接那一轮 runloop 走完之后，主线程被宿主建窗
+        // 占住时就是 60–70ms。用第一帧反推（= now − 交接行程）会让模型整体落后这段差，
+        // 撤关键帧那一帧屏幕上就是卡已经放大到全屏又缩回去。
+        // 两次错在同一处：v1.0.184 从第一帧重播 0.34 秒（热启动比冷启动慢一整段），
+        // v1.0.185–188 从第一帧反推（冷启动落地回退）。
+        if (self.appearanceAnchor > 0) {
+            self.appearanceStartTime = self.appearanceAnchor;
+        } else {
+            // 没有点击卡（居中兜底 / 等不到首帧）：只能从这一帧起算。
+            self.appearanceStartTime = now - MAX(0.0, self.appearanceTapElapsed);
+        }
         self.appearanceLastTick = now;
-        // 桌面页收缩挪到第二帧，不和任务 transform 的第一次提交挤在同一帧上。
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"%@: appearance first tick tap=%.0fms", self.name, self.appearanceTapElapsed * 1000.0]];
+            @"%@: appearance first tick elapsed=%.0fms anchor=%d", self.name,
+            (now - self.appearanceStartTime) * 1000.0, self.appearanceAnchor > 0 ? 1 : 0]];
         [self armAppearanceWatchdogForTask:task];
     } else {
         CFTimeInterval gap = now - self.appearanceLastTick;
@@ -845,6 +868,13 @@
         // 一条曲线：图标大小 → 最小卡片 → 全屏，和卡的关键帧同一组函数、同一个时钟。
         e = LCOSLaunchTimelineProgressForElapsed(self.appearanceElapsed, self.appearanceFromScale);
     }
+    if (e + 0.0005 < self.appearanceLastEased) {
+        // 回退判据：模型本该单调往前，走回头路就说明基准或轨道被别人动过。
+        // 交接改用绝对锚以前，每一趟冷启动都会在这里打一条；本版应为 0 条。
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"%@: appearance backstep e=%.4f was=%.4f elapsed=%.0fms", self.name,
+            e, self.appearanceLastEased, self.appearanceElapsed * 1000.0]];
+    }
     if (e < self.appearanceLastEased) e = self.appearanceLastEased;
     // v1.0.185 去掉了"每帧最多 0.055"的封顶：它让 60Hz 把 0.34 秒拖成 0.33 秒以上，
     // 冷启动（CA 真曲线）和热启动（这里）速度就不一样了。现在两边都是墙钟真曲线。
@@ -860,8 +890,20 @@
     // 它从头到尾留在 overlay，宿主怎么折腾自己的容器都与它无关。
     LCOSLaunchCurtain *curtain = self.appearanceCurtainView;
     if (curtain) {
-        [curtain applyScale:scale
-                     center:[task.superview convertPoint:task.center toView:self.overlay]];
+        CGPoint cardCenter = [task.superview convertPoint:task.center toView:self.overlay];
+        if (firstTick && self.appearanceHandoffPending) {
+            // 第一帧接过 CA 关键帧：撤帧和写同一格模型在同一事务里，一起上屏。
+            self.appearanceHandoffPending = NO;
+            CGFloat presentedScale = [curtain handOverFromAnimationWithScale:scale center:cardCenter];
+            // 判据：gap = 首帧比交接晚了多久；d = CA 呈现值与写进去的模型值之差。
+            // 同一条时间轴上 d 应 ≤0.005；d 越大，屏幕上那一下回退越明显。
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"%@: appearance handoff gap=%.0fms ca=%.3f model=%.3f d=%.4f", self.name,
+                self.appearanceHandoffAt > 0 ? (now - self.appearanceHandoffAt) * 1000.0 : -1.0,
+                presentedScale, scale, fabs(presentedScale - scale)]];
+        } else {
+            [curtain applyScale:scale center:cardCenter];
+        }
     }
     // 首帧早就到了、当时被 90% 门槛挡下来的那次：到这一档当场换画面。
     // 等 0.34 秒收尾才换，就是 185 真机上的"卡都全屏了，画面才换"。
@@ -935,6 +977,9 @@
     self.appearanceDetachedCount = 0;
     self.appearanceFastFallback = NO;
     self.appearanceTapElapsed = 0;
+    self.appearanceAnchor = 0;
+    self.appearanceHandoffAt = 0;
+    self.appearanceHandoffPending = NO;
     self.appearanceLiveLogged = NO;
     self.appearanceGeometryRetried = NO;
     self.appearanceRevealGateUntil = 0;
@@ -962,15 +1007,15 @@
     // 落位这一帧不再做任何结构式全屏：几何已经在起播前落定（appearance pre-settle），
     // 动画期间宿主的重排也被挡住了。这里再落一遍，就是"落地后又缩一次"的第二次运动。
     // 真正需要重排的时机交给下一次进后台 / 回桌面（那两条路本来就会 reassert）。
-    // fromTap = 从点击到落地（时间轴的真正长度）；duration = 显示链接真正接管的那段，
-    // fps 按后者算，否则热启动接管得晚，帧率会被算低。
+    // elapsed = 从卡起播（时间轴 0 点）到落地，这一趟的真正长度；adopted = 交接时卡
+    // 已经走过的时间。fps 要按 elapsed − adopted 算，否则热启动接管得晚，帧率会被算低。
     CFTimeInterval finishedAt = CACurrentMediaTime();
-    CFTimeInterval fromTap = started > 0 ? (finishedAt - started) : 0.0;
-    CFTimeInterval tickSpan = MAX(0.001, fromTap - tapElapsed);
+    CFTimeInterval elapsed = started > 0 ? (finishedAt - started) : 0.0;
+    CFTimeInterval tickSpan = MAX(0.001, elapsed - tapElapsed);
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"%@: task appearance animated scale=%.3f frame=%@ frames=%lu fromTap=%.3fs tap=%.0fms card=%d base=%d reason=%@ fps=%.1f worst=%.3fs slow=%lu", self.name,
+        @"%@: task appearance animated scale=%.3f frame=%@ frames=%lu elapsed=%.3fs adopted=%.0fms card=%d base=%d reason=%@ fps=%.1f worst=%.3fs slow=%lu", self.name,
         task.transform.a, NSStringFromCGRect(task.frame), (unsigned long)frames,
-        fromTap, tapElapsed * 1000.0,
+        elapsed, tapElapsed * 1000.0,
         finishHadCard ? 1 : 0, finishCardOpaque ? 1 : 0,
         self.appearanceFinishReason ?: @"unspecified",
         (started > 0 && frames > 0) ? (double)frames / tickSpan : 0.0,
