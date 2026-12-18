@@ -60,6 +60,10 @@
 /// openWindow(value: 同一个 UUID) 会以为窗口还在，之后这个应用就再也打不开。
 - (void)destroyGuestWindowSceneForController:(UIViewController *)controller view:(UIView *)view;
 - (BOOL)isGeometryLockedForController:(UIViewController *)controller;
+/// 全屏安全区的唯一来源：-settleSceneSettingsForTaskView:、-lockGeometryForTaskView:
+/// 与客进程 pin 三处必须读同一份，否则落地那一帧合并通道会写第二次。
+- (UIEdgeInsets)fullscreenSafeAreaInsetsForTaskView:(UIView *)view
+                                         controller:(UIViewController *)controller;
 - (void)lockGeometryForTaskView:(UIView *)view;
 - (void)reassertLockedGeometryForController:(UIViewController *)controller;
 - (void)beginHostTransformHold;
@@ -552,9 +556,36 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
     }
 }
 
+// 全屏安全区只能有一个来源。
+//
+// 出场起播前那一刻，任务自己的窗口还在宿主的"窗口条"尺寸里：-safeAreaInsets 读到
+// 的是 {31,0,3,0} 这种中间值，等宿主把窗口抬到全屏之后同一个窗口才变成 {62,0,34,0}。
+// 以前 -settleSceneSettingsForTaskView: 读一次（31/3，写进客进程 scene settings，
+// 也存成 pinnedSafeAreaInsets），-lockGeometryForTaskView: 又读一次（62/34，存成
+// lockedInsets）——两个值从一开始就不相等。出场期间客进程被钉在 31/3；落地那一帧
+// appearanceZoomActive 一撤，-LCOSAppSceneUpdateSettings 的合并通道立刻把 locked 的
+// 62/34 写进去，客进程按新安全区重排一次，屏幕上就是"卡片全屏后又缩一下、再全屏"。
+// v1.0.187 真机日志：geometry merged insets={62,0,34,0} 紧接 guest geometry drift
+// at 0.05s (was {31,0,3,0})。
+//
+// overlay 永远铺满整屏，它的安全区与任务窗口此刻是否已放大无关，是这份几何唯一的
+// 稳定来源。已经钉住时一律沿用钉住值，保证 settle / 几何锁 / 客进程 pin 三处永远
+// 是同一份数。
+- (UIEdgeInsets)fullscreenSafeAreaInsetsForTaskView:(UIView *)view
+                                         controller:(UIViewController *)controller {
+    if (self.pinnedSafeAreaValid) return self.pinnedSafeAreaInsets;
+    UIWindow *overlay = [LCOSCore sharedInstance].overlayWindow;
+    if (overlay) {
+        UIEdgeInsets insets = overlay.safeAreaInsets;
+        if (insets.top + insets.bottom + insets.left + insets.right > 0.5) return insets;
+    }
+    UIView *window = view.window ?: controller.view.window;
+    return window ? window.safeAreaInsets : UIEdgeInsetsZero;
+}
+
 // 出场放大前把客进程的"布局尺寸 + 安全区"一次写死：应用按 scene settings 排版，
 // 这里写成最终全屏值（frame = 任务视图尺寸，peripheryInsets / safeAreaInsetsPortrait
-// = 窗口安全区）。之后 0.26 秒里 -LCOSAppSceneUpdateSettings 会把宿主的改写全部挡掉，
+// = 全屏安全区）。之后 0.26 秒里 -LCOSAppSceneUpdateSettings 会把宿主的改写全部挡掉，
 // 应用就不会在放大中途重排——真机上"上下边被重新调整"就是那次重排。
 - (void)settleSceneSettingsForTaskView:(UIView *)view {
     if (![view isKindOfClass:UIView.class]) return;
@@ -567,8 +598,7 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
     if (![scene respondsToSelector:update]) return;
     CGSize size = view.bounds.size;
     if (size.width < 1 || size.height < 1) return;
-    UIView *window = view.window ?: controller.view.window;
-    UIEdgeInsets insets = window ? window.safeAreaInsets : UIEdgeInsetsZero;
+    UIEdgeInsets insets = [self fullscreenSafeAreaInsetsForTaskView:view controller:controller];
     CGRect frame = CGRectMake(0, 0, size.width, size.height);
     void (^apply)(id) = ^(id settings) {
         @try {
@@ -640,8 +670,9 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
 - (void)lockGeometryForTaskView:(UIView *)view {
     UIViewController *controller = [self controllerForTaskView:view];
     if (!controller) return;
-    UIView *window = view.window ?: controller.view.window;
-    UIEdgeInsets insets = window ? window.safeAreaInsets : UIEdgeInsetsZero;
+    // 与 -settleSceneSettingsForTaskView: 和客进程 pin 用同一个来源：锁里存的必须
+    // 就是起播前写进客进程的那份安全区，否则落地那一帧合并通道会写第二次。
+    UIEdgeInsets insets = [self fullscreenSafeAreaInsetsForTaskView:view controller:controller];
     UIView *hosting = view.superview;
     CGSize size = hosting ? hosting.bounds.size : view.bounds.size;
     if (size.width < 1 || size.height < 1) return;
