@@ -260,9 +260,11 @@
                 ![icon.appModel.bundleIdentifier isEqualToString:appModel.bundleIdentifier]) continue;
             // 交棒那一帧尺寸不变：卡片落点是 fromScale，图标先从同一个值起步，
             // 然后单调长回 1.0——没有过冲，也没有"最后缩一下"。
+            // v1.0.188：0.20 → 0.13 秒。卡片落到图标位那一帧回弹就开始，0.20 秒的
+            // 尾巴在真机上就是"图标最后那下很迟"，卡片早就没了图标还在慢慢长。
             CGFloat start = (fromScale >= 0.5 && fromScale <= 1.0) ? fromScale : 1.0;
             icon.transform = CGAffineTransformMakeScale(start, start);
-            [UIView animateWithDuration:0.20 delay:0
+            [UIView animateWithDuration:0.13 delay:0
                                  options:UIViewAnimationOptionCurveEaseOut |
                                          UIViewAnimationOptionAllowUserInteraction |
                                          UIViewAnimationOptionBeginFromCurrentState
