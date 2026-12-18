@@ -124,11 +124,11 @@ static NSInteger LCOSGeometryProbeGeneration = 0;
     NSError *error = nil;
     BOOL written = [line writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&error];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Appearance: guest first frame %@ frames=%ld elapsed=%.3fs rootSubviews=%lu insets={%.0f,%.0f,%.0f,%.0f}",
+        @"LCOS Appearance: guest first frame %@ frames=%ld elapsed=%.3fs rootSubviews=%lu insets={%.0f,%.0f,%.0f,%.0f} t=%.3f",
         written ? @"reported" : @"write failed", (long)self.frames,
         CACurrentMediaTime() - self.armedAt,
         (unsigned long)(rootView ? rootView.subviews.count : 0),
-        insets.top, insets.left, insets.bottom, insets.right]];
+        insets.top, insets.left, insets.bottom, insets.right, CACurrentMediaTime()]];
 }
 
 @end
@@ -232,6 +232,9 @@ void LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable guestIden
     NSString *target = guestIdentifier.length ? guestIdentifier : @"-";
     NSString *line = [NSString stringWithFormat:@"%@ %.2f %.6f\n", target, radius, CACurrentMediaTime()];
     [line writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Appearance: host set guest corner radius=%.1f guest=%@ t=%.3f",
+        radius, target, CACurrentMediaTime()]];
     CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
         (__bridge CFStringRef)LCOSAppearanceCornerNotification, NULL, NULL, true);
 }
@@ -299,8 +302,9 @@ void LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable guestIden
     CGRect bounds = key ? key.bounds : CGRectZero;
     UIEdgeInsets insets = key ? key.safeAreaInsets : UIEdgeInsetsZero;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Appearance: guest window corner radius=%.1f windows=%lu bounds=%@ insets=%@",
-        value, (unsigned long)count, NSStringFromCGRect(bounds), NSStringFromUIEdgeInsets(insets)]];
+        @"LCOS Appearance: guest window corner radius=%.1f windows=%lu bounds=%@ insets=%@ t=%.3f",
+        value, (unsigned long)count, NSStringFromCGRect(bounds), NSStringFromUIEdgeInsets(insets),
+        CACurrentMediaTime()]];
     // 值没变时 applyRadius: 会在上面提前返回，探针由 -armGeometryProbe 单独负责。
 }
 
@@ -332,10 +336,11 @@ void LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable guestIden
             if (CGSizeEqualToSize(later.bounds.size, lastBounds.size) &&
                 UIEdgeInsetsEqualToEdgeInsets(later.safeAreaInsets, lastInsets)) return;
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                @"LCOS Appearance: guest geometry drift at %.2fs bounds=%@ insets=%@ (was %@ %@)",
+                @"LCOS Appearance: guest geometry drift at %.2fs bounds=%@ insets=%@ (was %@ %@) t=%.3f",
                 delay.doubleValue, NSStringFromCGRect(later.bounds),
                 NSStringFromUIEdgeInsets(later.safeAreaInsets),
-                NSStringFromCGRect(lastBounds), NSStringFromUIEdgeInsets(lastInsets)]];
+                NSStringFromCGRect(lastBounds), NSStringFromUIEdgeInsets(lastInsets),
+                CACurrentMediaTime()]];
             lastBounds = later.bounds;
             lastInsets = later.safeAreaInsets;
         });
