@@ -1,47 +1,54 @@
-# LCOS v1.0.187
+# LCOS v1.0.188
 
-主题：**回桌面不再把宿主带走。** 186 的 ZIP 漏传了 `UI/LCOSLauncherView.m`，main 上那份
-仍是 185 版——头文件声明着 `-setIconScale:forAppModel:` 与
-`-bounceIconForAppModel:fromScale:`，实现却不存在，回桌面第一帧就 unrecognized selector
-→ abort，宿主进程连同 LiveContainer 一起消失。本版只做这一件事：把实现补回去。
+主题：**冷启动落地不再"全屏 → 缩一下 → 全屏"。** 全场安全区原来有两个来源，起播前
+写进客进程的是 `{31,0,3,0}`，几何锁里存的是 `{62,0,34,0}`；落地那一帧动画门一撤，
+合并通道把 62/34 补写进去，客进程按新安全区重排一次，屏幕上就是卡片铺满后又缩一下。
+本版把安全区收成一个来源；顺带把回桌面图标回弹的尾巴砍掉。
 
-## 漏传与崩溃
-- 现象：点应用正常，**一回到桌面 LiveContainer 直接退出**；日志里 5 次 pid 立刻更换，
-  `returned home, tasks hidden` 一次都没打印过。
-- 崩溃日志：`EXC_CRASH` / `SIGABRT`、`NSInvalidArgumentException`，栈顶
-  `finishTransitionHome:cancelled:_block_invoke.49` → `UIView animateWithDuration:` →
-  `_CF_forwarding_prep_0` → `doesNotRecognizeSelector`。
-- 调用方 `Background/LCOSShellController+Edge.m:463` 在动画块里调
-  `setIconScale:kLCOSHomeLandingScale`，`:471` 的 completion 里调
-  `bounceIconForAppModel:fromScale:`；`UI/LCOSLauncherView.h:30,32` 声明齐全，`.m` 里没有。
-- 186 的工作副本其实补过这两个方法，但打包清单是手写的 14 条，漏了 `.m` 只传了 `.h`；
-  Objective-C 只要头文件有声明就编译合法，CI 也不检查"声明了没实现"，于是 Checks 全绿、
-  merge 进 main，运行时 abort。本版把这条实现随包带上。
+## 冷启动落地二次几何
+- 现象：逐帧看，卡片放大到全屏之后又缩了一下、再回到全屏。热启动同样有。
+- 根因：`Core/LCOSVirtualWindowCoordinator.m`
+  - `-settleSceneSettingsForTaskView:` 原来读 `view.window.safeAreaInsets`。起播前那一刻
+    任务窗口还在宿主"窗口条"尺寸里，读到的是 `{31,0,3,0}`——这个值既写进了客进程
+    scene settings，又存成了 `pinnedSafeAreaInsets`。
+  - `-lockGeometryForTaskView:` 隔了一会儿又读同一个窗口，那时宿主已把窗口抬到全屏，
+    读到 `{62,0,34,0}`，存成 `lockedInsets`。两个值从一开始就不相等。
+  - 出场期间客进程被 pin 钉在 31/3；落地 0.322 秒 `appearanceZoomActive` 置 NO，
+    `LCOSAppSceneUpdateSettings` 的合并通道立刻写入 locked 的 62/34 → 客进程重排一次
+    → 协调器再把几何拉回 956 → 第二次运动。
+  - v1.0.187 真机日志：`geometry merged into host scene update insets={62,0,34,0}` 紧接
+    `guest geometry drift at 0.05s ... (was {{0,0},{440,956}} {31,0,3,0})`。
+- 修法：新增 `-fullscreenSafeAreaInsetsForTaskView:controller:` 作为**唯一来源**——
+  已 pin 住时沿用 pin 值，否则取 overlay 窗口的安全区（它永远铺满整屏，与任务窗口此刻
+  是否已放大无关）。`-settleSceneSettingsForTaskView:`、`-lockGeometryForTaskView:` 与
+  客进程 pin 三处从此读同一份数，落地那一帧合并写入的值与客进程已有值相同，不再重排。
 
-## 修法
-- `UI/LCOSLauncherView.m` 补两条实现，**只做路由**：真正的动作在 `LCOSGrid`
-  （图标视图归它持有，只有它知道图标在哪一页）——`setIconScale:` 直接写图标 transform，
-  `bounceIconForAppModel:` 从 fromScale 用 0.20 秒 ease-out 单向长回 1.0。
-  不在 launcher 里再遍历一遍页面，同一件事只留一条路径。
-- 调用点与时序**一行未动**：落地前缩到图标位、完成帧回弹，`+Edge.m` 本来就是对的。
-- 入口守卫：`appModel` 为空或 `grid` 未就绪直接返回，不产生第二次动作。
+## 回桌面图标
+- `UI/LCOSGrid.m -bounceIconForAppModel:fromScale:` 回弹时长 0.20 → 0.13 秒。
+  卡片落到图标位那一帧回弹就开始，以前 0.20 秒的尾巴在真机上是"卡片早没了，
+  图标还在慢慢长"，就是反馈里"图标缩放动画时机慢"。
+- 起点仍是 0.94（卡片落点），单向长回 1.0，不回缩、不过冲；入口守卫与
+  "同一件事只留一条路径"未动。
 
 ## 删除与合并
-- 本版无删除项：186 的删除清单（`LCOSLaunchTimelineFadeDuration`、
-  `LCOSLaunchTimelineDuration`、旧 `LCOSLaunchTimelineCardAlpha`、回桌面两段 UIView 拆法）
-  已在上版清完。
-- 186 在 `RELEASE_NOTES.md` 里已经声明"恢复 LCOSLauncherView 的这两个方法"，但文件没传上去；
-  本版把它补齐，等于把 186 没落地的那一半收尾。
+- 删掉 `-lockGeometryForTaskView:` 里对 `view.window` 的第二遍安全区读取：同一份
+  几何不再有两个来源，也不需要"先写错的、再补对的"。
+- 本版无其他删除项；上一版遗留（出场 50ms 冻结、两套时间基准、热启动活画面 alpha 从 0 起、
+  `base=-1.00`、`+load` 二次出现、`ReturningToHost` 过期、`desktop blur=-1` 脏初值、
+  热启动观感）按"一个版本一个问题域"留给下一版。
 
 ## 判据
-- `LCOS Launcher: home icon scale=<0.94> found=1` —— 回桌面必须打到这一行，
-  以前打不到是因为进程已经 abort 了。
-- `LCOS Launcher: home icon bounce from=<0.94> found=1`
-- `LCOSShell: returned home, tasks hidden` —— 这一次要真的出现，pid 不许变。
+- `LCOS Window: appearance scene settings settled ... insets={62, 0, 34, 0}` —— 起播前
+  写进客进程的就是最终全屏安全区。
+- `LCOS Appearance: guest geometry drift` —— 本次出场**一条都不该出现**。出现就说明
+  还有别的路径在改客进程几何（原样贴出来定位）。
+- `LCOS Window: geometry merged into host scene update` —— 落地后 1 秒内应为 0。
+- `LCOS Launcher: home icon bounce from=0.940 found=1` —— 回桌面照常打到。
 
 ## 待真机验证
-- 从应用回桌面：LiveContainer 不退出、桌面正常出现，pid 保持不变。
-- 回桌面动画：卡片缩到图标位，真图标 0.94 → 1.0 回弹，不跳、不停一下。
-- 反复进出 3 次以上仍稳定（185 起这条路从没跑完过，要确认不是偶发）。
-- 本版只改了这一个文件，出场时间轴（50ms 空档、落地二次几何写入）与闪屏问题未动，
-  按约定留给下一版。
+- 冷启动、热启动各 3 次：卡片一次放大到全屏，落地后不再有"缩一下"。
+- 回桌面：卡片缩到图标位，图标 0.94 → 1.0 在 0.13 秒内长回，不拖尾。
+- 落地后客进程内容不重新排版（应用内没有一次"内容跳一下"）。
+- 本版未动出场时间轴（50ms 冻结、两套时间基准）与热启动曲线，观感问题按约定下一版处理。
+- "回到桌面 LiveContainer 退出"：本轮两份日志里没有任何崩溃标记，最后一条是 74 秒的
+  `LCOS Settings viewDidLoad`，需要崩溃日志或 iOS 控制台日志才能定位，未在本版猜测修改。
