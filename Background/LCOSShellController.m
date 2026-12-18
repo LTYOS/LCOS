@@ -39,6 +39,7 @@
 - (NSString *)name { return self.fromLCOS ? @"LCOSShell" : @"NativeShell"; }
 
 - (void)dealloc {
+    [self stopAppearanceFinishProbe];
     [NSNotificationCenter.defaultCenter removeObserver:self];
 }
 
@@ -343,11 +344,14 @@
             if (!live.userInteractionEnabled) live.userInteractionEnabled = YES;
         });
     }
-    [self updateNavigation];
+    // refreshInteractionState 内部会刷新两个 shell 的边缘层并重新布局系统层级，
+    // 原先这里还先单独 updateNavigation 一次，同一段里刷了两遍；现在只刷这一遍。
     [LCOSCore.sharedInstance refreshInteractionState];
     // 打开应用和从卡片回应用走同一套：条淡入，停 1.5 秒再淡出。
+    // 窗口还没上屏时由 fadeInEdgeBarThenHold: 记下推迟，refreshEdgeSurface 条件成立后再补起。
     [[LCOSCore sharedInstance] fadeInEdgeBarThenHold:1.5];
-    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: task active", self.name]];
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"%@: task active t=%.3f", self.name, CACurrentMediaTime()]];
     // 交付确认：LCOS 只写过 task 自己，父链（宿主的多任务容器）从没人验证过。
     // 读一次真实视图状态，不对就修，并留下判据日志。出场这条路推到动画结束之后
     // （0.40 秒）：让它和 prepareAppIndex 都别压在 0.24 秒的缩放里。
@@ -373,11 +377,11 @@
             }
         } @catch (NSException *exception) {}
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"APP live task=%@ super=%@ interaction=%d hidden=%d alpha=%.2f transform=%.3f window=%@ superInteraction=%d %@",
+            @"APP live task=%@ super=%@ interaction=%d hidden=%d alpha=%.2f transform=%.3f window=%@ superInteraction=%d %@ t=%.3f",
             NSStringFromClass(live.class), host ? NSStringFromClass(host.class) : @"nil",
             live.userInteractionEnabled ? 1 : 0, live.hidden ? 1 : 0, live.alpha,
             live.transform.a, live.window ? NSStringFromClass(live.window.class) : @"nil",
-            host ? (host.userInteractionEnabled ? 1 : 0) : -1, sceneSizes]];
+            host ? (host.userInteractionEnabled ? 1 : 0) : -1, sceneSizes, CACurrentMediaTime()]];
         // 趁应用还在前台，把后台卡片要用的应用索引建好（只建一次，约 0.2 秒）。
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.60 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             [[LCOSTaskRegistry shared] prepareAppIndex];
@@ -495,7 +499,8 @@
     [curtain applyScale:MAX(0.02, task.transform.a)
                  center:[task.superview convertPoint:task.center toView:overlay]];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"%@: appearance curtain fallback base=%d", self.name, base ? 1 : 0]];
+        @"%@: appearance curtain fallback base=%d t=%.3f", self.name, base ? 1 : 0,
+        CACurrentMediaTime()]];
 }
 
 // 接管点击那一刻起播的卡。卡全程留在 overlay：以前在这里把它搬进任务父视图，
@@ -514,8 +519,9 @@
     [curtain applyScale:MAX(0.02, task.transform.a)
                  center:[task.superview convertPoint:task.center toView:self.overlay]];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"%@: appearance curtain adopted base=%d elapsed=%.0fms scale=%.3f", self.name,
-        curtain.opaqueBase ? 1 : 0, self.appearanceTapElapsed * 1000.0, task.transform.a]];
+        @"%@: appearance curtain adopted base=%d elapsed=%.0fms scale=%.3f t=%.3f anchor=%.3f",
+        self.name, curtain.opaqueBase ? 1 : 0, self.appearanceTapElapsed * 1000.0,
+        task.transform.a, CACurrentMediaTime(), self.appearanceAnchor]];
 }
 
 // 首帧到了：真画面露出来，占位卡淡出。两者此刻同尺寸、同位、同圆角，
@@ -595,9 +601,9 @@
     self.appearanceCurtainTask = nil;
     if (task) task.alpha = 1.0;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"%@: appearance content overlaid %.0fms at %.2f stampAge=%.0fms", self.name,
+        @"%@: appearance content overlaid %.0fms at %.2f stampAge=%.0fms t=%.3f", self.name,
         shown > 0 ? (now - shown) * 1000.0 : -1.0, self.appearanceLastEased,
-        stamp > 0 ? (now - stamp) * 1000.0 : -1.0]];
+        stamp > 0 ? (now - stamp) * 1000.0 : -1.0, now]];
     __weak typeof(self) weakSelf = self;
     // 换画面淡出 0.12 秒 + easeIn（v1.0.185 是 0.05 线性）：0.05 秒在真机上就是硬切，
     // 卡上那张启动图和应用的活画面之间没有过渡，冷启动看着"闪一下"；
@@ -611,6 +617,7 @@
             strongSelf.appearanceCurtainView = nil;
             strongSelf.appearanceCurtainShownAt = 0;
             strongSelf.appearanceCurtainRevealed = NO;
+            [strongSelf stopAppearanceFinishProbe];
         }
         [curtain removeFromSuperview];
     }];
@@ -625,6 +632,7 @@
     self.appearanceCurtainTask = nil;
     self.appearanceCurtainShownAt = 0;
     self.appearanceCurtainRevealed = NO;
+    [self stopAppearanceFinishProbe];
     [curtain removeFromSuperview];
 }
 
@@ -792,11 +800,12 @@
     self.appearanceSlowFrames = 0;
     self.appearanceLastEased = 0;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"%@: appearance start from=%@ scale=%.3f card=%d contentReady=%d fast=%d maxFPS=%ld sinceStart=%.0fms", self.name,
+        @"%@: appearance start from=%@ scale=%.3f card=%d contentReady=%d fast=%d maxFPS=%ld sinceStart=%.0fms t=%.3f anchor=%.3f", self.name,
         NSStringFromCGPoint(self.appearanceFromCenter), self.appearanceFromScale,
         self.appearanceCurtainView ? 1 : 0, contentReady ? 1 : 0, self.appearanceFastFallback ? 1 : 0,
         (long)UIScreen.mainScreen.maximumFramesPerSecond,
-        [LCOSLaunchCoordinator millisecondsSinceLaunchRequest]]];
+        [LCOSLaunchCoordinator millisecondsSinceLaunchRequest],
+        CACurrentMediaTime(), self.appearanceAnchor]];
 }
 
 - (void)appearanceTick:(CADisplayLink *)link {
@@ -837,8 +846,9 @@
         }
         self.appearanceLastTick = now;
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"%@: appearance first tick elapsed=%.0fms anchor=%d", self.name,
-            (now - self.appearanceStartTime) * 1000.0, self.appearanceAnchor > 0 ? 1 : 0]];
+            @"%@: appearance first tick elapsed=%.0fms anchor=%d t=%.3f",
+            self.name,
+            (now - self.appearanceStartTime) * 1000.0, self.appearanceAnchor > 0 ? 1 : 0, now]];
         [self armAppearanceWatchdogForTask:task];
     } else {
         CFTimeInterval gap = now - self.appearanceLastTick;
@@ -898,9 +908,9 @@
             // 判据：gap = 首帧比交接晚了多久；d = CA 呈现值与写进去的模型值之差。
             // 同一条时间轴上 d 应 ≤0.005；d 越大，屏幕上那一下回退越明显。
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                @"%@: appearance handoff gap=%.0fms ca=%.3f model=%.3f d=%.4f", self.name,
+                @"%@: appearance handoff gap=%.0fms ca=%.3f model=%.3f d=%.4f t=%.3f", self.name,
                 self.appearanceHandoffAt > 0 ? (now - self.appearanceHandoffAt) * 1000.0 : -1.0,
-                presentedScale, scale, fabs(presentedScale - scale)]];
+                presentedScale, scale, fabs(presentedScale - scale), now]];
         } else {
             [curtain applyScale:scale center:cardCenter];
         }
@@ -966,6 +976,7 @@
     }
     UIView *task = self.appearanceTask;
     CFTimeInterval started = self.appearanceStartTime;
+    CFTimeInterval anchor = self.appearanceAnchor;
     CFTimeInterval tapElapsed = self.appearanceTapElapsed;
     NSUInteger frames = self.appearanceTickCount;
     [self stopAppearanceZoom];
@@ -1013,19 +1024,117 @@
     CFTimeInterval elapsed = started > 0 ? (finishedAt - started) : 0.0;
     CFTimeInterval tickSpan = MAX(0.001, elapsed - tapElapsed);
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"%@: task appearance animated scale=%.3f frame=%@ frames=%lu elapsed=%.3fs adopted=%.0fms card=%d base=%d reason=%@ fps=%.1f worst=%.3fs slow=%lu", self.name,
+        @"%@: task appearance animated scale=%.3f frame=%@ frames=%lu elapsed=%.3fs adopted=%.0fms card=%d base=%d reason=%@ fps=%.1f worst=%.3fs slow=%lu t=%.3f anchor=%.3f", self.name,
         task.transform.a, NSStringFromCGRect(task.frame), (unsigned long)frames,
         elapsed, tapElapsed * 1000.0,
         finishHadCard ? 1 : 0, finishCardOpaque ? 1 : 0,
         self.appearanceFinishReason ?: @"unspecified",
         (started > 0 && frames > 0) ? (double)frames / tickSpan : 0.0,
-        self.appearanceWorstGap, (unsigned long)self.appearanceSlowFrames]];
+        self.appearanceWorstGap, (unsigned long)self.appearanceSlowFrames,
+        finishedAt, anchor]];
     self.appearanceFinishReason = nil;
+    // 判据探针：落地 → 揭示淡出完成这段（f36 那种"上屏即旧帧"就在这段里）
+    // 逐 runloop 采样，只在值变化时记一行；只读，不改任何视图。
+    if (self.appearanceCurtainView) {
+        [self startAppearanceFinishProbeForTask:task anchor:anchor];
+    }
     // 首帧早到了、但被"等落地"挡下来的那次：现在已经在全屏，换画面。
     if (self.appearancePendingReveal) {
         self.appearancePendingReveal = NO;
         [self revealAppearanceContentForTask:task];
     }
+}
+
+#pragma mark - 落地后旧帧探针（v1.0.190 判据）
+
+// 只读采样：主线程每次进 runloop 休息前拍一张，值变化才写一行。
+// 观察窗 = 落地（finish）到占位卡淡出完毕，最长 1.5 秒；不改任何状态。
+- (void)startAppearanceFinishProbeForTask:(UIView *)task anchor:(CFTimeInterval)anchor {
+    [self stopAppearanceFinishProbe];
+    self.appearanceProbeTask = task;
+    self.appearanceProbeAnchor = anchor;
+    self.appearanceProbeStartedAt = CACurrentMediaTime();
+    self.appearanceProbeLastState = nil;
+    self.appearanceProbeGeneration += 1;
+    NSUInteger generation = self.appearanceProbeGeneration;
+    __weak typeof(self) weakSelf = self;
+    CFRunLoopObserverRef observer = CFRunLoopObserverCreateWithHandler(kCFAllocatorDefault,
+        kCFRunLoopBeforeWaiting | kCFRunLoopBeforeExit, YES, 0,
+        ^(__unused CFRunLoopObserverRef observed, __unused CFRunLoopActivity activity) {
+            [weakSelf sampleAppearanceFinishProbe];
+        });
+    if (observer) {
+        self.appearanceProbeObserver = observer;
+        CFRunLoopAddObserver(CFRunLoopGetMain(), observer, kCFRunLoopCommonModes);
+    }
+    [self sampleAppearanceFinishProbe];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        LCOSShellController *strongSelf = weakSelf;
+        if (!strongSelf || strongSelf.appearanceProbeGeneration != generation) return;
+        [strongSelf stopAppearanceFinishProbe];
+    });
+}
+
+- (void)stopAppearanceFinishProbe {
+    if (self.appearanceProbeObserver) {
+        CFRunLoopObserverInvalidate(self.appearanceProbeObserver);
+        CFRelease(self.appearanceProbeObserver);
+        self.appearanceProbeObserver = NULL;
+    }
+    self.appearanceProbeLastState = nil;
+    self.appearanceProbeTask = nil;
+}
+
+- (void)sampleAppearanceFinishProbe {
+    if (!self.appearanceProbeObserver) return;
+    LCOSLaunchCurtain *curtain = self.appearanceCurtainView;
+    UIView *task = self.appearanceProbeTask;
+    LCOSCore *core = [LCOSCore sharedInstance];
+    UIWindow *hostWindow = [LCOSCore capturedHostMainWindow];
+    UIWindow *overlay = self.overlay;
+
+    NSString *curtainState = @"cur=nil";
+    if (curtain) {
+        CALayer *presentation = (CALayer *)[curtain.layer presentationLayer];
+        CATransform3D presented = presentation ? presentation.transform : curtain.layer.transform;
+        NSArray<NSString *> *keys = curtain.layer.animationKeys;
+        CAAnimation *animation = keys.count ? [curtain.layer animationForKey:keys.firstObject] : nil;
+        curtainState = [NSString stringWithFormat:
+            @"cur.s=%.4f cur.ps=%.4f cur.x=%.1f cur.y=%.1f cur.a=%.2f cur.pa=%.2f cur.anim=%lu cur.begin=%.3f",
+            curtain.transform.a, presented.m11, curtain.center.x, curtain.center.y,
+            curtain.alpha, presentation ? presentation.opacity : -1.0,
+            (unsigned long)keys.count, animation ? animation.beginTime : 0.0];
+    }
+    NSString *taskState = @"task=nil";
+    if (task) {
+        taskState = [NSString stringWithFormat:
+            @"task.s=%.4f task.a=%.2f task.h=%d task.win.h=%d task.sup.a=%.2f",
+            task.transform.a, task.alpha, task.hidden ? 1 : 0,
+            task.window ? (task.window.hidden ? 1 : 0) : -1,
+            task.superview ? task.superview.alpha : -1.0];
+    }
+    NSString *windowState = [NSString stringWithFormat:
+        @"host.h=%d host.scene=%d ov.h=%d ov.scene=%d",
+        hostWindow ? (hostWindow.hidden ? 1 : 0) : -1,
+        hostWindow && hostWindow.windowScene ? 1 : 0,
+        overlay ? (overlay.hidden ? 1 : 0) : -1,
+        overlay && overlay.windowScene ? 1 : 0];
+    LCOSLauncherView *launcher = core.launcherView;
+    NSString *desktopState = launcher ? [NSString stringWithFormat:
+        @"desk.scale=%.3f desk.blur=%.2f desk.h=%d",
+        launcher.pageScale, launcher.backdropBlurProgress,
+        launcher.view.hidden ? 1 : 0] : @"desk=nil";
+    NSString *state = [NSString stringWithFormat:@"%@ %@ %@ %@ %@",
+        curtainState, taskState, windowState, [core edgeProbeStateString], desktopState];
+    if ([state isEqualToString:self.appearanceProbeLastState]) return;
+    self.appearanceProbeLastState = state;
+    CFTimeInterval now = CACurrentMediaTime();
+    CFTimeInterval anchor = self.appearanceProbeAnchor;
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Probe: finish t=%.3f el=%.0fms since=%.0fms %@", now,
+        anchor > 0 ? (now - anchor) * 1000.0 : -1.0,
+        (now - self.appearanceProbeStartedAt) * 1000.0, state]];
 }
 
 // 真正起播之后才挂的看门狗：显示链接被系统停掉（应用被盖住、切后台）时必须在
