@@ -468,6 +468,8 @@ static void LCOSInstallHomeAlphaFade(UIView *task, CGFloat startFraction, CFTime
             [[LCOSVirtualWindowCoordinator shared] endHostTransformHold];
             [self returnHome];
             // 图标落地：停在 0.94，从同一个 0.94 长回 1.0（单向，不回缩）。
+            // v1.0.188：这一段就是"卡片缩到图标大小 → 桌面图标开始缩放"的那一帧，
+            // 回弹时长在 LCOSGrid 里压到 0.13 秒，落地后不再留 0.20 秒的尾巴。
             if (homeModel) [launcher bounceIconForAppModel:homeModel fromScale:kLCOSHomeLandingScale];
         }];
         // alpha 单独一条关键帧：实心缩到最小卡片那一档才开始淡，落地那一帧正好 0。
