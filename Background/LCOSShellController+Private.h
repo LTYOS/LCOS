@@ -103,6 +103,14 @@
 /// 挪到点击那一刻：热启动不再从自己的第一帧重播 0.34 秒，冷启动接管时卡已到全屏
 /// 就直接落在全屏。没有点击卡（兜底）时为 0。
 @property (nonatomic, assign) CFTimeInterval appearanceTapElapsed;
+/// 交接的绝对锚 = 卡那条 CA 时间轴的 0 点（交接时从卡上抄来的 animationBeginTime）。
+/// 显示链接拿它当基准：第一帧比交接晚多少，算出来都是同一条轴上的一格。
+/// 0 = 没有点击卡，只能从第一帧起算（居中兜底那条路）。
+@property (nonatomic, assign) CFTimeInterval appearanceAnchor;
+/// 交接那一刻（判据：首帧比交接晚了多少；以及第一帧写模型时 CA 呈现值差多少）。
+@property (nonatomic, assign) CFTimeInterval appearanceHandoffAt;
+/// 壳还没接过卡的 CA 关键帧：第一帧要在同一事务里撤帧 + 写模型。
+@property (nonatomic, assign) BOOL appearanceHandoffPending;
 /// 热启动"卡内画面透明度"判据只记一次。
 @property (nonatomic, assign) BOOL appearanceLiveLogged;
 /// 揭卡前几何不对时 re-assert 过一次没有（只修一次，修不动也照常揭卡）。

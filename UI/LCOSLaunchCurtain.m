@@ -42,6 +42,10 @@ static NSString *const LCOSCurtainBaseFadeKey = @"lcos.curtain.base.fade";
 @property (nonatomic, assign) CFTimeInterval animationBeginTime;
 /// 这一趟的起点比例：alpha 的"最小卡片"换算要用它（-fadeBaseInAlongScaleCurve）。
 @property (nonatomic, assign) CGFloat animationFromScale;
+/// 卡的大小与位置只在这里写（事务由调用方开）：逐帧和交接两条入口共用同一句。
+- (void)writeScale:(CGFloat)scale center:(CGPoint)center;
+/// 只撤 CA 关键帧、不碰模型：只有交接（-handOverFromAnimationWithScale:center:）会调。
+- (void)stopScaleAnimation;
 @end
 
 @implementation LCOSLaunchCurtain
@@ -155,9 +159,30 @@ static NSString *const LCOSCurtainBaseFadeKey = @"lcos.curtain.base.fade";
 - (void)applyScale:(CGFloat)scale center:(CGPoint)center {
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
+    [self writeScale:scale center:center];
+    [CATransaction commit];
+}
+
+- (CGFloat)handOverFromAnimationWithScale:(CGFloat)scale center:(CGPoint)center {
+    // CA 还在跑关键帧，呈现层就是用户此刻正看着的那一格：先读回来给调用方做判据。
+    // 它在同一条时间轴上算出的值和下面写进去的 model 应该完全相等；不相等就说明
+    // 两边的 0 点还不是同一个（真机上"卡片又缩一下"的来源）。
+    CALayer *presented = self.layer.presentationLayer ?: self.layer;
+    CGFloat presentedScale = presented.transform.m11;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    // 撤帧和写值必须在同一事务里完成并在本帧内提交：中间只要插一帧，屏幕上就是
+    // "卡片已经放大到全屏、又缩回去、再放大"。
+    [self stopScaleAnimation];
+    [self writeScale:scale center:center];
+    [CATransaction commit];
+    [CATransaction flush];
+    return presentedScale;
+}
+
+- (void)writeScale:(CGFloat)scale center:(CGPoint)center {
     self.layer.transform = CATransform3DMakeScale(MAX(0.01, scale), MAX(0.01, scale), 1.0);
     self.center = center;
-    [CATransaction commit];
 }
 
 #pragma mark - 起播（CA 关键帧）
