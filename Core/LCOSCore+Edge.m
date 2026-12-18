@@ -88,6 +88,12 @@ static const CGFloat kLCOSEdgeBarIdleAlpha = 0.0;
 @interface LCOSCore (EdgeInternal)
 - (void)edgeSurfaceTouchedAtPoint:(CGPoint)point;
 - (void)edgeSurfacePanned:(UIPanGestureRecognizer *)gesture;
+- (void)logEdgeSurfaceStateWithMode:(LCOSNavigationMode)mode
+                          available:(BOOL)available
+                              modal:(BOOL)modal
+                             hidden:(BOOL)hidden
+                           barAlpha:(CGFloat)barAlpha
+                              scene:(BOOL)hasScene;
 @end
 
 
@@ -95,6 +101,14 @@ static const CGFloat kLCOSEdgeBarIdleAlpha = 0.0;
 // 以前每个事件都重新解析 edgeTargetShell，手势中途进了后台，抬手那一下就被
 // 换成"后台页"处理，同一段位移就成了"后台右滑回桌面"。
 static __weak LCOSShellController *LCOSEdgeGestureShell = nil;
+
+// 边缘层状态判据：刷新出口只在值变化时记一行。谁把窗口藏起来、谁把条清零，
+// 日志里必须能对上时刻（v1.0.190 起用来定位冷启动白条硬亮）。
+static NSString *LCOSEdgeSurfaceLastState = nil;
+
+// 打开应用时的淡入若因窗口还没上屏被推迟，把 hold 记在这里，等某次
+// refreshEdgeSurface 确认条已在屏上再补起一次；只补一次，被模式/模态/触摸取消即清。
+static NSTimeInterval LCOSEdgePendingFadeInHold = 0;
 
 @implementation LCOSCore (Edge)
 
@@ -273,20 +287,41 @@ static __weak LCOSShellController *LCOSEdgeGestureShell = nil;
     return zone;
 }
 
+- (void)logEdgeSurfaceStateWithMode:(LCOSNavigationMode)mode
+                          available:(BOOL)available
+                              modal:(BOOL)modal
+                             hidden:(BOOL)hidden
+                           barAlpha:(CGFloat)barAlpha
+                              scene:(BOOL)hasScene {
+    NSString *state = [NSString stringWithFormat:
+        @"mode=%ld available=%d modal=%d hidden=%d bar=%.2f scene=%d retract=%d",
+        (long)mode, available ? 1 : 0, modal ? 1 : 0, hidden ? 1 : 0,
+        barAlpha, hasScene ? 1 : 0, self.edgeBarRetractPending ? 1 : 0];
+    if ([state isEqualToString:LCOSEdgeSurfaceLastState]) return;
+    LCOSEdgeSurfaceLastState = state;
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Edge: surface changed %@ t=%.3f", state, CACurrentMediaTime()]];
+}
+
 - (void)refreshEdgeSurface {
     LCOSEdgeZone *zone = [self edgeSurface];
     LCOSNavigationBar *bar = [self edgeBar];
     UIView *container = [self edgeContainerView];
     LCOSEdgeWindow *window = [self edgeWindow];
+    LCOSNavigationMode mode = [self navigationMode];
     // 面是否工作与条是否显示是两件事：后台页面要工作（右滑回桌面），但条不显示。
     BOOL available = [self edgeSurfaceEnabled];
     // 模态页面（设置、弹窗）优先接收触摸，边缘层这时整体退出。
     BOOL modal = (self.overlayWindow.rootViewController.presentedViewController != nil);
+    if (!available || modal) LCOSEdgePendingFadeInHold = 0;
     if (!window || !available || modal) {
         window.hidden = YES;
         bar.alpha = 0;
+        [self logEdgeSurfaceStateWithMode:mode available:available modal:modal
+                                   hidden:YES barAlpha:0 scene:(window.windowScene != nil)];
         return;
     }
+    if (![self edgeBarVisible]) LCOSEdgePendingFadeInHold = 0;
     if (![self edgeBarVisible] && !self.edgeBarRetractPending) bar.alpha = 0;
     UIWindowScene *scene = [self edgeActiveScene];
     if (scene && window.windowScene != scene) {
@@ -334,8 +369,20 @@ static __weak LCOSShellController *LCOSEdgeGestureShell = nil;
     [root bringSubviewToFront:zone];
     if (moved) {
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"LCOS Edge: chrome ready mode=%ld strip=%@ level=%.0f",
-            (long)[self navigationMode], NSStringFromCGRect(strip), window.windowLevel]];
+            @"LCOS Edge: chrome ready mode=%ld strip=%@ level=%.0f t=%.3f",
+            (long)mode, NSStringFromCGRect(strip), window.windowLevel, CACurrentMediaTime()]];
+    }
+    [self logEdgeSurfaceStateWithMode:mode available:available modal:modal
+                               hidden:window.hidden barAlpha:bar.alpha
+                                scene:(window.windowScene != nil)];
+    // 上一次因窗口未上屏被推迟的淡入：这次确认条真的在屏上就补起，只补一次。
+    if (LCOSEdgePendingFadeInHold > 0 && [self edgeBarOnScreen]) {
+        NSTimeInterval hold = LCOSEdgePendingFadeInHold;
+        LCOSEdgePendingFadeInHold = 0;
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Edge: bar fade-in resumed (window on screen) hold=%.2f t=%.3f",
+            hold, CACurrentMediaTime()]];
+        [self fadeInEdgeBarThenHold:hold];
     }
 }
 
@@ -403,6 +450,7 @@ static __weak LCOSShellController *LCOSEdgeGestureShell = nil;
 // 1.5 秒后淡出。不是硬切 alpha。
 - (void)flashEdgeBar {
     if (![self edgeBarVisible]) return;
+    LCOSEdgePendingFadeInHold = 0;
     LCOSNavigationBar *bar = self.edgeBar;
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(fadeEdgeBar) object:nil];
     [bar.layer removeAllAnimations];
@@ -431,10 +479,47 @@ static __weak LCOSShellController *LCOSEdgeGestureShell = nil;
     [UIView animateWithDuration:0.3 animations:^{ self.edgeBar.alpha = kLCOSEdgeBarIdleAlpha; }];
 }
 
+// 条此刻是不是真的在屏幕上：模式可见、边缘窗口已显示并绑好场景、条在窗内。
+// 淡入只认这条判据：窗口还没呈现就起 0.18 秒动画，动画会在上屏之前跑完，
+// 上屏那一帧条直接是 0.85（冷启动"白条硬亮一下"）。
+- (BOOL)edgeBarOnScreen {
+    if (![self edgeBarVisible]) return NO;
+    LCOSEdgeWindow *window = [self edgeWindow];
+    if (!window || window.hidden || !window.windowScene) return NO;
+    LCOSNavigationBar *bar = self.edgeBar;
+    return bar != nil && !bar.hidden && bar.window == window;
+}
+
+- (NSString *)edgeProbeStateString {
+    LCOSEdgeWindow *window = [self edgeWindow];
+    LCOSNavigationBar *bar = self.edgeBar;
+    CALayer *presentation = (CALayer *)[bar.layer presentationLayer];
+    CGFloat presented = presentation ? presentation.opacity : -1.0;
+    return [NSString stringWithFormat:
+        @"edge.h=%d edge.scene=%d edge.bar=%d bar.a=%.2f bar.p=%.2f bar.on=%d",
+        window ? (window.hidden ? 1 : 0) : -1,
+        window && window.windowScene ? 1 : 0,
+        window ? 1 : 0,
+        bar ? bar.alpha : -1.0,
+        presented,
+        [self edgeBarOnScreen] ? 1 : 0];
+}
+
 // 打开应用 / 从卡片回应用：同一套淡入 → 停 hold 秒 → 淡出。
 - (void)fadeInEdgeBarThenHold:(NSTimeInterval)hold {
-    if (![self edgeBarVisible]) return;
+    if (![self edgeBarOnScreen]) {
+        // 窗口还没上屏：只记下 hold，等 refreshEdgeSurface 条件成立后再起动画，
+        // 不让 0.18 秒淡入在窗口呈现之前就跑完。
+        LCOSEdgePendingFadeInHold = hold;
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Edge: bar fade-in deferred (window not on screen) hold=%.2f t=%.3f",
+            hold, CACurrentMediaTime()]];
+        return;
+    }
+    LCOSEdgePendingFadeInHold = 0;
     LCOSNavigationBar *bar = self.edgeBar;
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Edge: bar fade-in start hold=%.2f t=%.3f", hold, CACurrentMediaTime()]];
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(fadeEdgeBar) object:nil];
     [bar.layer removeAllAnimations];
     bar.transform = CGAffineTransformIdentity;
@@ -444,6 +529,13 @@ static __weak LCOSShellController *LCOSEdgeGestureShell = nil;
                      animations:^{ bar.alpha = 0.85; }
                      completion:^(BOOL finished) {
         if (!finished) return;
+        // 动画期间窗口被撤下、条被摘掉：淡入不算数，也不再挂 1.5 秒后的淡出。
+        if (![self edgeBarOnScreen]) {
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"LCOS Edge: bar fade-in abandoned (window off screen) t=%.3f", CACurrentMediaTime()]];
+            return;
+        }
+        // hold 从真正开始淡入（上屏之后）算起。
         [self performSelector:@selector(fadeEdgeBar) withObject:nil afterDelay:MAX(0.3, hold)];
     }];
 }
