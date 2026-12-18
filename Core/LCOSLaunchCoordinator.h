@@ -25,7 +25,7 @@ NS_ASSUME_NONNULL_BEGIN
 /// 全屏；卡内只有一层底（v1.0.183 起不放图标），冷启动是纯黑底 + 启动图。
 /// 冷启动 opaqueBase=YES（黑卡，有启动图就换成启动图），热启动 opaqueBase=NO
 ///（透明底，底下是活画面）。
-/// 宿主窗口建好后由 shell 用 -takeLaunchCurtainWithElapsed: 接管。
+/// 宿主窗口建好后由 shell 用 -takeLaunchCurtainWithElapsed: 接管（只接时间）。
 + (void)prepareLaunchCurtainForModel:(LCOSAppModel *)model
                           iconFrame:(CGRect)iconFrame
                          opaqueBase:(BOOL)opaqueBase;
@@ -36,8 +36,11 @@ NS_ASSUME_NONNULL_BEGIN
 /// 正常路径由 -kickoffLaunchVisuals 在点击那一帧发出；没建出卡（例如第一次
 /// 启动、还没有容器 UUID）时由 shell 在起播前补发。
 + (void)beginDesktopHandoffVisuals;
-/// 接管：撤掉独立动画，返回卡 + 从点击起播到现在的秒数。只接时间轴、不重播。
-/// 没有卡时返回 nil、秒数 0。
+/// 接管：返回卡 + 从点击起播到现在的时间轴时间（已扣 FirstFrameDelay）。
+/// 只交时间，**不撤关键帧、不写几何**：卡还在 CA 上按同一条轴走着，撤销与第一次写
+/// 模型由 shell 在第一帧里用 -[LCOSLaunchCurtain handOverFromAnimationWithScale:center:]
+/// 原子完成；绝对锚由 shell 读卡自己的 animationBeginTime。
+/// 没有卡时返回 nil、时间 0。
 + (nullable LCOSLaunchCurtain *)takeLaunchCurtainWithElapsed:(nullable CFTimeInterval *)outElapsed;
 /// 立刻撤掉（启动失败、被新一次启动顶掉、超时）。
 + (void)cancelLaunchCurtain;
