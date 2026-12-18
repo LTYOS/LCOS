@@ -585,7 +585,16 @@ static const NSInteger kLCOSCurtainSteps = 30;   // 11ms 一个采样，比 120H
             UIImage *rendered = [model launchImage];
             LCOSLaunchCurtain *live = weakCurtain;
             if (!live) return;
-            if (rendered) [live setBaseImage:rendered];
+            // 判据：卡底到底是启动图还是黑卡——起播时打的是 black，这里补上结果。
+            if (rendered) {
+                [live setBaseImage:rendered];
+                [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                    @"LCOS Launch: card base image set %.0fx%.0f (rendered after tap)",
+                    rendered.size.width, rendered.size.height]];
+            } else {
+                [[LCOSLogManager sharedManager] forceLog:
+                    @"LCOS Launch: card base image absent (card stays black)"];
+            }
         });
     }
     // 1.6 秒还没被 shell 接管（宿主始终没建出窗口）：自己撤掉，把桌面还回去。
@@ -658,17 +667,16 @@ static const NSInteger kLCOSCurtainSteps = 30;   // 11ms 一个采样，比 120H
         LCOSDesktopPageScale, LCOSLaunchTimelineTotalDuration]];
 }
 
-// 把卡交给壳。位置只按**起播时刻到现在**算：CA 关键帧用的就是同一组
-// LCOSLaunchTimelineScaleForElapsed / ProgressForElapsed（图标大小 → 最小卡片 → 全屏），
-// 读回来的呈现值和算出来的值本来就该一样；而呈现层在"这一帧还没提交过"时
-// （热启动接管得比宿主首次提交还早）会报模型层终态（progress≈1）。
-// v1.0.174–178 用的是"presented 判据 + 摆回图标位重播"，那两条都是第二套时间轴：
-// 冷启动的卡先露一帧、再被硬拉回起点重播，真机上就是"变形图标直接闪现"。
-// v1.0.185 起把**起播到现在的时间**一起交出去：壳的显示链接按同一个时钟走，
-// 热启动才不会从自己的第一帧重新播一遍 0.34 秒（真机上"热启动很慢才全屏"）。
-// v1.0.186 起交出去的是**时间轴时间**（已扣掉 FirstFrameDelay）：卡的关键帧也是
-// 晚 0.05 秒才起跑，壳拿这个值接着走，两边才是同一格。接管早于 0.05 秒时是 0，
-// 也就是"卡还定在图标位没动"，壳从同一帧开始。
+// 把卡交给壳。这里只交**时间**：起播到现在交了多少（时间轴时间），绝对锚由壳直接读
+// 卡自己的 -animationBeginTime——两边于是有同一个 0 点。
+// 这里**不写几何、也不撤关键帧**：卡还在 CA 上按同一条轴走着，交接时就撤帧等于把它
+// 冻在交接值上等壳的第一帧。冷启动的第一帧被宿主建窗占住，差 60–70ms 是常态；
+// 壳再按自己的第一帧反推基准，模型就整体落后这段差，撤帧那一帧屏幕上就是
+// "卡片已经放大到全屏又缩回去"。撤帧 + 写同一格模型必须由壳在第一帧原子完成
+//（-[LCOSLaunchCurtain handOverFromAnimationWithScale:center:]）。
+// 历史：v1.0.174–178 用 presented 判据 + 摆回图标位重播（第二套时间轴，变形图标闪现）；
+// v1.0.184 从壳的第一帧重播 0.34 秒（热启动比冷启动慢一整段）；
+// v1.0.185–188 交出"起播到现在"，壳却拿第一帧当基准反推（冷启动落地回退 66ms）。
 + (nullable LCOSLaunchCurtain *)takeLaunchCurtainWithElapsed:(nullable CFTimeInterval *)outElapsed {
     LCOSLaunchCurtainDriver *driver = [LCOSLaunchCurtainDriver sharedDriver];
     LCOSLaunchCurtain *curtain = driver.curtain;
@@ -681,20 +689,13 @@ static const NSInteger kLCOSCurtainSteps = 30;   // 11ms 一个采样，比 120H
     // 时间轴时间 = 起播到现在 − FirstFrameDelay：卡的关键帧也要等这 0.05 秒才动，
     // 中间那一段它一直顶着第 0 帧（图标大小、alpha 0）。
     CFTimeInterval elapsed = MAX(0.0, sinceStart - LCOSLaunchTimelineFirstFrameDelay);
-    // 几何只按时间算（图标大小 → 最小卡片 → 全屏），和卡自己的关键帧同一组函数。
-    CGFloat progress = LCOSLaunchTimelineProgressForElapsed(elapsed, driver.fromScale);
-    CGFloat scale = LCOSLaunchTimelineScaleForElapsed(elapsed, driver.fromScale);
-    CGPoint center = CGPointMake(driver.fromCenter.x + (driver.toCenter.x - driver.fromCenter.x) * progress,
-                                 driver.fromCenter.y + (driver.toCenter.y - driver.fromCenter.y) * progress);
-    // 先撤 CA 关键帧（不然它会盖住壳的逐帧写入），再把算出来的这一帧写回去。
-    [curtain stopScaleAnimation];
-    [curtain applyScale:scale center:center];
+    // 卡从此刻起归壳：驱动器只留着起播时间，不再有第二个人碰它。
     curtain.alpha = 1.0;
     [driver stop];
     if (outElapsed) *outElapsed = elapsed;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launch: curtain adopted started=%d elapsed=%.0fms(tap=%0.0fms) scale=%.3f progress=%.3f",
-        started ? 1 : 0, elapsed * 1000.0, sinceStart * 1000.0, scale, progress]];
+        @"LCOS Launch: curtain adopted started=%d elapsed=%.0fms sinceStart=%.0fms anchor=%.3f",
+        started ? 1 : 0, elapsed * 1000.0, sinceStart * 1000.0, curtain.animationBeginTime]];
     return curtain;
 }
 
