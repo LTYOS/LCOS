@@ -1059,7 +1059,7 @@
     NSUInteger generation = self.appearanceProbeGeneration;
     __weak typeof(self) weakSelf = self;
     CFRunLoopObserverRef observer = CFRunLoopObserverCreateWithHandler(kCFAllocatorDefault,
-        kCFRunLoopBeforeWaiting | kCFRunLoopBeforeExit, YES, 0,
+        kCFRunLoopBeforeWaiting | kCFRunLoopExit, YES, 0,
         ^(__unused CFRunLoopObserverRef observed, __unused CFRunLoopActivity activity) {
             [weakSelf sampleAppearanceFinishProbe];
         });
