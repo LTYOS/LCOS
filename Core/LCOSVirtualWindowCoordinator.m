@@ -636,9 +636,9 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
     }
     [self installSceneSafeAreaHooksIfPossible];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Window: appearance scene settings settled frame=%@ insets=%@ lock=%d",
+        @"LCOS Window: appearance scene settings settled frame=%@ insets=%@ lock=%d t=%.3f",
         NSStringFromCGRect(frame), NSStringFromUIEdgeInsets(insets),
-        [self isGeometryLockedForController:controller] ? 1 : 0]];
+        [self isGeometryLockedForController:controller] ? 1 : 0, CACurrentMediaTime()]];
 }
 
 #pragma mark - Geometry lock
@@ -1145,8 +1145,8 @@ static void LCOSAppSceneUpdateSettings(id self, SEL _cmd, id block) {
         if (now - coordinator.lastGeometryCorrectionLog > 2.0) {
             coordinator.lastGeometryCorrectionLog = now;
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                @"LCOS Window: geometry merged into host scene update frame=%@ insets=%@",
-                NSStringFromCGRect(lockedFrame), NSStringFromUIEdgeInsets(lockedInsets)]];
+                @"LCOS Window: geometry merged into host scene update frame=%@ insets=%@ t=%.3f",
+                NSStringFromCGRect(lockedFrame), NSStringFromUIEdgeInsets(lockedInsets), now]];
         }
         return;
     }
@@ -1330,8 +1330,9 @@ static void LCOSFBSceneUpdate(id self, SEL _cmd, id block) {
             BOOL wasSuppressed = strongSelf.chromeSuppressed;
             [strongSelf setHostChromeSuppressed:YES controller:strongController];
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                @"LCOS Window: chrome re-asserted after %.2fs dockVisible=%d changed=%d",
-                0.35, strongSelf.isHostDockVisible ? 1 : 0, wasSuppressed ? 0 : 1]];
+                @"LCOS Window: chrome re-asserted after %.2fs dockVisible=%d changed=%d t=%.3f",
+                0.35, strongSelf.isHostDockVisible ? 1 : 0, wasSuppressed ? 0 : 1,
+                CACurrentMediaTime()]];
         });
         __weak LCOSVirtualWindowCoordinator *weakSelf = self;
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -1340,7 +1341,8 @@ static void LCOSFBSceneUpdate(id self, SEL _cmd, id block) {
             BOOL applied = [coordinator applyStructuralFullscreenToWindow:controller allowLayout:NO];
             BOOL settled = [coordinator isFullscreenSettledForView:view];
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                @"LCOS Window: fullscreen re-asserted settled=%d applied=%d", settled, applied]];
+                @"LCOS Window: fullscreen re-asserted settled=%d applied=%d t=%.3f",
+                settled, applied, CACurrentMediaTime()]];
         });
         return YES;
     } @catch (NSException *exception) {

@@ -7,6 +7,7 @@
 #import "LCOSAppModel.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
+#import <QuartzCore/QuartzCore.h>
 
 
 static void (*orig_addRunningApp)(id, SEL, NSString *, NSString *, UIView *);
@@ -413,8 +414,9 @@ static void LCOSPresenterReady(id self, SEL _cmd) {
         }
         LCOSSwitcherAppIndex = built;
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"LCOS Switcher: app index built count=%lu cost=%.0fms",
-            (unsigned long)built.count, (CFAbsoluteTimeGetCurrent() - started) * 1000.0]];
+            @"LCOS Switcher: app index built count=%lu cost=%.0fms t=%.3f",
+            (unsigned long)built.count, (CFAbsoluteTimeGetCurrent() - started) * 1000.0,
+            CACurrentMediaTime()]];
     }
 }
 

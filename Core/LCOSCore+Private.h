@@ -45,9 +45,13 @@ FOUNDATION_EXPORT void LCOSBootStepFinish(void);
 - (BOOL)edgeBarVisible;
 - (CGRect)edgeStripRectInWindow:(UIWindow *)window;
 - (void)refreshEdgeSurface;
+/// 条此刻是否真的在屏幕上：模式可见、边缘窗口已显示并绑好场景、条在窗内。
+- (BOOL)edgeBarOnScreen;
+/// 探针用：边缘窗口与条的一行当前值（模型与 presentation）。
+- (NSString *)edgeProbeStateString;
 - (void)flashEdgeBar;
 - (void)fadeEdgeBar;
-/// 打开应用 / 从卡片回应用：条淡入，停 hold 秒后淡出。
+/// 打开应用 / 从卡片回应用：条淡入，停 hold 秒后淡出。窗口没上屏不起动画。
 - (void)fadeInEdgeBarThenHold:(NSTimeInterval)hold;
 /// 后台进场期间为 YES：条要跟到卡片位再淡出，边缘刷新别提前把它按成 0。
 @property (nonatomic, assign) BOOL edgeBarRetractPending;

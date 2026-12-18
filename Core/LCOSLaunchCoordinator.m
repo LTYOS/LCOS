@@ -632,11 +632,11 @@ static const NSInteger kLCOSCurtainSteps = 30;   // 11ms 一个采样，比 120H
     [self beginDesktopHandoffVisuals];
     LCOSLaunchStepClear();
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launch: curtain up base=%@ start=%.3f/%.2f min=%.2f total=%.2fs fill=%.0fms",
+        @"LCOS Launch: curtain up base=%@ start=%.3f/%.2f min=%.2f total=%.2fs fill=%.0fms t=%.3f",
         curtain.opaqueBase ? @"opaque" : @"live",
         driver.fromScale, LCOSLaunchTimelineStartAlpha,
         LCOSLaunchTimelineMinCardScale, LCOSLaunchTimelineTotalDuration,
-        LCOSLaunchTimelineFirstFrameDelay * 1000.0]];
+        LCOSLaunchTimelineFirstFrameDelay * 1000.0, CACurrentMediaTime()]];
     // 把这一帧真正提交给渲染服务器。
     // 点击之后同一个 runloop 里紧接着就是 `[appModel launch]`，它会同步建窗口并占住
     // 主线程 143–167ms；不在这里 flush，卡片的第一个可见帧就会是 93–97%
@@ -645,8 +645,8 @@ static const NSInteger kLCOSCurtainSteps = 30;   // 11ms 一个采样，比 120H
     // 自己往前走，被占住的只是主线程。
     [CATransaction flush];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launch: card committed at +%.0fms",
-        (CACurrentMediaTime() - kickoff) * 1000.0]];
+        @"LCOS Launch: card committed at +%.0fms t=%.3f",
+        (CACurrentMediaTime() - kickoff) * 1000.0, CACurrentMediaTime()]];
     return YES;
 }
 
@@ -663,8 +663,8 @@ static const NSInteger kLCOSCurtainSteps = 30;   // 11ms 一个采样，比 120H
     [[LCOSCore sharedInstance] setDesktopPageScale:LCOSDesktopPageScale animated:YES duration:LCOSLaunchTimelineTotalDuration];
     [[LCOSCore sharedInstance] setDesktopBackdropBlurProgress:1.0 animated:YES duration:LCOSLaunchTimelineTotalDuration];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launch: desktop handoff scale=%.2f blur=1 duration=%.2fs",
-        LCOSDesktopPageScale, LCOSLaunchTimelineTotalDuration]];
+        @"LCOS Launch: desktop handoff scale=%.2f blur=1 duration=%.2fs t=%.3f",
+        LCOSDesktopPageScale, LCOSLaunchTimelineTotalDuration, CACurrentMediaTime()]];
 }
 
 // 把卡交给壳。这里只交**时间**：起播到现在交了多少（时间轴时间），绝对锚由壳直接读
@@ -694,8 +694,9 @@ static const NSInteger kLCOSCurtainSteps = 30;   // 11ms 一个采样，比 120H
     [driver stop];
     if (outElapsed) *outElapsed = elapsed;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launch: curtain adopted started=%d elapsed=%.0fms sinceStart=%.0fms anchor=%.3f",
-        started ? 1 : 0, elapsed * 1000.0, sinceStart * 1000.0, curtain.animationBeginTime]];
+        @"LCOS Launch: curtain adopted started=%d elapsed=%.0fms sinceStart=%.0fms anchor=%.3f t=%.3f",
+        started ? 1 : 0, elapsed * 1000.0, sinceStart * 1000.0, curtain.animationBeginTime,
+        CACurrentMediaTime()]];
     return curtain;
 }
 

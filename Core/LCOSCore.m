@@ -14,6 +14,7 @@
 #import "LCOSUpdateManager.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
+#import <QuartzCore/QuartzCore.h>
 
 static LCOSCore *_sharedInstance = nil;
 
@@ -189,7 +190,7 @@ static BOOL LCOSEarlyHostWindowRetryScheduled = NO;
 + (void)load {
     // LCSharedUtils' host markers are not guaranteed to be initialized when
     // a tweak's +load runs. Defer the host/guest decision to UI initialization.
-    [[LCOSLogManager sharedManager] forceLog:@"LCOS load: +load invoked"];
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS load: +load invoked t=%.3f", CACurrentMediaTime()]];
     static dispatch_once_t initializationToken;
     dispatch_once(&initializationToken, ^{
         // Swizzle makeKeyAndVisible to cover the native window before it renders.
@@ -222,7 +223,7 @@ static BOOL LCOSEarlyHostWindowRetryScheduled = NO;
 - (instancetype)init {
     self = [super init];
     if (self) {
-        [[LCOSLogManager sharedManager] forceLog:@"LCOSCore: init"];
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOSCore: init t=%.3f", CACurrentMediaTime()]];
     }
     return self;
 }
@@ -370,7 +371,7 @@ void LCOSBootStepFinish(void) {
             // process, whose task registry actually holds the task. Building a
             // second, empty interaction layer here would swallow those gestures.
             if (!LCOSHasStandardGuestSession()) {
-                [[LCOSLogManager sharedManager] forceLog:@"LCOSCore: virtual-window guest dormant; host owns navigation"];
+                [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOSCore: virtual-window guest dormant; host owns navigation t=%.3f", CACurrentMediaTime()]];
                 // 宿主出场缩放要知道"这个应用的第一帧什么时候上屏"，只有客进程自己知道。
                 LCOSGuestInstallFirstFrameReporter();
                 // 出场圆角也只能由客进程裁：宿主遮罩裁不到跨进程画面。
@@ -388,7 +389,7 @@ void LCOSBootStepFinish(void) {
         return;
         }
     }
-    [[LCOSLogManager sharedManager] forceLog:@"LCOSCore: initialize START"];
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOSCore: initialize START t=%.3f", CACurrentMediaTime()]];
     if (!self.isGuestNavigation) {
         if (LCOSBootInert) return;
         if (!LCOSBootRegistered) {
@@ -478,7 +479,7 @@ void LCOSBootStepFinish(void) {
         }
     }
     
-    [[LCOSLogManager sharedManager] forceLog:@"LCOSCore: initialize COMPLETE"];
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOSCore: initialize COMPLETE t=%.3f", CACurrentMediaTime()]];
     if (!self.isGuestNavigation) {
         LCOSBootStepMark(3);
         // 3 秒后才算"真的起来了"：崩溃都发生在最初那一两秒里（v1.0.177 是建网格时）。
