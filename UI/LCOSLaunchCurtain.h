@@ -38,6 +38,11 @@ NS_ASSUME_NONNULL_BEGIN
 
 @property (nonatomic, readonly) BOOL opaqueBase;
 
+/// 起播那条 CA 时间轴的 0 点（= 提交时刻 + FirstFrameDelay）。壳的显示链接拿它当
+/// **绝对基准**：第一帧比交接晚多少，算出来都是同一条轴上的同一格。
+/// 没起播（安全模式 / 直接接管）时为 0，调用方只能从自己的第一帧起算。
+@property (nonatomic, readonly) CFTimeInterval animationBeginTime;
+
 /// 点击起播的第一步：卡底模型层先归零（起播关键帧从 alpha 0 起跑）。
 /// 必须在卡上屏之前调用（和建卡同一个 runloop），屏幕上不会看到任何中间态。
 - (void)prepareForTapReveal;
@@ -57,8 +62,11 @@ NS_ASSUME_NONNULL_BEGIN
                              duration:(CFTimeInterval)duration
                                 steps:(NSInteger)steps;
 
-/// 撤掉 CA 关键帧，只留模型层当前值。逐帧接管前必须调，否则动画会盖住显示链接。
-- (void)stopScaleAnimation;
+/// 交接（壳的第一帧）：同一事务里撤掉 CA 关键帧、把模型层写成这一帧的几何，然后立刻
+/// 提交——撤帧与写值一起上屏，中间不插一帧。返回撤帧前 CA 呈现的缩放，调用方拿它和
+/// 写入值比对（同一条时间轴上两者应该完全相等）。
+/// 交接时**不要**先撤帧再等下一帧写值：中间那一帧就是"卡片放大到全屏又缩回去"。
+- (CGFloat)handOverFromAnimationWithScale:(CGFloat)scale center:(CGPoint)center;
 
 /// 逐帧接管：写缩放与中心。卡里只有一层底，跟着整张卡一起缩放，不用单独写。
 - (void)applyScale:(CGFloat)scale center:(CGPoint)center;
