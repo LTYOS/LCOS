@@ -14,12 +14,42 @@
 #import "LCOSCore+Private.h"
 #import "LCOSLauncherView.h"
 #import "LCOSLaunchCurtain.h"
+#import "LCOSLaunchCoverWindow.h"
 #import "LCOSLaunchTimeline.h"
 #import <QuartzCore/QuartzCore.h>
 #import <objc/message.h>
 
 
 #import "LCOSShellController+Private.h"
+
+// 冷启动卡挂在独立覆盖层窗口，任务还在宿主窗口：两个窗口坐标必须经窗口基准
+// （屏幕坐标）换算，不能直接拿跨窗的 UIView 转换当同一坐标系用。
+static CGPoint LCOSConvertPointBetweenViews(UIView *fromView, CGPoint point, UIView *toView) {
+    if (!fromView || !toView) return point;
+    UIWindow *fromWindow = fromView.window;
+    UIWindow *toWindow = toView.window;
+    if (!fromWindow || !toWindow || fromWindow == toWindow) {
+        return [fromView convertPoint:point toView:toView];
+    }
+    CGPoint inFromWindow = [fromView convertPoint:point toView:fromWindow];
+    CGPoint onScreen = [fromWindow convertPoint:inFromWindow toWindow:nil];
+    CGPoint inToWindow = [toWindow convertPoint:onScreen fromWindow:nil];
+    return [toView convertPoint:inToWindow fromView:toWindow];
+}
+
+static CGRect LCOSConvertRectBetweenViews(UIView *fromView, CGRect rect, UIView *toView) {
+    if (!fromView || !toView) return rect;
+    UIWindow *fromWindow = fromView.window;
+    UIWindow *toWindow = toView.window;
+    if (!fromWindow || !toWindow || fromWindow == toWindow) {
+        return [fromView convertRect:rect toView:toView];
+    }
+    CGPoint origin = LCOSConvertPointBetweenViews(fromView, rect.origin, toView);
+    CGPoint opposite = LCOSConvertPointBetweenViews(fromView,
+        CGPointMake(CGRectGetMaxX(rect), CGRectGetMaxY(rect)), toView);
+    return CGRectMake(MIN(origin.x, opposite.x), MIN(origin.y, opposite.y),
+                      fabs(opposite.x - origin.x), fabs(opposite.y - origin.y));
+}
 
 @implementation LCOSShellController
 
@@ -29,6 +59,8 @@
         _fromLCOS = fromLCOS;
         _overlay = overlay;
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(hostTaskDidExit:) name:@"LCOSTaskDidExitNotification" object:nil];
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(applicationDidEnterBackground:)
+                                                   name:UIApplicationDidEnterBackgroundNotification object:nil];
         [self setupNavigation];
     }
     return self;
@@ -41,6 +73,13 @@
 - (void)dealloc {
     [self stopAppearanceFinishProbe];
     [NSNotificationCenter.defaultCenter removeObserver:self];
+}
+
+- (void)applicationDidEnterBackground:(NSNotification *)notification {
+    // 切后台时开场覆盖层不能留在窗口里等回来再补一帧：整层直接收掉。
+    [self removeAppearanceCurtain];
+    [LCOSLaunchCoordinator cancelLaunchCurtain];
+    [LCOSLaunchCoverWindow destroyCover];
 }
 
 - (void)hostTaskDidExit:(NSNotification *)notification {
@@ -308,7 +347,7 @@
         }
         [self beginAppearancePresentationForTask:task contentReady:YES];
         if (deferred) {
-            // 冷启动：卡里是黑底或应用启动图，等客进程首帧到了再换画面（2 秒兜底）。
+            // 冷启动：卡里是黑底或应用启动图，等宿主双戳与几何都落定再换画面。
             [self awaitAppearanceContentForTask:task];
         }
     } else {
@@ -481,33 +520,46 @@
 - (void)attachAppearanceCurtainForTask:(UIView *)task model:(LCOSAppModel *)model {
     [self removeAppearanceCurtain];
     if (!task || !task.superview) return;
-    UIWindow *overlay = self.overlay;
-    if (!overlay) return;
-    // v1.0.191：冷/热卡同一层——优先宿主主窗口 root 最上层，开关关闭时退回 overlay root。
-    UIView *container = [LCOSLaunchCurtain preferredContainerForOverlay:overlay];
-    if (!container) return;
+    // 兜底卡只能挂在独立的开场覆盖层里；覆盖层不可用就不建卡，不把它塞回宿主 root。
+    LCOSLaunchCoverWindow *cover = [LCOSLaunchCoverWindow coverForLaunchWithLauncher:
+        [LCOSCore sharedInstance].launcherView];
+    if (!cover) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"%@: appearance curtain fallback skipped (cover unavailable)", self.name]];
+        return;
+    }
+    UIView *container = cover.rootViewController.view;
+    if (!container) {
+        [cover destroyCover];
+        return;
+    }
     CGRect hostRect = container.bounds;
-    if (hostRect.size.width < 1 || hostRect.size.height < 1) return;
+    if (hostRect.size.width < 1 || hostRect.size.height < 1) {
+        [cover destroyCover];
+        return;
+    }
     UIImage *base = [model cachedLaunchImage];
     LCOSLaunchCurtain *curtain = [LCOSLaunchCurtain curtainWithBaseImage:base
                                                               opaqueBase:YES];
-    [curtain mountInContainer:container];
+    curtain.frame = hostRect;
     [curtain layoutIfNeeded];
     self.appearanceCurtainView = curtain;
     self.appearanceCurtainTask = task;
     self.appearanceCurtainShownAt = CACurrentMediaTime();
     self.appearanceCurtainRevealed = NO;
+    [cover attachCurtain:curtain];
+    [cover startHandoffVisualsIfNeeded];
     // 卡和任务在同一帧摆同一个 scale / center，第一帧就重合。
     [curtain applyScale:MAX(0.02, task.transform.a)
-                 center:[task.superview convertPoint:task.center toView:container]];
+                 center:LCOSConvertPointBetweenViews(task.superview, task.center, container)];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"%@: appearance curtain fallback base=%d container=%@ t=%.3f", self.name, base ? 1 : 0,
-        NSStringFromClass(container.class), CACurrentMediaTime()]];
+        @"%@: appearance curtain fallback base=%d container=cover t=%.3f", self.name, base ? 1 : 0,
+        CACurrentMediaTime()]];
 }
 
-// 接管点击那一刻起播的卡。v1.0.191 起卡挂在宿主主窗口 root（与任务/桌面同窗），
-// 不再搬进任务父视图（任务父视图可能带 transform，坐标会错一帧）。若宿主窗口重建或
-// 点击卡还在旧容器里，这里按首选容器补挂一次，再以卡当前父视图做坐标换算。
+// 接管点击那一刻起播的卡。冷启动卡挂在独立开场覆盖层；热启动卡仍挂宿主主窗口 root。
+// 冷启动卡绝不搬回宿主（任务父视图可能带 transform，坐标会错一帧）；热启动若宿主窗口
+// 重建或点击卡还在旧容器里，这里按首选容器补挂一次，再以卡当前父视图做坐标换算。
 - (void)adoptAppearanceCurtain:(LCOSLaunchCurtain *)curtain
                        forTask:(UIView *)task {
     [self removeAppearanceCurtain];
@@ -516,17 +568,19 @@
     self.appearanceCurtainTask = task;
     self.appearanceCurtainShownAt = CACurrentMediaTime();
     self.appearanceCurtainRevealed = NO;
-    UIView *preferred = [LCOSLaunchCurtain preferredContainerForOverlay:self.overlay];
     UIView *cardHost = curtain.superview;
-    if (!cardHost || (preferred && cardHost != preferred)) {
-        [curtain mountInContainer:preferred];
-        cardHost = curtain.superview;
+    if (![LCOSLaunchCoverWindow coverContainingCurtain:curtain]) {
+        UIView *preferred = [LCOSLaunchCurtain preferredContainerForOverlay:self.overlay];
+        if (!cardHost || (preferred && cardHost != preferred)) {
+            [curtain mountInContainer:preferred];
+            cardHost = curtain.superview;
+        }
     }
     if (!cardHost) return;
     // 接管这一刻直接抄任务眼前的缩放与中心：同一帧就和应用画面严丝合缝，
     // 等下一帧显示链接再算的话，中间会有一帧错位。
     [curtain applyScale:MAX(0.02, task.transform.a)
-                 center:[task.superview convertPoint:task.center toView:cardHost]];
+                 center:LCOSConvertPointBetweenViews(task.superview, task.center, cardHost)];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"%@: appearance curtain adopted base=%d elapsed=%.0fms scale=%.3f container=%@ t=%.3f anchor=%.3f",
         self.name, curtain.opaqueBase ? 1 : 0, self.appearanceTapElapsed * 1000.0,
@@ -540,16 +594,14 @@
     LCOSLaunchCurtain *curtain = self.appearanceCurtainView;
     if (!curtain) return;
     if (self.appearanceCurtainRevealed) return;
-    // 换画面早于 90%，卡还差最后几帧没落地，屏幕四周露出来的就是应用自己的画面
-    // （183 真机的"卡片全屏后最上面边缘一条缝"）；晚于 90% 又变成"卡都全屏了，
-    // 画面才换"（185 真机）。v1.0.186 取 90%：这一档离全屏只差 4%，缝已经看不见，
-    // 而画面上屏还赶得上这段缩放的尾巴。到了这一档由 -appearanceTick: 当场换，
-    // 不再干等 0.34 秒收尾。
-    if (self.appearanceLink && self.appearanceLastEased < 0.90) {
+    // 换画面必须等出场缩放的真实呈现值到 94%（或已等满 2.5 秒兜底）：早于这一档
+    // 屏幕四周露出来的就是应用自己的画面（"卡片全屏后最上面边缘一条缝"）；晚于这一档
+    // 又变成"卡都全屏了，画面才换"。到档由 -appearanceTick: 当场换。
+    if (self.appearanceLink && ![self appearanceMorphSettledForTask:task]) {
         if (!self.appearancePendingReveal) {
             self.appearancePendingReveal = YES;
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                @"%@: appearance reveal deferred to 90%% (e=%.3f)", self.name, self.appearanceLastEased]];
+                @"%@: appearance reveal deferred to 94%% (e=%.3f)", self.name, self.appearanceLastEased]];
         }
         return;
     }
@@ -591,7 +643,7 @@
     // 淡出之前先把卡按任务眼前的几何摆一次，并留一条判据：逐帧抄的 scale/center
     // 只要差 0.001（956pt 高就是 0.6pt，3x 屏上一像素），淡出那一帧四周
     // 露出来的就是应用画面。
-    CGRect taskRect = task ? [task.superview convertRect:task.bounds toView:curtain.superview] : CGRectZero;
+    CGRect taskRect = task ? LCOSConvertRectBetweenViews(task.superview, task.bounds, curtain.superview) : CGRectZero;
     CGFloat taskScale = (task && task.bounds.size.width > 1.0)
         ? taskRect.size.width / task.bounds.size.width : 0.0;
     CGPoint taskCenter = CGPointMake(CGRectGetMidX(taskRect), CGRectGetMidY(taskRect));
@@ -615,11 +667,12 @@
         shown > 0 ? (now - shown) * 1000.0 : -1.0, self.appearanceLastEased,
         stamp > 0 ? (now - stamp) * 1000.0 : -1.0, now]];
     __weak typeof(self) weakSelf = self;
-    // 换画面淡出 0.12 秒 + easeIn（v1.0.185 是 0.05 线性）：0.05 秒在真机上就是硬切，
-    // 卡上那张启动图和应用的活画面之间没有过渡，冷启动看着"闪一下"；
-    // 线性起手就是全速，也和缩放收尾的减速对不上。
+    // 换画面淡出 0.12 秒 + easeIn：0.05 秒在真机上就是硬切，卡上那张启动图和应用的
+    // 活画面之间没有过渡，冷启动看着"闪一下"；线性起手也和缩放收尾的减速对不上。
+    LCOSLaunchCoverWindow *cover = [LCOSLaunchCoverWindow coverContainingCurtain:curtain];
+    UIView *fadeView = cover ?: curtain;
     [UIView animateWithDuration:0.12 delay:0 options:UIViewAnimationOptionCurveEaseIn
-                     animations:^{ curtain.alpha = 0.0; }
+                     animations:^{ fadeView.alpha = 0.0; }
                      completion:^(BOOL finished) {
         LCOSShellController *strongSelf = weakSelf;
         // 淡出期间显示链接还在抄几何（两张画面必须同步移动），这里才真正放手。
@@ -630,6 +683,7 @@
             [strongSelf stopAppearanceFinishProbe];
         }
         [curtain removeFromSuperview];
+        [LCOSLaunchCoverWindow destroyCoverIfContainingCurtain:curtain];
     }];
 }
 
@@ -637,6 +691,9 @@
 - (void)removeAppearanceCurtain {
     self.appearancePendingReveal = NO;
     self.appearanceRevealGateUntil = 0;
+    self.appearanceFirstFrameWarned = NO;
+    self.appearanceAwaitStartedAt = 0;
+    self.appearanceLiveAlphaStartTime = 0;
     LCOSLaunchCurtain *curtain = self.appearanceCurtainView;
     self.appearanceCurtainView = nil;
     self.appearanceCurtainTask = nil;
@@ -644,23 +701,29 @@
     self.appearanceCurtainRevealed = NO;
     [self stopAppearanceFinishProbe];
     [curtain removeFromSuperview];
+    if (curtain) [LCOSLaunchCoverWindow destroyCoverIfContainingCurtain:curtain];
+}
+
+- (BOOL)appearanceMorphSettledForTask:(UIView *)task {
+    if (!task) return YES;
+    CALayer *presentation = task.layer.presentationLayer ?: task.layer;
+    CATransform3D transform = presentation.transform;
+    if (transform.m11 >= 0.94 && transform.m22 >= 0.94) return YES;
+    return self.appearanceStartTime > 0 && CACurrentMediaTime() - self.appearanceStartTime >= 2.5;
 }
 
 // 等客进程报到首帧。读到的时刻必须是这次启动前后写下的（3 秒内），
 // 否则说明是上一个应用留下的，当作没有。
-- (void)awaitAppearanceFirstFrameForTask:(UIView *)task {
-    if (!task || !task.superview) return;
-    [self pollAppearanceFirstFrameForTask:task
-                                 deadline:CACurrentMediaTime() + 0.60
-                                    polls:0];
-}
-
 // 占位卡这条路：起播已经发生，这里等的是"什么时候把真画面淡进来"。
-// 给 2 秒——客进程冷启动通常 0.5 秒出画面，超过 2 秒基本就是它自己起不来。
+// 宿主双戳齐全、安全区与任务几何都落定后才揭；2 秒无首帧只告警，5 秒完全无首帧
+// 兜底露画面，8 秒绝对清理（覆盖层绝不长期盖住应用）。
 - (void)awaitAppearanceContentForTask:(UIView *)task {
     if (!task || !task.superview) return;
+    CFTimeInterval now = CACurrentMediaTime();
+    self.appearanceAwaitStartedAt = now;
+    self.appearanceFirstFrameWarned = NO;
     [self pollAppearanceFirstFrameForTask:task
-                                 deadline:CACurrentMediaTime() + 2.00
+                                 deadline:now + 8.00
                                     polls:0];
 }
 
@@ -681,6 +744,14 @@
     // 只看"这段动画已经结束"就把轮询停掉，占位卡会永远盖在应用上。
     if (self.appearanceTask != task && !self.appearanceCurtainView) return;
     CFTimeInterval now = CACurrentMediaTime();
+    // 8 秒绝对清理：无论如何都不能让开场覆盖层继续盖着应用。
+    if (self.appearanceCurtainView && !self.appearanceCurtainRevealed && now >= deadline) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"%@: appearance timeout 8.0s absolute cleanup", self.name]];
+        if (task) task.alpha = 1.0;
+        [self removeAppearanceCurtain];
+        return;
+    }
     if (!task || !task.superview) {
         // 宿主偶尔会把任务摘下来再挂回去。占位卡还盖着的时候，不能因为这一下就
         // 停掉轮询——停了就等于把启动图永远留在屏上。
@@ -695,13 +766,14 @@
     }
     // 等待期间直读文件：缓存版有 50ms 命中窗口，等于每次冷启动白等最多 50ms。
     CFTimeInterval stamp = LCOSHostAppearanceFirstFrameStampFresh();
-    BOOL stampValid = (stamp > 0) && (now - stamp < 3.0);
-    // 戳到了还要再等两帧（33ms）才揭卡。v1.0.175 实测：客进程报戳时只画了 6–11 帧，
-    // 宿主 4–13ms 后就把卡淡掉，露出来的可能是它正在按新安全区重排的那一帧。
-    // v1.0.182：光等 33ms 不够——客进程第一帧常常就排在错的安全区上
-    //（日志里 {31,0,3} / {0,0,34}，0.05–0.20 秒才 drift 到 {62,0,34}）。
-    // 现在首帧戳同一行带着它那一帧的安全区，宿主再判一次"已经按全屏排好"；
-    // 旧格式没有安全区字段（-1）时退回原门禁，不会把卡拖到超时。
+    BOOL hasFirstFrame = stamp > 0;
+    BOOL stampValid = hasFirstFrame && (now - stamp < 3.0);
+    CFTimeInterval settledStamp = LCOSHostAppearanceContentSettledStampFresh();
+    BOOL settledValid = settledStamp > 0 && (now - settledStamp < 3.0) &&
+        (!hasFirstFrame || settledStamp >= stamp - 0.001);
+    // 戳到了还要再等两帧（33ms）才揭卡：客进程报戳时还在重排，露出来的可能是它
+    // 正在按新安全区重排的那一帧。v1.0.182 起还要等安全区一致；v1.0.193 起再等
+    // 客进程自己报"内容 settled"（首帧后又稳定画了 6–8 帧）。
     UIEdgeInsets guestInsets = LCOSHostAppearanceFirstFrameInsets();
     BOOL insetsKnown = guestInsets.top >= 0.0;
     UIEdgeInsets hostInsets = task.window ? task.window.safeAreaInsets : UIEdgeInsetsZero;
@@ -724,7 +796,27 @@
             self.name, applied ? 1 : 0, NSStringFromCGRect(task.frame), NSStringFromCGRect(task.bounds)]];
         geometrySettled = [self appearanceTaskGeometryIsFullscreen:task];
     }
-    BOOL ready = stampValid && (now - stamp >= 0.033) && insetsSettled && geometrySettled;
+    BOOL ready = stampValid && (now - stamp >= 0.033) && settledValid &&
+                 insetsSettled && geometrySettled;
+    // 2 秒没有首帧：只告警一次，继续等（不撤卡，避免露白纸）。
+    if (!hasFirstFrame && !self.appearanceFirstFrameWarned &&
+        self.appearanceAwaitStartedAt > 0 && now - self.appearanceAwaitStartedAt >= 2.0) {
+        self.appearanceFirstFrameWarned = YES;
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"%@: appearance warning 2.0s without guest first frame, continuing", self.name]];
+    }
+    // 5 秒完全无首帧：客进程可能已经卡死/被系统信号打断，兜底把画面露出来。
+    if (!hasFirstFrame && self.appearanceAwaitStartedAt > 0 &&
+        now - self.appearanceAwaitStartedAt >= 5.0) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"%@: appearance timeout 5.0s no guest frame", self.name]];
+        if (self.appearanceCurtainView) {
+            [self revealAppearanceContentForTask:task];
+        } else {
+            [self beginAppearancePresentationForTask:task contentReady:NO];
+        }
+        return;
+    }
     if (!ready && now < deadline) {
         __weak typeof(self) weakSelf = self;
         __weak UIView *weakTask = task;
@@ -735,20 +827,16 @@
         return;
     }
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"%@: appearance content %@ after %lu polls age=%.3fs insets=%@ settled=%d geometry=%d stampValid=%d",
+        @"%@: appearance content %@ after %lu polls age=%.3fs settledAge=%.3fs settledValid=%d insets=%@ settled=%d geometry=%d stampValid=%d",
         self.name,
-        ready ? @"ready (first-frame settled)" : (stampValid ? @"timeout (waiting settle)" : @"timeout (no first frame)"),
+        ready ? @"ready (frame+content settled)" : (stampValid ? @"timeout (waiting settle)" : @"timeout (no first frame)"),
         (unsigned long)polls, stamp > 0 ? (now - stamp) : -1.0,
+        settledStamp > 0 ? (now - settledStamp) : -1.0,
+        settledValid ? 1 : 0,
         insetsKnown ? NSStringFromUIEdgeInsets(guestInsets) : @"none",
         insetsSettled ? 1 : 0, geometrySettled ? 1 : 0, stampValid ? 1 : 0]];
     // 占位卡这条路：起播早就发生了，这里只决定"什么时候露真画面"。
     if (self.appearanceCurtainView) {
-        if (!ready) {
-            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                @"%@: appearance curtain timeout %.2fs (guest still blank)",
-                self.name,
-                self.appearanceCurtainShownAt > 0 ? CACurrentMediaTime() - self.appearanceCurtainShownAt : -1.0]];
-        }
         [self revealAppearanceContentForTask:task];
         return;
     }
@@ -859,6 +947,7 @@
             self.appearanceStartTime = now - MAX(0.0, self.appearanceTapElapsed);
         }
         self.appearanceLastTick = now;
+        self.appearanceLiveAlphaStartTime = now;
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
             @"%@: appearance first tick elapsed=%.0fms anchor=%d t=%.3f",
             self.name,
@@ -910,8 +999,8 @@
     CGFloat scale = self.appearanceFromScale + (1.0 - self.appearanceFromScale) * e;
     CGPoint center = CGPointMake(self.appearanceFromCenter.x + (self.appearanceToCenter.x - self.appearanceFromCenter.x) * e,
                                  self.appearanceFromCenter.y + (self.appearanceToCenter.y - self.appearanceFromCenter.y) * e);
-    // 卡跟着任务写同一组 scale / center（坐标换算到卡当前父视图，宿主 root 与 overlay
-    // 都可能是它的容器）。它和任务同窗还是跨窗都不影响这一格几何对齐。
+    // 卡跟着任务写同一组 scale / center（坐标换算到卡当前父视图：冷启动是独立覆盖层
+    // 窗口，热启动是宿主 root / overlay）。跨窗口时经屏幕坐标显式换算，几何仍对齐。
     LCOSLaunchCurtain *curtain = self.appearanceCurtainView;
     BOOL handedOverNow = NO;
     if (curtain && firstTick && self.appearanceHandoffPending) {
@@ -921,7 +1010,7 @@
         UIView *cardHost = curtain.superview ?: self.overlay;
         if (cardHost) {
             self.appearanceHandoffPending = NO;
-            CGPoint cardCenter = [task.superview convertPoint:center toView:cardHost];
+            CGPoint cardCenter = LCOSConvertPointBetweenViews(task.superview, center, cardHost);
             CGFloat presentedScale = [curtain handOverFromAnimationWithScale:scale center:cardCenter];
             CGPoint presentedCenter = curtain.handedOverCenter;
             CGFloat modelScale = scale;
@@ -947,7 +1036,7 @@
                 self.appearanceStartTime = now - presentedElapsed;
                 self.appearanceElapsed = presentedElapsed;
                 rebased = YES;
-                CGPoint presentedTaskCenter = [cardHost convertPoint:presentedCenter toView:task.superview];
+                CGPoint presentedTaskCenter = LCOSConvertPointBetweenViews(cardHost, presentedCenter, task.superview);
                 if (e >= 0.999) {
                     scale = 1.0;
                     center = self.appearanceToCenter;
@@ -981,12 +1070,11 @@
     task.center = center;
     if (curtain && !handedOverNow) {
         UIView *cardHost = curtain.superview ?: self.overlay;
-        CGPoint cardCenter = [task.superview convertPoint:task.center toView:cardHost];
+        CGPoint cardCenter = LCOSConvertPointBetweenViews(task.superview, task.center, cardHost);
         [curtain applyScale:scale center:cardCenter];
     }
-    // 首帧早就到了、当时被 90% 门槛挡下来的那次：到这一档当场换画面。
-    // 等 0.34 秒收尾才换，就是 185 真机上的"卡都全屏了，画面才换"。
-    if (self.appearancePendingReveal && e >= 0.90) {
+    // 首帧早就到了、当时被 94% 门槛挡下来的那次：到这一档当场换画面。
+    if (self.appearancePendingReveal && [self appearanceMorphSettledForTask:task]) {
         self.appearancePendingReveal = NO;
         [self revealAppearanceContentForTask:task];
     }
@@ -997,14 +1085,17 @@
     // -poseAppearanceForTask: 从 alpha 0 起，之后挂**行程**走（LCOSLaunchTimeline
     // CardAlphaForElapsed），到最小卡片那一档正好 1——和冷启动卡底同一条曲线。
     CGFloat alpha;
+    CFTimeInterval liveElapsed = 0;
     if (self.appearanceFastFallback) {
         alpha = (e - 0.25) / 0.75;
     } else if (self.appearanceCurtainView.opaqueBase) {
         alpha = 1.0;
     } else {
         // 热启动：应用画面就是这张卡的底，和冷启动的黑卡/启动图**共用同一条**
-        // 行程曲线：起点 0，缩到最小卡片那一档正好 1，之后保持实心到全屏。
-        alpha = LCOSLaunchTimelineCardAlphaForElapsed(self.appearanceElapsed, self.appearanceFromScale);
+        // 行程曲线：从本段显示链接的第一帧开始计时，起点 0，缩到最小卡片那一档
+        // 正好 1，之后保持实心到全屏。
+        liveElapsed = MAX(0.0, now - self.appearanceLiveAlphaStartTime);
+        alpha = LCOSLaunchTimelineCardAlphaForElapsed(liveElapsed, self.appearanceFromScale);
     }
     if (alpha < 0.0) alpha = 0.0;
     if (alpha > 1.0) alpha = 1.0;
@@ -1016,8 +1107,8 @@
     if (!self.appearanceLiveLogged && !self.appearanceCurtainView.opaqueBase) {
         self.appearanceLiveLogged = YES;
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"%@: appearance live card alpha elapsed=%.0fms e=%.3f alpha=%.2f",
-            self.name, self.appearanceElapsed * 1000.0, e, alpha]];
+            @"%@: appearance live card alpha elapsed=%.0fms liveElapsed=%.0fms e=%.3f alpha=%.2f",
+            self.name, self.appearanceElapsed * 1000.0, liveElapsed * 1000.0, e, alpha]];
     }
     // 任务视图自己的圆角整段不动（见 -poseAppearanceForTask:）：它装的是客进程的
     // 窗口图层，可见半径 = 62 × scale，落地那一帧正好 62；卡是同一比例同一圆角，
@@ -1063,6 +1154,9 @@
     self.appearanceLiveLogged = NO;
     self.appearanceGeometryRetried = NO;
     self.appearanceRevealGateUntil = 0;
+    self.appearanceLiveAlphaStartTime = 0;
+    self.appearanceFirstFrameWarned = NO;
+    self.appearanceAwaitStartedAt = 0;
     self.appearanceGuestIdentifier = nil;
     LCOSVirtualWindowCoordinator *coordinator = [LCOSVirtualWindowCoordinator shared];
     coordinator.appearanceZoomActive = NO;
