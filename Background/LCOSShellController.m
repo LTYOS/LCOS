@@ -291,9 +291,9 @@
             }];
         }
         if (tapCurtain) {
-            // 交接的绝对锚 = 卡提交给 CA 的那条时间轴的 0 点。显示链接拿它当基准，
-            // 首帧不管比此刻晚多少，算出来都是同一格。用第一帧反推（v1.0.188）会让
-            // 模型整体落后"交接→首帧"这段差，撤关键帧那一帧屏幕上就是卡回溯一次。
+            // 初始基准 = 卡提交给 CA 的那条时间轴的 0 点，第一帧先按它取值；
+            // 第一帧 handoff 时再用呈现层反算的 elapsed 重设 appearanceStartTime，
+            // 后续显示链接从屏幕上真正走到的那一格继续，不再沿旧墙钟追上/越过呈现进度。
             self.appearanceAnchor = tapCurtain.animationBeginTime;
             self.appearanceHandoffAt = CACurrentMediaTime();
             self.appearanceHandoffPending = YES;
@@ -440,7 +440,7 @@
     self.appearanceToCenter = CGPointMake(task.superview.bounds.size.width / 2.0,
                                           task.superview.bounds.size.height / 2.0);
     // 计时基准 = 卡那条 CA 时间轴的 0 点（-appearanceTick: 第一帧里按 appearanceAnchor
-    // 取）；没有点击卡时才从这一帧起算。
+    // 取）；第一帧 handoff 后会按呈现层反算的 elapsed 重设。没有点击卡时才从这一帧起算。
     self.appearanceStartTime = 0;
     self.appearanceLastTick = 0;
     self.appearanceAnchor = 0;
@@ -878,8 +878,8 @@
         // 这里绝不补第二段：BeginFromCurrentState 只是把跳变小，真机上就是热启动
         // 那下很小的跳动。
     }
-    // 绝对时间：卡在 CA 里走的是墙钟，这里按同一面钟取同一格。主线程卡顿的那
-    // 几百毫秒不再让应用比卡晚一整段（单帧 50ms 封顶那段也就没用了）。
+    // 按当前时间基准（初始为 CA 锚点；handoff 后为呈现层反算出的起点）取同一格。
+    // 主线程卡顿的那几百毫秒不再让应用比卡晚一整段。
     self.appearanceElapsed = MAX(0.0, now - self.appearanceStartTime);
     // 等不到首帧的兜底走短版：它只是"应用淡入"，不需要 0.34 秒那趟放大行程。
     CGFloat e;
@@ -894,14 +894,15 @@
     }
     if (e + 0.0005 < self.appearanceLastEased) {
         // 回退判据：模型本该单调往前，走回头路就说明基准或轨道被别人动过。
-        // 交接改用绝对锚以前，每一趟冷启动都会在这里打一条；本版应为 0 条。
+        // handoff 已按呈现层重设基准，本版应为 0 条；仍有说明交接反算或首帧几何仍不一致。
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
             @"%@: appearance backstep e=%.4f was=%.4f elapsed=%.0fms", self.name,
             e, self.appearanceLastEased, self.appearanceElapsed * 1000.0]];
     }
     if (e < self.appearanceLastEased) e = self.appearanceLastEased;
     // v1.0.185 去掉了"每帧最多 0.055"的封顶：它让 60Hz 把 0.34 秒拖成 0.33 秒以上，
-    // 冷启动（CA 真曲线）和热启动（这里）速度就不一样了。现在两边都是墙钟真曲线。
+    // 热启动（这里）与冷启动（CA 真曲线）同一条曲线，且 handoff 后时间基准
+    // 由呈现层反算，两边从同一格、同一速度继续。
     // 落点钳到 1.0：曲线上最后几帧是 0.9992–0.9994，956pt 高的卡就是 0.6pt 的缝。
     // 到这一档直接写 1.0，最后那一帧卡和任务都是满屏。
     if (e >= 0.999) e = 1.0;
@@ -923,19 +924,11 @@
             CGPoint cardCenter = [task.superview convertPoint:center toView:cardHost];
             CGFloat presentedScale = [curtain handOverFromAnimationWithScale:scale center:cardCenter];
             CGPoint presentedCenter = curtain.handedOverCenter;
-            CGFloat d = fabs(presentedScale - scale);
-            // 判据：gap = 首帧比交接晚了多久；d = CA 呈现值与模型目标值之差。
-            // 同一条时间轴上 d 应 ≤0.005；d > 0.005 打 handoff mismatch。
-            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                @"%@: appearance handoff gap=%.0fms ca=%.3f model=%.3f d=%.4f fromPresentation=%d t=%.3f", self.name,
-                self.appearanceHandoffAt > 0 ? (now - self.appearanceHandoffAt) * 1000.0 : -1.0,
-                presentedScale, scale, d, curtain.handedOverFromPresentation ? 1 : 0, now]];
-            if (d > 0.005) {
-                [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                    @"%@: appearance handoff mismatch ca=%.3f model=%.3f d=%.4f elapsed=%.0fms t=%.3f",
-                    self.name, presentedScale, scale, d, self.appearanceElapsed * 1000.0, now]];
-            }
+            CGFloat modelScale = scale;
+            CGFloat d = fabs(presentedScale - modelScale);
             handedOverNow = YES;
+            CFTimeInterval presentedElapsed = self.appearanceElapsed;
+            BOOL rebased = NO;
             if (curtain.handedOverFromPresentation && presentedScale > 0.001) {
                 CGFloat fromScale = self.appearanceFromScale;
                 CGFloat baselineE = fromScale < 0.999 ? (presentedScale - fromScale) / (1.0 - fromScale) : 1.0;
@@ -944,6 +937,16 @@
                 // 交接这一帧以呈现层为准：卡已经写回同一格，任务必须也写这一格，
                 // 不能按墙钟往前抢一帧，否则两者会在屏幕上错开一格。
                 e = baselineE;
+                // 把显示链接的时间基准对齐到屏幕上真正走到的进度：否则下一帧
+                // 墙钟 elapsed 会跨过"交接→首帧"那段 gap，模型进度突然前跳，
+                // 卡和任务在屏幕上就是"缩放过程又缩放一次"。
+                presentedElapsed = LCOSLaunchTimelineElapsedForProgress(baselineE);
+                if (self.appearanceFastFallback) {
+                    presentedElapsed *= kFastDuration / LCOSLaunchTimelineTotalDuration;
+                }
+                self.appearanceStartTime = now - presentedElapsed;
+                self.appearanceElapsed = presentedElapsed;
+                rebased = YES;
                 CGPoint presentedTaskCenter = [cardHost convertPoint:presentedCenter toView:task.superview];
                 if (e >= 0.999) {
                     scale = 1.0;
@@ -958,6 +961,19 @@
                     center = presentedTaskCenter;
                 }
                 self.appearanceLastEased = e;
+            }
+            // 判据：gap = 首帧比交接晚了多久；d = CA 呈现值与模型目标值之差。
+            // 同一条时间轴上 d 应 ≤0.005；d > 0.005 打 handoff mismatch。
+            // presentedElapsed 是呈现层反算出的行程时间；rebased=1 表示时间基准已重设。
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"%@: appearance handoff gap=%.0fms ca=%.3f model=%.3f d=%.4f fromPresentation=%d rebased=%d presentedElapsed=%.0fms elapsed=%.0fms t=%.3f", self.name,
+                self.appearanceHandoffAt > 0 ? (now - self.appearanceHandoffAt) * 1000.0 : -1.0,
+                presentedScale, modelScale, d, curtain.handedOverFromPresentation ? 1 : 0, rebased ? 1 : 0,
+                presentedElapsed * 1000.0, self.appearanceElapsed * 1000.0, now]];
+            if (d > 0.005) {
+                [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                    @"%@: appearance handoff mismatch ca=%.3f model=%.3f d=%.4f elapsed=%.0fms t=%.3f",
+                    self.name, presentedScale, modelScale, d, self.appearanceElapsed * 1000.0, now]];
             }
         }
     }

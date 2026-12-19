@@ -22,8 +22,9 @@
 //  走到 0.24（v1.0.185 冷启动判据），用户看不到"从图标长出来"，只看到闪一下。
 //  壳的显示链接把同一段延迟减掉，两条时间轴才是同一格。
 //
-//  时间基准是**点击那一刻**：CA 关键帧、壳的显示链接、接管时的取值全部按
-//  "起播时刻到现在" 计算，热启动才不会比冷启动慢半拍。
+//  时间基准是**点击那一刻**：CA 关键帧按"起播时刻到现在"计算；壳的第一帧接管后，
+//  以呈现层反算的 elapsed 重设显示链接起点，后续帧从屏幕真正走到的那一格继续。
+//  v1.0.192 起不再让显示链接沿着旧墙钟追上/越过呈现进度（那就是"又缩放一次"）。
 //
 //  回桌面是同一条轴反过来（总 0.28 秒，见 LCOSShellController+Edge.m）：
 //  alpha 1 一路缩到最小卡片，再缩到图标大小、同时 alpha 1 → 0。
@@ -58,6 +59,11 @@ FOUNDATION_EXPORT CGFloat LCOSLaunchTimelineScaleForElapsed(CFTimeInterval elaps
 /// 时间 → 路径进度（0 = 起点，1 = 全屏）。中心与缩放共用同一个进度，
 /// 卡面才不会一边缩一边和中心错位。
 FOUNDATION_EXPORT CGFloat LCOSLaunchTimelineProgressForElapsed(CFTimeInterval elapsed, CGFloat fromScale);
+
+/// 已有行程进度 → elapsed（LCOSLaunchTimelineProgressForElapsed 的反函数）。
+/// 交接时用呈现层的 progress 反算屏幕上真正走到的那一格，重设显示链接的时间基准；
+/// 否则墙钟继续前进，下一帧会从呈现进度跳到墙钟进度（就是"缩放过程又缩放一次"）。
+FOUNDATION_EXPORT CFTimeInterval LCOSLaunchTimelineElapsedForProgress(CGFloat progress);
 
 /// 时间 → 卡内 alpha：从 0 线性涨到最小卡片那一档（progress = progressMin）为 1，
 /// 之后恒 1。冷启动的黑卡/启动图与热启动的应用活画面**共用这一条**。

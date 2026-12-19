@@ -1,122 +1,105 @@
-# LCOS v1.0.191
+# LCOS v1.0.192
 
-主题：**启动卡与任务/桌面挂在同一个宿主窗口；交接按 presentation 回写；Edge 只在真的上屏后淡入；Dock 做视图级抑制；客场景首拍 settings 一次写全；配全程只读探针抓旧帧。**
+主题：**冷启动交接按呈现层反算并重设显示链接时间基准；Dock 抑制改用三态可见性与多入口 hook，不再反射 Swift hostingController。** 本版只修 handoff 时间基准和 Dock 抑制，不切换 `LCMultitaskMode`，也不完整复刻第三方插件。
 
-## 1. 启动卡挂到宿主窗口（跨窗层级与坐标差）
-- 现象：冷启点击卡先在 overlay、任务/桌面在宿主主窗口；宿主窗口一抬前，卡可能掉到应用后面，
-  产生一帧"卡不见/闪一下"，回桌面时也会出现跨窗坐标差。
-- `UI/LCOSLaunchCurtain.{h,m}`：新增 `+hostWindowMountEnabled`（`lcos_curtain_host_window`
-  默认开启）、`+preferredContainerForOverlay:`、`-mountInContainer:`、`+reassertLayerOrder`；
-  `didMoveToSuperview` 在卡被摘下时清掉静态挂载指针，避免布局收尾把僵尸卡重新挂回来；
-  重挂到新容器前按旧父视图换算中心，动画中途换容器不跳位。
-- `Core/LCOSLaunchCoordinator.m -prepareLaunchCurtainForModel:iconFrame:opaqueBase:`：容器
-  bounds 与起点中心都按首选容器算；图标中心从 launcher 实际所在 window 换算到容器，宿主
-  窗口或 overlay 两种起点都覆盖。已有任务激活失败分支补 `+restoreHostChromeAfterFailedLaunch`，
-  不会把宿主 Dock 留在隐藏态。
-- `Background/LCOSShellController.m -attachAppearanceCurtainForTask:model:`、
-  `-adoptAppearanceCurtain:forTask:`：都挂首选容器，并按卡当前父视图换算任务中心；
-  `-finishAppearanceZoomWithReason:` 有卡重启探针、无卡停止。
-- `Core/LCOSCore+Lifecycle.m -reassertDesktopLayerOrder` 与 `Core/LCOSCore+Window.m -layoutSystemLayers` 收尾
-  调用 `+reassertLayerOrder`，宿主重排后卡仍在最上层。
+## 1. 冷启动交接重设时间基准（消除“缩放过程中又缩放一次”）
+- 根因：`UI/LCOSLaunchCurtain.m -handOverFromAnimationWithScale:center:` 已把 presentation 的
+  scale/position 写回模型，但 `Background/LCOSShellController.m -appearanceTick:` 的 handoff
+  分支没有重设 `appearanceStartTime`。下一帧仍按点击时的旧墙钟算 elapsed，模型进度会跨过
+  交接后的 gap 突然前跳（旧日志 `handoff gap` 24–41ms，`cur.anim=2→0`），屏幕上就是缩放
+  过程中又缩放一次。
+- 方案：
+  - `UI/LCOSLaunchTimeline.{h,m}` 新增 `LCOSLaunchTimelineElapsedForProgress()`，作为
+    `LCOSLaunchTimelineProgressForElapsed()` 的反函数（两条 easeInOutCubic 分支分别解出
+    `t = cbrt(e/4)` 与 `t = 1 - cbrt(2(1-e))/2`）。
+  - `Background/LCOSShellController.m -appearanceTick:` handoff 时以呈现层 scale 反算
+    `baselineE`，再反算 `presentedElapsed`，写回 `appearanceStartTime = now - presentedElapsed`
+    和 `appearanceElapsed`；后续帧从屏幕真正走到的那一格继续，不再沿旧墙钟追上/越过呈现进度。
+  - 等待首帧的短版兜底按 `kFastDuration / LCOSLaunchTimelineTotalDuration` 换算反算时间。
+  - `appearance handoff` 日志新增 `rebased=1 presentedElapsed=..ms elapsed=..ms`；`d` 仍表示
+    CA 呈现值与模型目标值之差，`>0.005` 仍打 `handoff mismatch`。
+- 覆盖：从 LCOS 桌面启动（点击卡）时的冷/热启动；首帧接管后只保留一条时间轴。
 
-## 2. handoff 按 presentation 回写（单段缩放）
-- 现象：冷启接管时若按模型值摆位，卡在"模型已是全屏、呈现层还小"的交界会先跳回终点，
-  画面看起来全屏后又缩一次。
-- `UI/LCOSLaunchCurtain.m -handOverFromAnimationWithScale:center:` 在同一事务里读取
-  `presentationLayer.transform.m11` / `position`，随即撤掉 transform/position 关键帧并把
-  同一组呈现值写回模型，再提交；同时暴露 `handedOverCenter`、`handedOverFromPresentation`。
-- `Background/LCOSShellController.m -appearanceTick:` 用呈现层几何反推基准进度 `e` 与起点
-  中心，写入 `appearanceLastEased`，`appearance handoff` 日志带 `fromPresentation=`。
+## 2. Dock 抑制：三态可见性、窗口遍历与多入口 hook
+- 根因：
+  - LiveContainer 的 `MultitaskDockManager.isVisible` / `isDockHidden` 是 `@Published` Swift
+    属性，没有 `@objc`，旧实现用 `respondsToSelector` 查询恒为 0，`isHostDockVisible`
+    永远返回 NO，日志里 `isVisible.sel=0 isDockHidden.sel=0`。
+  - 旧实现反射 `MultitaskDockManager.hostingController` ivar，实机上取不到，`dock.v=nil`；
+    旧 `isHostDockViewOffscreen` 对 nil 返回 YES，`hideHostDockImmediately` 把“没拿到视图”
+    误报成“已隐藏”，于是不再重试。
+  - 旧实现只 hook `showDock` / `hideDock`，漏掉 `showDockFromHidden`、
+    `toggleDockVisibility`、`toggleDockCollapse`、`hideDockToSide`。
+  - `DecoratedAppSceneViewController -initWindowName...` 的顺序是 `setupDecoratedView` →
+    `addRunningApp:`（内部异步 `showDock`）。旧 `LCOSSetupDecoratedView` 先调 orig 再 apply，
+    没有在 `setupDecoratedView` 之前立抑制旗标，原生列表冷启动存在 Dock 显示空窗。
+  - `MultitaskDockView.keyWindow` 取
+    `(UIApplication.shared.connectedScenes.first as? UIWindowScene)?.windows.first`，
+    不一定是 `isKeyWindow`；LCOS 桌面活跃时 overlay 也可能拿到 key。只查当前 keyWindow
+    会漏掉 Dock 实际所在的宿主窗口。
+- 方案：
+  - `Core/LCOSVirtualWindowCoordinator.m` 新增三态 `LCOSHostDockVisibility`
+    （Unknown/Hidden/Visible）与 `hostDockVisibilityState` / `hostDockVisibilityName`；
+    `isHostDockVisible` 只在三态为 Visible 时为 YES，`isHostDockViewOffscreen` 不再把 nil
+    当已隐藏。
+  - 删除 `hostingControllerOfDockManager` 反射与 `launchChromeSuppressed` 第二旗标；
+    改为在已连接场景的所有 `UIWindowScene.windows` 直接子视图中，按“紧凑、贴左右边缘、
+    类名含 HostingView/Dock 或 responder 链含 HostingController/Dock”识别 Dock 视图，
+    用 weak 缓存并给它的 `didMoveToSuperview` 挂 hook。
+  - 必需 hook `showDock`、`hideDock`；可选 hook `showDockFromHidden`、
+    `toggleDockVisibility`、`toggleDockCollapse`、`hideDockToSide`，按
+    `present/ok/absent/invalid` 记录结果；显示入口统一走 `LCOSHandleDockShowEntry`，
+    抑制期间直接挡掉，不再先播宿主入场弹簧再藏回去。
+  - `LCOSSetupDecoratedView` 在 orig 之前设置 `chromeSuppressed=YES`；`LCOSHideDock` /
+    `LCOSHideDockToSide` 先捕获视图再走原实现并复检；`hideHostDockImmediately` 先捕获、
+    再调 `hideDock`、再 forceHide，只有确认视图 hidden 或三态为 Hidden 才返回 YES。
+  - `dockManagerStateString` 删除 `isVisible` / `isDockHidden` 假 selector 字段，
+    改为 `dock.state=visible|hidden|unknown`；`dockProbeStateString` 不再重复追加 `dock.v`。
+  - `activateTask:` 删除紧跟的第二次重复 `setHostChromeSuppressed:YES`；0.35s 复查在
+    已离开前台时直接返回，避免把退场后的抑制重新立起来。
 
-## 3. Edge 真上屏门禁
-- `Core/LCOSCore+Edge.m`：`refreshEdgeSurface` 在改 windowScene / hidden / 子视图之前先判断
-  本次是否真的换场或揭窗，并在显式 `CATransaction` 里提交；需要门禁时挂 completion，再用
-  1/60 秒节奏校验边缘层 presentation 与窗口状态。新增 `-beginEdgeCompositeGateWithReason:`、
-  `-scheduleEdgeWindowCompositeValidationWithAttempt:`、`-validateEdgeWindowCompositeWithAttempt:`、
-  `-resumePendingEdgeFadeInIfReady`、`-edgeWindowStateString`；淡入只认"真的上屏"的戳。
-- 删除旧的 `LCOSEdgeCompositeAttempt` 对象式重试；改监听 `UISceneDidConnect/DidDisconnect`
-  兜底场景切换。
+## 3. 删除与合并
+- 删除 `LCOSVirtualWindowCoordinator` 的 `hostingControllerOfDockManager` 反射及全部
+  ivar 探测代码；Dock 视图改由窗口直接子视图扫描获得。
+- 删除 `launchChromeSuppressed` 重复旗标，抑制状态只保留 `chromeSuppressed` +
+  `LCOSForeground` 合成。
+- 删除 `dockManagerStateString` 中 `isVisible.sel/isVisible/isDockHidden.sel/isDockHidden`
+  假 selector 判据与日志字段；删除 `dockProbeStateString` 重复的 `dock.v` 追加。
+- 删除 `.h` 中旧的“按绝对锚/同一面墙钟”时间基准注释，统一改为 handoff 后按
+  presentation 反算 elapsed 重设。
+- 删除 `activateTask:` 中重复的 `setHostChromeSuppressed:YES` 调用；删除 0.35s 复查里
+  恒为 0 的 `changed` 旧算法，改为比较调用前后 `chromeSuppressed`。
+- 删除 `captureHostDockViewIfNeededWithTag:` 的未使用 tag 参数，合并为
+  `captureHostDockViewIfNeeded`。
+- 旧实现中“`setupDecoratedView` 先 orig 再 apply”的 Dock 空窗顺序一并移除。
 
-## 4. Dock 视图级抑制
-- `Core/LCOSVirtualWindowCoordinator.{h,m}`：通过 `MultitaskDockManager` 的 hostingController
-  拿到真实 Dock 视图并缓存（`cachedHostDockView`），抑制期间直接强制 `hidden`、清动画，
-  记录 `weHidHostDockView` 只在真是我们藏的时候才恢复；给 Dock 视图的父类链挂
-  `didMoveToSuperview` 钩子，宿主把 Dock 换层/放回来时当场复检。
-- `Core/LCOSTaskRegistry.m` 在任务初始化完成前调 `-handleGuestInitializationCallback`：
-  安装钩子、记录 keyWindow 手势并在必要时把 LCOS 长按手势补挂回 keyWindow；
-  后续第 0/1/2 个主队列 runloop 各复检一次。
-- `LCOSShowDock` 抑制时直接不显示并复检隐藏；`LCOSHideDock` 抑制时也走隐藏；抑制结束或
-  失败回滚时恢复视图。`setHostChromeSuppressed:` 的"已经未抑制"分支补恢复视图；重复的
-  `set YES` 不再无条件调 `hideDock`，只在宿主确实又把 Dock 摆出来时才再收一次。
+## 4. 判据日志
+- 交接：`appearance handoff gap=.. ca=.. model=.. d=.. fromPresentation=1 rebased=1
+  presentedElapsed=..ms elapsed=..ms t=..`；`rebased=1` 且 `handoff mismatch` 消失。
+- Dock hook：`LCOS Window: host Dock hooks installed=showDock,hideDock,... absent=.. invalid=..`；
+  必需项缺失时打 `host Dock hooks unavailable show.present=.. show.ok=.. hide.present=.. hide.ok=..`。
+- Dock 视图：`LCOS Window: dock view captured class=.. frame=.. hidden=.. alpha=.. t=..`、
+  `dock view captured tag=..`、`dock view superview hook installed class=..`。
+- Dock 可见性：日志统一带 `dock.manager=.. dock.state=visible|hidden|unknown dock.v=..`
+  `isCollapsed.sel=.. isCollapsed=.. dock.v.h=.. dock.v.a=.. dock.v.pa=.. dock.v.win=.. dock.v.anims=..`；
+  不应再出现 `isVisible.sel=0 isDockHidden.sel=0`。
+- 启动前隐藏：`LCOS Launch: host dock before creation hidden=.. absent=.. state=..
+  visible=.. offscreen=.. dockView=.. t=.. ...`；视图确实不存在时 `absent=1`，
+  不得再把 `dock.v.h=-1` 当作 hidden。
+- 复查：`LCOS Window: chrome re-asserted after 0.35s dockVisible=.. changed=.. t=..`，
+  离开 LCOS 前台后不应再出现把 `chromeSuppressed` 重新置 YES 的复查。
 
-## 5. 多应用首拍 settings 最终化
-- `Core/LCOSVirtualWindowCoordinator.m` 新增统一写入函数 `LCOSApplyFinalGuestSettings`：
-  frame `440×956`、periphery/safeArea `{62,0,34,0}`、圆角 `62`、`statusBarDisabled=YES`，
-  每个字段单独 `respondsToSelector` 并返回实际写入字段串，任何 iOS 版本少 setter 只少写
-  该字段，不会打断首拍。
-- 四个入口都走同一组最终值：`-setUpAppPresenter`、`-[FBScene configureParameters:]`
-  （新钩子 `LCOSFBSceneConfigureParameters`）、`-LCOSAppSceneUpdateSettings`、
-  `-LCOSFBSceneUpdate`；`LCOSSetUpAppPresenter` 用 `@try/@finally` 维护
-  `LCOSSetUpAppPresenterInProgress`，内部 configure 钩子也能在首拍写入最终 settings。
-- 起播前先装 safe area hook、非全屏任务在出场期间装全屏约束；只对登记的客 scene
-  （或尚未登记时的出场兜底）改写，后台其他应用 scene 不被误写。`configureParameters:`
-  外层异常记录后原样抛出，不吞异常也不重试 orig；settings 写入异常记录日志后继续。
-
-## 6. 全程只读探针
-- `Background/LCOSShellController.m`：从 `-startAppearanceLinkForTask:` 起用独立
-  CADisplayLink 每帧采样，改为 `LCOS Probe: state` 行，值变化才写；覆盖整个出场、落地
-  与揭示淡出，1.5 秒自动停，`dealloc` 停止探针；`finishAppearanceZoomWithReason:` 有卡
-  重启、无卡停止。
-- 探针记录卡模型/presentation 的 transform、center、alpha、动画 key 与 beginTime；任务、
-  宿主窗口、overlay、Edge 窗口、Dock 视图与 manager 状态、桌面 pageScale/backdrop。
-- `old frame detected` 只在卡的 transform/position 关键帧已经不在、模型 scale ≥0.99
-  而呈现仍明显更小时触发；揭示淡出的 opacity 动画不再把这段窗口误判成"仍在起播"。
-  `LCOSShellController+Private.h` 删掉旧的 `appearanceProbeObserver`，改为
-  `appearanceProbeLink`、`appearanceProbeLastWindowState`、`appearanceProbeOldFrameLogged`。
-
-## 删除与合并
-- 删掉旧 CFRunLoopObserver 的"只有落地后才开始"的探针路径和 `appearanceProbeObserver`，
-  统一为一条 CADisplayLink 探针。
-- 删掉 `LCOSEdgeCompositeAttempt` 对象及其异步重试，改成门禁 + 1/60 秒校验。
-- 删掉 `LCOSFBSceneUpdate` / `LCOSAppSceneUpdateSettings` / `reapplyLockedSettingsForSceneController:`
-  里各自手写的 settings 字段写入和静默 `@try/@catch {}`，合并到 `LCOSApplyFinalGuestSettings`。
-- 删掉旧的 `LCOS Window: appearance pinned guest safe area insets=` 单句日志，改为逐来源
-  `LCOS Window: guest settings beat ... applied=... t=...`。
-- 删掉旧的 `host-init` / `handleHostAppDidInitialize` 初始化回调路径，改由
-  `LCOSTaskRegistry` 调 `-handleGuestInitializationCallback` 统一做 Dock/手势检查。
-- 删掉 `setHostChromeSuppressed:` 已抑制分支里无条件的 `hideDock` 重收。
-
-## 判据日志
-- 客场景最终值：`LCOS Window: guest settings beat source=setUpAppPresenter|configureParameters|appscene-update|fbscene-update|settle|lock-reapply frame={{0, 0}, {440, 956}} insets={62, 0, 34, 0} radius=62.0 applied=frame,periphery,safeAreaPortrait,safeAreaEdge,cornerRadius,statusBar t=...`；各来源整段值不漂移，不再出现早期 `{31,0,3,0}`。
-- 卡挂载：`LCOS Launch: curtain mounted container=... hostWindow=1 t=...`、
-  `LCOS Launch: curtain remounted container=... t=...`、
-  `LCOS Desktop: appearance curtain adopted ... container=<宿主 root 类>`、
-  `LCOS Desktop: appearance curtain fallback ... container=...`。
-- 交接：`appearance handoff gap=.. ca=.. model=.. d=.. fromPresentation=1 t=..`；
-  `fromPresentation` 应为 1，`ca` 与 `model` 差在容差内；出现 `handoff mismatch` 即回查。
-- Edge：`LCOS Edge: window composite gate armed ...`、
-  `LCOS Edge: edgeWindowFirstComposite windowScene=.. hidden=.. alpha=.. presented=1 ...`、
-  `LCOS Edge: bar fade-in deferred/resumed/start/completed ...`、`composite not ready attempt=..`。
-- Dock：`LCOS Launch: host dock hidden before creation ... visible=0 offscreen=1 ...`、
-  `LCOS Window: dock showDock/hideDock called suppressed=..`、
-  `dock view force hidden / suppressed / restored ...`、`dock view superview hook installed class=..`、
-  `dockProbeStateString`（`dock.manager=.. isVisible=.. ...`）、
-  `LCOS Window: keyWindow gestures tag=.. window=.. count=.. reattached=..`。
-- 探针：`LCOS Probe: state t=.. el=..ms since=..ms ...` 值变化才打印；
-  `LCOS Probe: old frame detected reason=presented-smaller|window-jump ...`。
-
-## 待真机验证（本版未在真机验证）
-- 冷启动 4 个应用各录屏 2 次：每次只有一段连续缩放，从桌面图标起跑，落地全屏不再回缩；
-  首个应用与后续应用表现一致，回桌面无跨窗闪卡。
-- 对照 `appearance handoff` 与探针：`fromPresentation=1`，`old frame detected` 只在接管后
-  "模型 ≥0.99、呈现仍偏小"时出现或完全不出现；若仍出现，用同一 `t=` 对齐
-  `guest settings beat` / `geometry merged` / `configure hook` 判断来源。
-- 客场景圆角、frame、安全区日志左值全程保持最终值；每个 `applied=` 含 `frame,periphery,
-  safeAreaPortrait,safeAreaEdge,cornerRadius,statusBar`（以设备实际 setter 为准）。
-- Dock：应用内不再出现悬浮 Dock 图标或窗口条；`dock view suppressed` 后没有反复
-  `hideDock called`；`keyWindow gestures` 计数正常、LCOS 右缘手势与返回桌面可用。
-- Edge：`bar fade-in` 只在真正上屏后开始，若出现 `deferred` 应能看到之后的 `resumed`；
-  导航条不整条硬亮、不丢失。
-- 若本版仍闪，请提供：抖音冷启录屏（Launch4 anchor `793659.519` 那次的日志）、上一个
-  不闪的版本号及当时的录屏/日志，以及 LiveContainer 版本与 `LCMaxOneAppOnStage`/多任务
-  设置是否改过，便于按同一时间轴比对。
+## 5. 待真机验证（本版未在真机验证）
+- 冷启动：每个应用录屏至少 2 次，缩放全程只有一段连续放大；不出现“放大途中再缩一次/
+  拉回再放大”。对照 `appearance handoff` 日志：`fromPresentation=1`、`rebased=1`，
+  `d` 在容差内，无 `handoff mismatch`；下一帧 `elapsed` 只比 `presentedElapsed` 多一个
+  帧间隔，不再出现按旧墙钟跳一段。
+- Dock：从 LCOS 桌面和 LiveContainer 原生列表各冷启动首个应用，应用内不出现悬浮 Dock
+  图标或窗口条；日志应看到 `host Dock hooks installed` 包含实际存在的入口，
+  `dock view captured` / `dock view force hidden`，且无反复 `hideDock called`。
+  返回原生界面后 Dock 恢复显示（若无其他抑制条件），可正常点击和切换应用。
+- 导航条：应用内右缘导航条手势正常，与 Dock 抑制后不冲突；回到原生界面后原生列表
+  功能正常。
+- 本版未处理（日志里仍存在，需后续版本单独排查）：客场景首次 settings 仍先出现
+  `{31,0,3,0}` 再纠正到 `{62,0,34,0}`；个别应用（抖音）首次启动约 2s 无首帧触发
+  `appearance content timeout`；后台删除任务后出现 `host set guest corner radius=0.0`。
