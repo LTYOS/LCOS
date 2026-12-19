@@ -94,6 +94,10 @@ static const CGFloat kLCOSEdgeBarIdleAlpha = 0.0;
                              hidden:(BOOL)hidden
                            barAlpha:(CGFloat)barAlpha
                               scene:(BOOL)hasScene;
+- (void)beginEdgeCompositeGateWithReason:(NSString *)reason;
+- (void)validateEdgeWindowCompositeWithAttempt:(NSUInteger)attempt;
+- (void)scheduleEdgeWindowCompositeValidationWithAttempt:(NSUInteger)attempt;
+- (void)resumePendingEdgeFadeInIfReady;
 @end
 
 
@@ -106,9 +110,17 @@ static __weak LCOSShellController *LCOSEdgeGestureShell = nil;
 // 日志里必须能对上时刻（v1.0.190 起用来定位冷启动白条硬亮）。
 static NSString *LCOSEdgeSurfaceLastState = nil;
 
-// 打开应用时的淡入若因窗口还没上屏被推迟，把 hold 记在这里，等某次
-// refreshEdgeSurface 确认条已在屏上再补起一次；只补一次，被模式/模态/触摸取消即清。
+// 打开应用时的淡入若因窗口还没上屏被推迟，把 hold 记在这里，等上屏校验通过
+// 补起一次；只补一次，被模式/模态/触摸取消即清。
 static NSTimeInterval LCOSEdgePendingFadeInHold = 0;
+
+// v1.0.191 真上屏门禁：unhide 只代表模型层"想显示"，不等于窗口已经合成上屏。
+// 由 -beginEdgeCompositeGateWithReason: 在 CATransaction completion + 下一 runloop
+// 校验 windowScene/isHidden/alpha/presentationLayer，通过后记下 stamp；淡入只认 stamp。
+static CFTimeInterval LCOSEdgeWindowFirstComposite = 0;
+static CFTimeInterval LCOSEdgeCompositeRequestedAt = 0;
+static BOOL LCOSEdgeCompositeArmed = NO;
+static NSUInteger LCOSEdgeCompositeGeneration = 0;
 
 @implementation LCOSCore (Edge)
 
@@ -191,10 +203,20 @@ static NSTimeInterval LCOSEdgePendingFadeInHold = 0;
                                                name:UISceneDidActivateNotification object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(edgeSceneDidChange:)
                                                name:UISceneWillDeactivateNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(edgeSceneDidChange:)
+                                               name:UISceneWillConnectNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(edgeSceneDidChange:)
+                                               name:UISceneDidDisconnectNotification object:nil];
     return window;
 }
 
 - (void)edgeSceneDidChange:(NSNotification *)notification {
+    UIWindowScene *scene = [notification.object isKindOfClass:UIWindowScene.class] ? notification.object : nil;
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Edge: host scene notification=%@ scene=%@ state=%ld windows=%lu t=%.3f",
+        notification.name, scene ? NSStringFromClass(scene.class) : @"none",
+        scene ? (long)scene.activationState : -1L,
+        scene ? (unsigned long)scene.windows.count : 0UL, CACurrentMediaTime()]];
     dispatch_async(dispatch_get_main_queue(), ^{
         [self refreshEdgeSurface];
     });
@@ -315,8 +337,17 @@ static NSTimeInterval LCOSEdgePendingFadeInHold = 0;
     BOOL modal = (self.overlayWindow.rootViewController.presentedViewController != nil);
     if (!available || modal) LCOSEdgePendingFadeInHold = 0;
     if (!window || !available || modal) {
+        BOOL wasShown = window && !window.hidden;
         window.hidden = YES;
         bar.alpha = 0;
+        if (wasShown || LCOSEdgeWindowFirstComposite > 0 || LCOSEdgeCompositeArmed) {
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"LCOS Edge: window hidden mode=%ld available=%d modal=%d compositeReset=1 t=%.3f",
+                (long)mode, available ? 1 : 0, modal ? 1 : 0, CACurrentMediaTime()]];
+        }
+        LCOSEdgeWindowFirstComposite = 0;
+        LCOSEdgeCompositeArmed = NO;
+        LCOSEdgeCompositeGeneration += 1;
         [self logEdgeSurfaceStateWithMode:mode available:available modal:modal
                                    hidden:YES barAlpha:0 scene:(window.windowScene != nil)];
         return;
@@ -324,9 +355,21 @@ static NSTimeInterval LCOSEdgePendingFadeInHold = 0;
     if (![self edgeBarVisible]) LCOSEdgePendingFadeInHold = 0;
     if (![self edgeBarVisible] && !self.edgeBarRetractPending) bar.alpha = 0;
     UIWindowScene *scene = [self edgeActiveScene];
-    if (scene && window.windowScene != scene) {
+    BOOL sceneChanged = scene && window.windowScene != scene;
+    BOOL wasHidden = window.hidden;
+    // 把"换 scene + unhide + 挂条"和门禁的 completion 放进同一个 CATransaction：
+    // 以前 completion 挂在一个空事务上，和窗口变更不是同一次提交，校验可能
+    // 早于窗口真正提交。retry 没有窗口变更，也走同一条路。
+    BOOL needsGate = sceneChanged || wasHidden ||
+        (LCOSEdgeWindowFirstComposite <= 0 && !LCOSEdgeCompositeArmed);
+    if (needsGate) [CATransaction begin];
+    if (sceneChanged) {
         window.windowScene = scene;
-        [[LCOSLogManager sharedManager] forceLog:@"LCOS Edge: window moved to active scene"];
+        LCOSEdgeWindowFirstComposite = 0;
+        LCOSEdgeCompositeArmed = NO;
+        LCOSEdgeCompositeGeneration += 1;
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Edge: window moved to active scene t=%.3f", CACurrentMediaTime()]];
     }
     UIView *root = window.rootViewController.view ?: window;
     window.hidden = NO;
@@ -372,18 +415,27 @@ static NSTimeInterval LCOSEdgePendingFadeInHold = 0;
             @"LCOS Edge: chrome ready mode=%ld strip=%@ level=%.0f t=%.3f",
             (long)mode, NSStringFromCGRect(strip), window.windowLevel, CACurrentMediaTime()]];
     }
+    if (needsGate) {
+        // 上次校验次数用尽后还没拿到 stamp：这次 refresh 的 retry 再试一轮（最多 3 次）。
+        NSString *reason = sceneChanged ? @"scene-change" : (wasHidden ? @"unhide" : @"retry");
+        [self beginEdgeCompositeGateWithReason:reason];
+        [CATransaction commit];
+    }
     [self logEdgeSurfaceStateWithMode:mode available:available modal:modal
                                hidden:window.hidden barAlpha:bar.alpha
                                 scene:(window.windowScene != nil)];
-    // 上一次因窗口未上屏被推迟的淡入：这次确认条真的在屏上就补起，只补一次。
-    if (LCOSEdgePendingFadeInHold > 0 && [self edgeBarOnScreen]) {
-        NSTimeInterval hold = LCOSEdgePendingFadeInHold;
-        LCOSEdgePendingFadeInHold = 0;
-        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"LCOS Edge: bar fade-in resumed (window on screen) hold=%.2f t=%.3f",
-            hold, CACurrentMediaTime()]];
-        [self fadeInEdgeBarThenHold:hold];
-    }
+    // 上一次因窗口未上屏被推迟的淡入：确认条真的在屏上就补起，只补一次。
+    [self resumePendingEdgeFadeInIfReady];
+}
+
+- (void)resumePendingEdgeFadeInIfReady {
+    if (LCOSEdgePendingFadeInHold <= 0 || ![self edgeBarOnScreen]) return;
+    NSTimeInterval hold = LCOSEdgePendingFadeInHold;
+    LCOSEdgePendingFadeInHold = 0;
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Edge: bar fade-in resumed (window on screen) hold=%.2f t=%.3f",
+        hold, CACurrentMediaTime()]];
+    [self fadeInEdgeBarThenHold:hold];
 }
 
 - (void)edgeSurfaceTouchedAtPoint:(CGPoint)point {
@@ -479,15 +531,104 @@ static NSTimeInterval LCOSEdgePendingFadeInHold = 0;
     [UIView animateWithDuration:0.3 animations:^{ self.edgeBar.alpha = kLCOSEdgeBarIdleAlpha; }];
 }
 
-// 条此刻是不是真的在屏幕上：模式可见、边缘窗口已显示并绑好场景、条在窗内。
-// 淡入只认这条判据：窗口还没呈现就起 0.18 秒动画，动画会在上屏之前跑完，
-// 上屏那一帧条直接是 0.85（冷启动"白条硬亮一下"）。
+- (void)beginEdgeCompositeGateWithReason:(NSString *)reason {
+    LCOSEdgeWindow *window = [self edgeWindow];
+    if (!window) return;
+    LCOSEdgeWindowFirstComposite = 0;
+    LCOSEdgeCompositeArmed = YES;
+    LCOSEdgeCompositeRequestedAt = CACurrentMediaTime();
+    LCOSEdgeCompositeGeneration += 1;
+    NSUInteger generation = LCOSEdgeCompositeGeneration;
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Edge: window composite gate armed reason=%@ hidden=%d scene=%d alpha=%.2f t=%.3f",
+        reason, window.hidden ? 1 : 0, window.windowScene ? 1 : 0, window.alpha,
+        LCOSEdgeCompositeRequestedAt]];
+    __weak typeof(self) weakSelf = self;
+    // 调用方（-refreshEdgeSurface）已经把窗口变更放进同一个 CATransaction；
+    // 这里只给当前事务挂 completion。等它提交后再下一 runloop 校验呈现层。
+    [CATransaction setCompletionBlock:^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LCOSCore *strongSelf = weakSelf;
+            if (!strongSelf || LCOSEdgeCompositeGeneration != generation) return;
+            [strongSelf scheduleEdgeWindowCompositeValidationWithAttempt:1];
+        });
+    }];
+}
+
+- (void)scheduleEdgeWindowCompositeValidationWithAttempt:(NSUInteger)attempt {
+    __weak typeof(self) weakSelf = self;
+    NSUInteger generation = LCOSEdgeCompositeGeneration;
+    // 一次 1/60 秒的等待：给渲染服务器一拍把窗口真正合成上屏。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(NSEC_PER_SEC / 60.0)),
+                   dispatch_get_main_queue(), ^{
+        LCOSCore *strongSelf = weakSelf;
+        if (!strongSelf || LCOSEdgeCompositeGeneration != generation) return;
+        [strongSelf validateEdgeWindowCompositeWithAttempt:attempt];
+    });
+}
+
+- (void)validateEdgeWindowCompositeWithAttempt:(NSUInteger)attempt {
+    LCOSEdgeWindow *window = [self edgeWindow];
+    if (!window) return;
+    BOOL valid = NO;
+    if (!window.hidden && window.windowScene != nil && window.alpha >= 0.99) {
+        CALayer *presentation = (CALayer *)[window.layer presentationLayer];
+        UIView *root = window.rootViewController.view;
+        if (presentation && !presentation.hidden && presentation.opacity >= 0.99 &&
+            root && root.window == window) {
+            valid = YES;
+        }
+    }
+    CFTimeInterval now = CACurrentMediaTime();
+    if (valid) {
+        LCOSEdgeWindowFirstComposite = now;
+        LCOSEdgeCompositeArmed = NO;
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Edge: edgeWindowFirstComposite windowScene=%d hidden=%d alpha=%.2f presented=%d attempt=%lu delay=%.1fms t=%.3f",
+            window.windowScene ? 1 : 0, window.hidden ? 1 : 0, window.alpha, 1,
+            (unsigned long)attempt, (now - LCOSEdgeCompositeRequestedAt) * 1000.0, now]];
+        [self resumePendingEdgeFadeInIfReady];
+        return;
+    }
+    if (attempt < 3) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Edge: composite not ready attempt=%lu hidden=%d scene=%d alpha=%.2f rootInWindow=%d t=%.3f",
+            (unsigned long)attempt, window.hidden ? 1 : 0, window.windowScene ? 1 : 0,
+            window.alpha, window.rootViewController.view.window == window ? 1 : 0, now]];
+        [self scheduleEdgeWindowCompositeValidationWithAttempt:attempt + 1];
+        return;
+    }
+    // 3 次都没拿到呈现层：放弃本轮 stamp；下一次 refreshEdgeSurface 会重新起门禁。
+    LCOSEdgeCompositeArmed = NO;
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Edge: edgeWindowFirstComposite failed attempts=%lu hidden=%d scene=%d alpha=%.2f t=%.3f",
+        (unsigned long)attempt, window.hidden ? 1 : 0, window.windowScene ? 1 : 0,
+        window.alpha, now]];
+}
+
+// 条此刻是不是真的在屏幕上：模式可见、边缘窗口已显示并绑好场景、窗口已经过
+// 合成校验（stamp > 0）、条在窗内。淡入只认这条判据：窗口还没呈现就起 0.18 秒
+// 动画，动画会在上屏之前跑完，上屏那一帧条直接是 0.85（冷启动"白条硬亮一下"）。
 - (BOOL)edgeBarOnScreen {
     if (![self edgeBarVisible]) return NO;
     LCOSEdgeWindow *window = [self edgeWindow];
     if (!window || window.hidden || !window.windowScene) return NO;
+    if (LCOSEdgeWindowFirstComposite <= 0) return NO;
     LCOSNavigationBar *bar = self.edgeBar;
-    return bar != nil && !bar.hidden && bar.window == window;
+    if (bar == nil || bar.hidden || bar.window != window) return NO;
+    CALayer *windowPresentation = (CALayer *)[window.layer presentationLayer];
+    if (!windowPresentation || windowPresentation.hidden || windowPresentation.opacity < 0.99) return NO;
+    return YES;
+}
+
+- (NSString *)edgeWindowStateString {
+    LCOSEdgeWindow *window = [self edgeWindow];
+    return [NSString stringWithFormat:
+        @"edge.h=%d edge.scene=%d edge.level=%.0f edge.key=%d",
+        window ? (window.hidden ? 1 : 0) : -1,
+        window && window.windowScene ? 1 : 0,
+        window ? window.windowLevel : -1.0,
+        window && window.isKeyWindow ? 1 : 0];
 }
 
 - (NSString *)edgeProbeStateString {
@@ -496,24 +637,33 @@ static NSTimeInterval LCOSEdgePendingFadeInHold = 0;
     CALayer *presentation = (CALayer *)[bar.layer presentationLayer];
     CGFloat presented = presentation ? presentation.opacity : -1.0;
     return [NSString stringWithFormat:
-        @"edge.h=%d edge.scene=%d edge.bar=%d bar.a=%.2f bar.p=%.2f bar.on=%d",
+        @"edge.h=%d edge.scene=%d edge.level=%.0f edge.key=%d edge.bar=%d bar.a=%.2f bar.p=%.2f bar.on=%d edge.comp=%d edge.compT=%.3f edge.armed=%d",
         window ? (window.hidden ? 1 : 0) : -1,
         window && window.windowScene ? 1 : 0,
+        window ? window.windowLevel : -1.0,
+        window && window.isKeyWindow ? 1 : 0,
         window ? 1 : 0,
         bar ? bar.alpha : -1.0,
         presented,
-        [self edgeBarOnScreen] ? 1 : 0];
+        [self edgeBarOnScreen] ? 1 : 0,
+        LCOSEdgeWindowFirstComposite > 0 ? 1 : 0,
+        LCOSEdgeWindowFirstComposite,
+        LCOSEdgeCompositeArmed ? 1 : 0];
 }
 
 // 打开应用 / 从卡片回应用：同一套淡入 → 停 hold 秒 → 淡出。
 - (void)fadeInEdgeBarThenHold:(NSTimeInterval)hold {
     if (![self edgeBarOnScreen]) {
-        // 窗口还没上屏：只记下 hold，等 refreshEdgeSurface 条件成立后再起动画，
-        // 不让 0.18 秒淡入在窗口呈现之前就跑完。
+        // 窗口还没上屏：只记下 hold，等上屏校验通过后再起动画，
+        // 不让 0.18 秒淡入在窗口呈现之前就跑完；条模型 alpha 保持 0。
         LCOSEdgePendingFadeInHold = hold;
+        LCOSNavigationBar *bar = self.edgeBar;
+        [bar.layer removeAllAnimations];
+        bar.alpha = 0;
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"LCOS Edge: bar fade-in deferred (window not on screen) hold=%.2f t=%.3f",
-            hold, CACurrentMediaTime()]];
+            @"LCOS Edge: bar fade-in deferred (window not on screen) hold=%.2f bar.a=%.2f edge.comp=%d armed=%d t=%.3f",
+            hold, bar.alpha, LCOSEdgeWindowFirstComposite > 0 ? 1 : 0,
+            LCOSEdgeCompositeArmed ? 1 : 0, CACurrentMediaTime()]];
         return;
     }
     LCOSEdgePendingFadeInHold = 0;
@@ -529,12 +679,18 @@ static NSTimeInterval LCOSEdgePendingFadeInHold = 0;
                      animations:^{ bar.alpha = 0.85; }
                      completion:^(BOOL finished) {
         if (!finished) return;
-        // 动画期间窗口被撤下、条被摘掉：淡入不算数，也不再挂 1.5 秒后的淡出。
+        CFTimeInterval completionNow = CACurrentMediaTime();
+        // 动画期间窗口被撤下、条被摘掉或场景变了：淡入不算数，也不再挂 1.5 秒后的淡出。
         if (![self edgeBarOnScreen]) {
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                @"LCOS Edge: bar fade-in abandoned (window off screen) t=%.3f", CACurrentMediaTime()]];
+                @"LCOS Edge: bar fade-in abandoned (window off screen) edge.comp=%d armed=%d t=%.3f",
+                LCOSEdgeWindowFirstComposite > 0 ? 1 : 0, LCOSEdgeCompositeArmed ? 1 : 0,
+                completionNow]];
             return;
         }
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Edge: bar fade-in completed hold=%.2f edge.comp=%d t=%.3f",
+            hold, LCOSEdgeWindowFirstComposite > 0 ? 1 : 0, completionNow]];
         // hold 从真正开始淡入（上屏之后）算起。
         [self performSelector:@selector(fadeEdgeBar) withObject:nil afterDelay:MAX(0.3, hold)];
     }];
