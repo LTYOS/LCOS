@@ -9,6 +9,15 @@
 #import <QuartzCore/QuartzCore.h>
 #import <objc/message.h>
 
+/// 宿主悬浮 Dock 的可见性三态。不能再用 respondsToSelector(@"isVisible"/@"isDockHidden")：
+/// LiveContainer 里它们是 @Published 的 Swift 属性，没有 @objc，selector 根本不存在；
+/// 旧实现恒返回 NO，把"不知道"当成了"没有显示"。
+typedef NS_ENUM(NSInteger, LCOSHostDockVisibility) {
+    LCOSHostDockVisibilityUnknown = 0,
+    LCOSHostDockVisibilityHidden = 1,
+    LCOSHostDockVisibilityVisible = 2,
+};
+
 @interface LCOSVirtualWindowCoordinator ()
 @property (nonatomic, assign) BOOL hooksInstalled;
 @property (nonatomic, assign) BOOL windowHooksInstalled;
@@ -32,10 +41,9 @@
 @property (nonatomic, strong) NSTimer *hostTransformTimer;
 /// 首帧前被整层藏起来的、由桌面启动的任务视图（等任务登记后由 shell 淡入）。
 @property (nonatomic, strong) NSHashTable<UIView *> *deferredAppearanceTasks;
+/// 宿主 chrome（Dock/窗口条）抑制旗标：从启动请求或 DecoratedAppScene 的
+/// setupDecoratedView 之前立起，直到回到原生界面且没有前台 LCOS 任务才放开。
 @property (nonatomic, assign) BOOL chromeSuppressed;
-/// 启动请求一发出就立起来的抑制旗标：宿主在建窗口时自己会 showDock，
-/// 必须在那之前挡住（冷启动第一个应用漏 Dock 就是它没立起来）。
-@property (nonatomic, assign) BOOL launchChromeSuppressed;
 @property (nonatomic, assign) BOOL LCOSForeground;
 @property (nonatomic, assign) NSUInteger transitionGeneration;
 /// 前台期间被锁定的任务（装饰控制器）。宿主每次写 settings / 约束之后，
@@ -50,9 +58,10 @@
 /// 其它正在后台的客进程仍按宿主自己的窗口化规则写，不会被误钉成全屏安全区。
 @property (nonatomic, strong) NSHashTable *pinnedGuestScenes;
 @property (nonatomic, assign) CFTimeInterval lastGeometryCorrectionLog;
-/// v1.0.191 Dock 视图级抑制：宿主的 hideDock 是异步/带弹簧动画的，光看 isVisible
-/// 不够。直接拿到 MultitaskDockManager.hostingController.view，强制 hidden + 清动画，
-/// 并在客应用初始化回调后的第 0/1/2 个 runloop 及 superview 变化时复检。
+/// v1.0.192 Dock 视图级抑制：不再反射 MultitaskDockManager 的 Swift hostingController
+/// ivar（实机上取不到，导致长期 nil 假成功）。改为在已连接场景窗口的直接子视图里
+/// 按几何/类名识别宿主 Dock（紧凑、贴左右边缘的 SwiftUI UIHostingView），缓存并
+/// hook didMoveToSuperview；由 hideDock 与全量显示入口的 swizzle 共同挡住显示。
 @property (nonatomic, weak) UIView *cachedHostDockView;
 @property (nonatomic, assign) BOOL weHidHostDockView;
 - (UIViewController *)controllerForTaskView:(UIView *)view;
@@ -86,9 +95,15 @@
 - (void)setHostChromeSuppressed:(BOOL)suppressed controller:(UIViewController *)controller;
 - (BOOL)isHostDockVisible;
 - (BOOL)isHostDockViewOffscreen;
+- (LCOSHostDockVisibility)hostDockVisibilityState;
+- (NSString *)hostDockVisibilityName;
 - (BOOL)isDockSuppressionActive;
 - (UIView *)hostDockView;
-- (id)hostingControllerOfDockManager;
+- (void)captureHostDockViewIfNeeded;
+- (BOOL)isHostDockViewCandidate:(UIView *)view inWindow:(UIWindow *)window;
+- (NSArray<UIWindow *> *)hostDockWindows;
+- (NSSet<UIView *> *)hostDockWindowSubviews;
+- (void)scheduleHostDockViewCaptureAfterShowWithBefore:(NSSet<UIView *> *)before tag:(NSString *)tag;
 - (void)forceHideHostDockViewWithTag:(NSString *)tag;
 - (void)suppressHostDockViewIfNeededWithTag:(NSString *)tag;
 - (void)restoreHostDockViewIfNeededWithTag:(NSString *)tag;
@@ -113,6 +128,10 @@
 
 static void (*orig_showDock)(id, SEL);
 static void (*orig_hideDock)(id, SEL);
+static void (*orig_showDockFromHidden)(id, SEL);
+static void (*orig_toggleDockVisibility)(id, SEL);
+static void (*orig_toggleDockCollapse)(id, SEL);
+static void (*orig_hideDockToSide)(id, SEL);
 static void (*orig_setupDecoratedView)(id, SEL);
 static void (*orig_updateVerticalConstraints)(id, SEL);
 static void (*orig_windowDidLayoutSubviews)(id, SEL);
@@ -139,6 +158,10 @@ static NSMutableDictionary<NSString *, NSValue *> *LCOSDockViewOriginalDidMove =
 static void LCOSDockViewDidMoveToSuperview(id self, SEL _cmd);
 static void LCOSHideDock(id self, SEL _cmd);
 static void LCOSShowDock(id self, SEL _cmd);
+static void LCOSShowDockFromHidden(id self, SEL _cmd);
+static void LCOSToggleDockVisibility(id self, SEL _cmd);
+static void LCOSToggleDockCollapse(id self, SEL _cmd);
+static void LCOSHideDockToSide(id self, SEL _cmd);
 static void LCOSSetupDecoratedView(id self, SEL _cmd);
 static void LCOSUpdateVerticalConstraints(id self, SEL _cmd);
 static void LCOSWindowDidLayoutSubviews(id self, SEL _cmd);
@@ -186,6 +209,23 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
     Method method = class_getInstanceMethod(cls, selector);
     if (!method) return NO;
     if (original && !*original) *original = (void *)method_getImplementation(method);
+    method_setImplementation(method, replacement);
+    return YES;
+}
+
+/// 只替换无参数、返回 void 的 @objc 方法；present 用来区分"类上没有这个 selector"
+/// 与"有但签名不对"。类上没有的入口记为 absent，不写假成功日志。
+static BOOL LCOSHookVoidSelector(Class cls, NSString *selectorName, IMP replacement,
+                                 void **original, BOOL *present) {
+    if (present) *present = NO;
+    if (!cls || selectorName.length == 0) return NO;
+    SEL selector = NSSelectorFromString(selectorName);
+    Method method = class_getInstanceMethod(cls, selector);
+    if (!method) return NO;
+    if (present) *present = YES;
+    NSMethodSignature *signature = [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(method)];
+    if (!signature || signature.numberOfArguments != 2 || signature.methodReturnType[0] != 'v') return NO;
+    if (original) *original = (void *)method_getImplementation(method);
     method_setImplementation(method, replacement);
     return YES;
 }
@@ -328,25 +368,41 @@ static void LCOSDockViewDidMoveToSuperview(id self, SEL _cmd) {
         });
         return;
     }
-    SEL show = NSSelectorFromString(@"showDock");
-    SEL hide = NSSelectorFromString(@"hideDock");
-    Method showMethod = class_getInstanceMethod(dock, show);
-    Method hideMethod = class_getInstanceMethod(dock, hide);
-    if (!showMethod || !hideMethod) {
-        [[LCOSLogManager sharedManager] forceLog:@"LCOS Window: host Dock hooks unavailable; task layout remains host-owned"];
+    BOOL showPresent = NO;
+    BOOL hidePresent = NO;
+    BOOL showHooked = LCOSHookVoidSelector(dock, @"showDock", (IMP)LCOSShowDock,
+                                           (void **)&orig_showDock, &showPresent);
+    BOOL hideHooked = LCOSHookVoidSelector(dock, @"hideDock", (IMP)LCOSHideDock,
+                                           (void **)&orig_hideDock, &hidePresent);
+    if (!showHooked || !hideHooked) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Window: host Dock hooks unavailable show.present=%d show.ok=%d hide.present=%d hide.ok=%d",
+            showPresent ? 1 : 0, showHooked ? 1 : 0, hidePresent ? 1 : 0, hideHooked ? 1 : 0]];
         return;
     }
-    Method methods[] = { showMethod, hideMethod };
-    for (NSUInteger index = 0; index < 2; index++) {
-        NSMethodSignature *signature = [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(methods[index])];
-        if (signature.numberOfArguments != 2 || signature.methodReturnType[0] != 'v') return;
-    }
-    orig_showDock = (void (*)(id, SEL))method_getImplementation(showMethod);
-    orig_hideDock = (void (*)(id, SEL))method_getImplementation(hideMethod);
-    method_setImplementation(showMethod, (IMP)LCOSShowDock);
-    method_setImplementation(hideMethod, (IMP)LCOSHideDock);
+    NSMutableArray<NSString *> *installed = [NSMutableArray arrayWithObjects:@"showDock", @"hideDock", nil];
+    NSMutableArray<NSString *> *absent = [NSMutableArray array];
+    NSMutableArray<NSString *> *invalid = [NSMutableArray array];
+    void (^hookOptional)(NSString *, IMP, void **) = ^(NSString *name, IMP imp, void **original) {
+        BOOL present = NO;
+        if (LCOSHookVoidSelector(dock, name, imp, original, &present)) {
+            [installed addObject:name];
+        } else if (present) {
+            [invalid addObject:name];
+        } else {
+            [absent addObject:name];
+        }
+    };
+    hookOptional(@"showDockFromHidden", (IMP)LCOSShowDockFromHidden, (void **)&orig_showDockFromHidden);
+    hookOptional(@"toggleDockVisibility", (IMP)LCOSToggleDockVisibility, (void **)&orig_toggleDockVisibility);
+    hookOptional(@"toggleDockCollapse", (IMP)LCOSToggleDockCollapse, (void **)&orig_toggleDockCollapse);
+    hookOptional(@"hideDockToSide", (IMP)LCOSHideDockToSide, (void **)&orig_hideDockToSide);
     self.hooksInstalled = YES;
-    [[LCOSLogManager sharedManager] forceLog:@"LCOS Window: verified host Dock visibility hooks installed"];
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Window: host Dock hooks installed=%@ absent=%@ invalid=%@",
+        [installed componentsJoinedByString:@","],
+        absent.count ? [absent componentsJoinedByString:@","] : @"-",
+        invalid.count ? [invalid componentsJoinedByString:@","] : @"-"]];
 }
 
 // The proven fullscreen multitasking implementation takes the window over at the
@@ -1004,57 +1060,157 @@ static void LCOSDockViewDidMoveToSuperview(id self, SEL _cmd) {
 
 // MARK: - Dock / chrome
 
-- (id)hostingControllerOfDockManager {
-    id manager = [self dockManager];
-    if (!manager) return nil;
-    Class cls = object_getClass(manager);
-    while (cls && cls != NSObject.class) {
-        unsigned int count = 0;
-        Ivar *ivars = class_copyIvarList(cls, &count);
-        id found = nil;
-        for (unsigned int index = 0; index < count; index++) {
-            const char *name = ivar_getName(ivars[index]);
-            if (!name || !strstr(name, "hostingController")) continue;
-            const char *type = ivar_getTypeEncoding(ivars[index]);
-            if (!type || type[0] != '@') continue;
-            found = object_getIvar(manager, ivars[index]);
-            if (found) break;
+- (BOOL)isHostDockViewCandidate:(UIView *)view inWindow:(UIWindow *)window {
+    if (!view || !window) return NO;
+    if (view == window.rootViewController.view) return NO;
+    CGRect frame = view.frame;
+    CGSize windowSize = window.bounds.size;
+    if (windowSize.width <= 0 || windowSize.height <= 0) return NO;
+    if (CGRectIsEmpty(frame) || frame.size.width < 24.0 || frame.size.height < 40.0) return NO;
+    if (frame.size.width > windowSize.width * 0.5 || frame.size.height > windowSize.height * 0.95) return NO;
+    BOOL touchesLeft = CGRectGetMinX(frame) <= 90.0;
+    BOOL touchesRight = CGRectGetMaxX(frame) >= windowSize.width - 90.0;
+    if (!touchesLeft && !touchesRight) return NO;
+    // 宿主的 Dock 是 MultitaskDockManager.setupDockView 里建出来的
+    // UIHostingController<AnyView>.view，直接 addSubview 到 keyWindow。
+    // Swift 的 hostingController 是 internal，不反射；按 SwiftUI 宿主视图类名
+    // 或它指向的 UIHostingController responder 识别。
+    NSString *className = NSStringFromClass(view.class);
+    BOOL hostingLike = [className rangeOfString:@"HostingView"].location != NSNotFound
+                    || [className rangeOfString:@"Dock"].location != NSNotFound;
+    if (!hostingLike) {
+        UIResponder *responder = view.nextResponder;
+        for (NSUInteger depth = 0; responder && depth < 3; depth++, responder = responder.nextResponder) {
+            if ([responder isKindOfClass:UIViewController.class]) {
+                NSString *controllerClass = NSStringFromClass(responder.class);
+                if ([controllerClass rangeOfString:@"HostingController"].location != NSNotFound
+                    || [controllerClass rangeOfString:@"Dock"].location != NSNotFound) {
+                    hostingLike = YES;
+                }
+                break;
+            }
+            if ([responder isKindOfClass:UIWindow.class]) break;
         }
-        if (ivars) free(ivars);
-        if (found) return found;
-        cls = class_getSuperclass(cls);
     }
-    return nil;
+    return hostingLike;
+}
+
+- (NSArray<UIWindow *> *)hostDockWindows {
+    // MultitaskDockView.keyWindow 取的是
+    // (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.windows.first，
+    // 不一定是 isKeyWindow；LCOS 桌面活跃时 overlay 也可能拿到 key。
+    // 所以 Dock 视图捕获必须遍历所有已连接场景的 window，不能只查当前 keyWindow。
+    NSMutableArray<UIWindow *> *windows = [NSMutableArray array];
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class]) continue;
+        for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+            if (window && ![windows containsObject:window]) [windows addObject:window];
+        }
+    }
+    return windows;
 }
 
 - (UIView *)hostDockView {
-    id hosting = [self hostingControllerOfDockManager];
-    UIView *view = nil;
-    if ([hosting isKindOfClass:UIViewController.class]) {
-        UIViewController *controller = (UIViewController *)hosting;
-        if (!controller.isViewLoaded) {
-            self.cachedHostDockView = nil;
-            return nil;
+    // 缓存只在对象释放时失效（weak）。宿主换 hostingController 时旧视图会被释放，
+    // 下次调用自然重新扫描；不再每次穿过 ivar 反射。
+    if (self.cachedHostDockView) return self.cachedHostDockView;
+    UIView *candidate = nil;
+    UIView *fallback = nil;
+    for (UIWindow *window in [self hostDockWindows]) {
+        for (UIView *view in window.subviews) {
+            if (![self isHostDockViewCandidate:view inWindow:window]) continue;
+            if (!view.hidden && view.alpha > 0.001) {
+                candidate = view;
+                break;
+            }
+            if (!fallback) fallback = view;
         }
-        view = controller.view;
-    } else if ([hosting isKindOfClass:UIView.class]) {
-        view = (UIView *)hosting;
+        if (candidate) break;
     }
-    self.cachedHostDockView = view;
-    return view;
+    if (!candidate) candidate = fallback;
+    if (!candidate) return nil;
+    self.cachedHostDockView = candidate;
+    [self installDockViewSuperviewHookIfPossible];
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Window: dock view captured class=%@ frame=%@ hidden=%d alpha=%.2f t=%.3f",
+        NSStringFromClass(candidate.class), NSStringFromCGRect(candidate.frame),
+        candidate.hidden ? 1 : 0, candidate.alpha, CACurrentMediaTime()]];
+    return candidate;
+}
+
+- (void)captureHostDockViewIfNeeded {
+    (void)[self hostDockView];
+}
+
+- (NSSet<UIView *> *)hostDockWindowSubviews {
+    NSMutableSet<UIView *> *subviews = [NSMutableSet set];
+    for (UIWindow *window in [self hostDockWindows]) {
+        [subviews addObjectsFromArray:window.subviews];
+    }
+    return subviews;
+}
+
+- (void)scheduleHostDockViewCaptureAfterShowWithBefore:(NSSet<UIView *> *)before tag:(NSString *)tag {
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        LCOSVirtualWindowCoordinator *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        UIView *candidate = nil;
+        for (UIWindow *window in [strongSelf hostDockWindows]) {
+            for (UIView *view in window.subviews) {
+                if ([before containsObject:view]) continue;
+                if (![strongSelf isHostDockViewCandidate:view inWindow:window]) continue;
+                candidate = view;
+                break;
+            }
+            if (candidate) break;
+        }
+        if (candidate) {
+            strongSelf.cachedHostDockView = candidate;
+            [strongSelf installDockViewSuperviewHookIfPossible];
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"LCOS Window: dock view captured tag=%@ class=%@ frame=%@ t=%.3f",
+                tag ?: @"-", NSStringFromClass(candidate.class), NSStringFromCGRect(candidate.frame),
+                CACurrentMediaTime()]];
+        } else {
+            [strongSelf captureHostDockViewIfNeeded];
+        }
+        if ([strongSelf isDockSuppressionActive]) {
+            [strongSelf suppressHostDockViewIfNeededWithTag:tag];
+        }
+    });
 }
 
 - (BOOL)isDockSuppressionActive {
-    return self.LCOSForeground || self.chromeSuppressed || self.launchChromeSuppressed;
+    return self.LCOSForeground || self.chromeSuppressed;
+}
+
+- (LCOSHostDockVisibility)hostDockVisibilityState {
+    id manager = [self dockManager];
+    if (!manager) return LCOSHostDockVisibilityUnknown;
+    UIView *view = [self hostDockView];
+    if (!view) return LCOSHostDockVisibilityUnknown;
+    if (view.hidden || !view.window) return LCOSHostDockVisibilityHidden;
+    CALayer *presentation = view.layer.presentationLayer ?: view.layer;
+    if (!presentation || presentation.opacity <= 0.001) return LCOSHostDockVisibilityHidden;
+    CGRect frameInWindow = [view convertRect:view.bounds toView:view.window];
+    if (CGRectIsEmpty(CGRectIntersection(frameInWindow, view.window.bounds))) {
+        return LCOSHostDockVisibilityHidden;
+    }
+    return LCOSHostDockVisibilityVisible;
+}
+
+- (NSString *)hostDockVisibilityName {
+    switch ([self hostDockVisibilityState]) {
+        case LCOSHostDockVisibilityHidden: return @"hidden";
+        case LCOSHostDockVisibilityVisible: return @"visible";
+        default: return @"unknown";
+    }
 }
 
 - (BOOL)isHostDockViewOffscreen {
-    UIView *view = self.cachedHostDockView ?: [self hostDockView];
-    if (!view) return YES;
-    if (view.hidden) return YES;
-    if (!view.window) return YES;
-    if (view.alpha <= 0.001) return YES;
-    return NO;
+    if (![self hostDockView]) return NO; // nil 不等于已隐藏：不能把取不到视图当作成功。
+    return [self hostDockVisibilityState] == LCOSHostDockVisibilityHidden;
 }
 
 - (void)installDockViewSuperviewHookIfPossible {
@@ -1099,7 +1255,8 @@ static void LCOSDockViewDidMoveToSuperview(id self, SEL _cmd) {
     UIView *view = self.cachedHostDockView ?: [self hostDockView];
     if (!view) return;
     BOOL wasHidden = view.hidden;
-    BOOL wasOffscreen = wasHidden || !view.window || view.alpha <= 0.001;
+    CALayer *presentation = view.layer.presentationLayer ?: view.layer;
+    BOOL wasOffscreen = wasHidden || !view.window || presentation.opacity <= 0.001;
     BOOL hadAnimations = view.layer.animationKeys.count > 0;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
@@ -1141,10 +1298,19 @@ static void LCOSDockViewDidMoveToSuperview(id self, SEL _cmd) {
 
 - (void)restoreHostDockViewIfNeededWithTag:(NSString *)tag {
     if (!self.weHidHostDockView) return;
-    self.weHidHostDockView = NO;
+    // 抑制仍生效（LCOS 桌面/应用前台）时不得恢复，否则下一次 showDock 之前
+    // Dock 会先露一帧；等真正放开后再恢复。
+    if ([self isDockSuppressionActive]) return;
     UIView *view = self.cachedHostDockView ?: [self hostDockView];
-    if (!view) return;
-    if (!view.hidden) return;
+    if (!view) {
+        self.weHidHostDockView = NO;
+        return;
+    }
+    if (!view.hidden) {
+        self.weHidHostDockView = NO;
+        return;
+    }
+    self.weHidHostDockView = NO;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     view.hidden = NO;
@@ -1158,25 +1324,30 @@ static void LCOSDockViewDidMoveToSuperview(id self, SEL _cmd) {
 - (NSString *)dockManagerStateString {
     id manager = [self dockManager];
     UIView *view = self.cachedHostDockView ?: [self hostDockView];
-    SEL visibleSel = NSSelectorFromString(@"isVisible");
-    SEL hiddenSel = NSSelectorFromString(@"isDockHidden");
-    BOOL hasVisible = manager && [manager respondsToSelector:visibleSel];
-    BOOL visible = hasVisible ? ((BOOL (*)(id, SEL))objc_msgSend)(manager, visibleSel) : NO;
-    BOOL hasHidden = manager && [manager respondsToSelector:hiddenSel];
-    BOOL hidden = hasHidden ? ((BOOL (*)(id, SEL))objc_msgSend)(manager, hiddenSel) : NO;
+    LCOSHostDockVisibility visibility = [self hostDockVisibilityState];
+    NSString *state = visibility == LCOSHostDockVisibilityVisible ? @"visible"
+                    : visibility == LCOSHostDockVisibilityHidden ? @"hidden" : @"unknown";
+    // isCollapsed 是 LiveContainer 里唯一带 @objc 的 Dock 状态属性（展开/折叠形状），
+    // 它不是可见性；旧日志里的 isVisible/dockHidden 两个 selector 在本体恒为 0，已删。
+    SEL collapsedSel = NSSelectorFromString(@"isCollapsed");
+    BOOL hasCollapsed = manager && [manager respondsToSelector:collapsedSel];
+    BOOL collapsed = hasCollapsed ? ((BOOL (*)(id, SEL))objc_msgSend)(manager, collapsedSel) : NO;
+    CALayer *presentation = view ? (view.layer.presentationLayer ?: view.layer) : nil;
     return [NSString stringWithFormat:
-        @"dock.manager=%d isVisible.sel=%d isVisible=%d isDockHidden.sel=%d isDockHidden=%d "
-        @"dock.v.h=%d dock.v.a=%.2f dock.v.win=%d dock.v.anims=%lu",
-        manager ? 1 : 0, hasVisible ? 1 : 0, visible ? 1 : 0,
-        hasHidden ? 1 : 0, hidden ? 1 : 0,
+        @"dock.manager=%d dock.state=%@ dock.v=%@ isCollapsed.sel=%d isCollapsed=%d "
+        @"dock.v.h=%d dock.v.a=%.2f dock.v.pa=%.2f dock.v.win=%d dock.v.anims=%lu",
+        manager ? 1 : 0, state,
+        view ? NSStringFromClass(view.class) : @"nil",
+        hasCollapsed ? 1 : 0, collapsed ? 1 : 0,
         view ? (view.hidden ? 1 : 0) : -1, view ? view.alpha : -1.0,
+        presentation ? presentation.opacity : -1.0,
         view ? (view.window ? 1 : 0) : -1,
         (unsigned long)(view.layer.animationKeys.count)];
 }
 
 - (NSString *)dockProbeStateString {
-    return [[self dockManagerStateString] stringByAppendingFormat:@" dock.v=%@",
-            self.cachedHostDockView ? NSStringFromClass(self.cachedHostDockView.class) : @"nil"];
+    // 状态串本身已含 dock.v 类名与三态可见性，不再重复追加第二个 dock.v。
+    return [self dockManagerStateString];
 }
 
 - (UIWindow *)keyWindowForGestureCheck {
@@ -1233,60 +1404,66 @@ static void LCOSDockViewDidMoveToSuperview(id self, SEL _cmd) {
 }
 
 - (BOOL)isHostDockVisible {
-    id manager = [self dockManager];
-    if (!manager) return NO;
-    // Swift 的 @Published var isVisible 暴露成 isVisible；老一点的写法是 isDockHidden。
-    SEL visible = NSSelectorFromString(@"isVisible");
-    if ([manager respondsToSelector:visible]) {
-        return ((BOOL (*)(id, SEL))objc_msgSend)(manager, visible);
-    }
-    SEL hidden = NSSelectorFromString(@"isDockHidden");
-    if ([manager respondsToSelector:hidden]) {
-        return !((BOOL (*)(id, SEL))objc_msgSend)(manager, hidden);
-    }
-    return NO;
+    return [self hostDockVisibilityState] == LCOSHostDockVisibilityVisible;
 }
 
-// 立刻把宿主 Dock 收起来（不等动画、不等它自己收）：返回是否已经确认不可见。
-// v1.0.173 之前这里读的是 isCollapsed——那是 Dock 的"展开/折叠形状"，不是可见性，
-// 冷启动时它恒为真，于是整段 hideDock 被跳过，开窗那 140–160ms 里宿主 Dock
-// 就露在屏上（真机"冷启动第一个应用漏 Dock"）。
+// 立刻把宿主 Dock 收起来（不等动画、不等它自己收）：返回是否已经确认视图不可见。
+// 先扫宿主窗口再调 hideDock：hideDock 的异步动画会先改 alpha/位置，若调用后
+// 才扫可能拿不到还挂在宿主窗口上的 Dock 视图。没有捕获到视图时如实返回 NO，
+// 由调用方按 absent（屏幕上没有 Dock 视图）处理，不再用 nil 伪装成 hidden。
 - (BOOL)hideHostDockImmediately {
     id manager = [self dockManager];
+    [self captureHostDockViewIfNeeded];
     SEL hide = NSSelectorFromString(@"hideDock");
     if (manager && [manager respondsToSelector:hide]) {
         LCOSRunHostAnimationFree(^{
             ((void (*)(id, SEL))objc_msgSend)(manager, hide);
         });
     }
+    [self captureHostDockViewIfNeeded];
     [self forceHideHostDockViewWithTag:@"hideImmediately"];
-    return ![self isHostDockVisible] && [self isHostDockViewOffscreen];
+    // manager 不在时 state 是 unknown，但视图已被我们强制 hidden，这就是"不可见"。
+    UIView *view = self.cachedHostDockView ?: [self hostDockView];
+    if (!view) return NO;
+    return view.hidden || [self hostDockVisibilityState] == LCOSHostDockVisibilityHidden;
 }
 
 - (void)prepareHostForFullscreenCreationWithCompletion:(void (^)(BOOL hidden))completion {
     if (!completion) return;
     BOOL hidden = [self hideHostDockImmediately];
+    UIView *dockView = self.cachedHostDockView ?: [self hostDockView];
+    BOOL absent = (dockView == nil);
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launch: host dock hidden before creation=%d visible=%d offscreen=%d t=%.3f %@",
-        hidden ? 1 : 0, [self isHostDockVisible] ? 1 : 0, [self isHostDockViewOffscreen] ? 1 : 0,
-        CACurrentMediaTime(), [self dockManagerStateString]]];
+        @"LCOS Launch: host dock before creation hidden=%d absent=%d state=%@ visible=%d offscreen=%d dockView=%d t=%.3f %@",
+        hidden ? 1 : 0, absent ? 1 : 0, [self hostDockVisibilityName],
+        [self isHostDockVisible] ? 1 : 0, [self isHostDockViewOffscreen] ? 1 : 0,
+        dockView ? 1 : 0, CACurrentMediaTime(), [self dockManagerStateString]]];
+    // absent 表示宿主窗口上确实没有捕获到 Dock 视图；此时不能宣称 hidden，
+    // 但也没有任何待隐藏的在屏 Dock，不白等 200ms；新显示入口已被抑制 hook 挡住。
+    if (hidden || absent) {
+        completion(YES);
+        return;
+    }
     [self waitForHostDockHideAttempt:0 completion:completion];
 }
 
 - (void)waitForHostDockHideAttempt:(NSUInteger)attempt completion:(void (^)(BOOL hidden))completion {
-    if (![self isHostDockVisible] && [self isHostDockViewOffscreen]) {
+    UIView *dockView = self.cachedHostDockView ?: [self hostDockView];
+    LCOSHostDockVisibility visibility = [self hostDockVisibilityState];
+    if (!dockView || dockView.hidden || visibility == LCOSHostDockVisibilityHidden) {
         if (attempt > 0) {
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                @"LCOS Launch: host dock hidden before creation waits=%lu t=%.3f %@",
-                (unsigned long)attempt, CACurrentMediaTime(), [self dockManagerStateString]]];
+                @"LCOS Launch: host dock hidden before creation waits=%lu absent=%d state=%@ t=%.3f %@",
+                (unsigned long)attempt, dockView ? 0 : 1, [self hostDockVisibilityName],
+                CACurrentMediaTime(), [self dockManagerStateString]]];
         }
         completion(YES);
         return;
     }
     if (attempt >= 10) {
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"LCOS Launch: host dock still visible before creation t=%.3f %@",
-            CACurrentMediaTime(), [self dockManagerStateString]]];
+            @"LCOS Launch: host dock still visible before creation state=%@ t=%.3f %@",
+            [self hostDockVisibilityName], CACurrentMediaTime(), [self dockManagerStateString]]];
         completion(NO);
         return;
     }
@@ -1298,14 +1475,14 @@ static void LCOSDockViewDidMoveToSuperview(id self, SEL _cmd) {
 
 - (void)setHostChromeSuppressed:(BOOL)suppressed controller:(UIViewController *)controller {
     id manager = [self dockManager];
-    if (self.chromeSuppressed == suppressed && self.launchChromeSuppressed == suppressed) {
-        // 已经抑制过：只在宿主真的又把 Dock 放回来时才再收一次。以前这里无条件
+    if (self.chromeSuppressed == suppressed) {
+        // 已经抑制过：只在宿主真的又把 Dock 摆出来时才再收一次。以前这里无条件
         // hideDock，而 -activateTask: 一次打开会跑两遍、每遍再复查两次——落地后
         // 0.06–0.36 秒里宿主被反复要求隐藏悬浮条，那就是"落地后又动一下"的来源。
         if (suppressed) {
-            // 只有宿主真的又把 Dock 摆出来（或 manager 标记可见）才再收一次；
-            // 重复的 set YES 不再无条件 hideDock，避免落地后反复动 Dock。
-            if ([self isHostDockVisible] || ![self isHostDockViewOffscreen]) {
+            // 只有可见性三态确认是 visible 才再收一次；unknown/hidden 都不再
+            // 反复调 hideDock（旧条件在 nil 上会一直成立）。
+            if ([self isHostDockVisible]) {
                 [self hideHostDockImmediately];
             }
         } else if (![self isDockSuppressionActive]) {
@@ -1316,7 +1493,6 @@ static void LCOSDockViewDidMoveToSuperview(id self, SEL _cmd) {
         return;
     }
     self.chromeSuppressed = suppressed;
-    self.launchChromeSuppressed = suppressed;
     SEL visibility = NSSelectorFromString(suppressed ? @"hideDock" : @"showDock");
     self.transitionGeneration++;
     NSUInteger generation = self.transitionGeneration;
@@ -1343,32 +1519,74 @@ static void LCOSDockViewDidMoveToSuperview(id self, SEL _cmd) {
     if (self.configuredTasks.count == 0) [self setHostChromeSuppressed:NO controller:nil];
 }
 
-static void LCOSShowDock(id self, SEL _cmd) {
+static void LCOSHandleDockShowEntry(id self, SEL _cmd, NSString *entryName, void (*original)(id, SEL)) {
     LCOSVirtualWindowCoordinator *coordinator = [LCOSVirtualWindowCoordinator shared];
     BOOL suppressed = [coordinator isDockSuppressionActive];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Window: dock showDock called suppressed=%d t=%.3f %@",
-        suppressed ? 1 : 0, CACurrentMediaTime(), [coordinator dockManagerStateString]]];
-    // 抑制期间直接不显示。先让宿主的 showDock 播一遍入场弹簧、再把它藏回去，
-    // 用户看到的就是"dock 图标隐藏动画"——原生列表启动应用时尤其明显。
+        @"LCOS Window: dock %@ called suppressed=%d t=%.3f %@",
+        entryName, suppressed ? 1 : 0, CACurrentMediaTime(), [coordinator dockManagerStateString]]];
+    // 抑制期间所有显示/形状入口都直接挡掉。先让宿主的入口播一遍入场弹簧、再把它
+    // 藏回去，用户看到的就是"dock 图标隐藏动画"——原生列表启动应用时尤其明显。
     if (suppressed) {
-        [coordinator suppressHostDockViewIfNeededWithTag:@"showDock"];
-        [coordinator logKeyWindowGesturesWithTag:@"showDock"];
+        [coordinator captureHostDockViewIfNeeded];
+        [coordinator suppressHostDockViewIfNeededWithTag:entryName];
+        [coordinator logKeyWindowGesturesWithTag:entryName];
         return;
     }
-    // 抑制结束时若视图还保持 hidden，这里在宿主真正 showDock 之前补一次恢复，
+    // 抑制结束时若视图还保持 hidden，这里在宿主真正显示之前补一次恢复，
     // 否则宿主把 alpha/位置动画到可见了，视图仍然被 hidden 挡着。
-    [coordinator restoreHostDockViewIfNeededWithTag:@"showDock"];
-    if (orig_showDock) orig_showDock(self, _cmd);
-    [coordinator logKeyWindowGesturesWithTag:@"showDock-after"];
+    [coordinator restoreHostDockViewIfNeededWithTag:entryName];
+    NSSet<UIView *> *before = [coordinator hostDockWindowSubviews];
+    if (original) original(self, _cmd);
+    [coordinator scheduleHostDockViewCaptureAfterShowWithBefore:before
+                                                           tag:[entryName stringByAppendingString:@"-after"]];
+    [coordinator logKeyWindowGesturesWithTag:[entryName stringByAppendingString:@"-after"]];
+}
+
+static void LCOSShowDock(id self, SEL _cmd) {
+    LCOSHandleDockShowEntry(self, _cmd, @"showDock", orig_showDock);
+}
+
+static void LCOSShowDockFromHidden(id self, SEL _cmd) {
+    LCOSHandleDockShowEntry(self, _cmd, @"showDockFromHidden", orig_showDockFromHidden);
+}
+
+static void LCOSToggleDockVisibility(id self, SEL _cmd) {
+    LCOSHandleDockShowEntry(self, _cmd, @"toggleDockVisibility", orig_toggleDockVisibility);
+}
+
+static void LCOSToggleDockCollapse(id self, SEL _cmd) {
+    LCOSHandleDockShowEntry(self, _cmd, @"toggleDockCollapse", orig_toggleDockCollapse);
+}
+
+static void LCOSHideDockToSide(id self, SEL _cmd) {
+    LCOSVirtualWindowCoordinator *coordinator = [LCOSVirtualWindowCoordinator shared];
+    BOOL suppressed = [coordinator isDockSuppressionActive];
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Window: dock hideDockToSide called suppressed=%d t=%.3f %@",
+        suppressed ? 1 : 0, CACurrentMediaTime(), [coordinator dockManagerStateString]]];
+    if (suppressed) {
+        [coordinator captureHostDockViewIfNeeded];
+    }
+    if (orig_hideDockToSide) orig_hideDockToSide(self, _cmd);
+    if ([coordinator isDockSuppressionActive]) {
+        [coordinator suppressHostDockViewIfNeededWithTag:@"hideDockToSide"];
+    }
+    [coordinator logKeyWindowGesturesWithTag:@"hideDockToSide-after"];
 }
 
 static void LCOSHideDock(id self, SEL _cmd) {
     LCOSVirtualWindowCoordinator *coordinator = [LCOSVirtualWindowCoordinator shared];
+    BOOL suppressed = [coordinator isDockSuppressionActive];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"LCOS Window: dock hideDock called suppressed=%d t=%.3f %@",
-        [coordinator isDockSuppressionActive] ? 1 : 0, CACurrentMediaTime(),
+        suppressed ? 1 : 0, CACurrentMediaTime(),
         [coordinator dockManagerStateString]]];
+    // 宿主自己调 hideDock（不是我们从 hideHostDockImmediately 调）时，视图此时还
+    // 在宿主窗口上；先捕获，后面的异步隐藏动画结束时仍能强制 hidden。
+    if (suppressed) {
+        [coordinator captureHostDockViewIfNeeded];
+    }
     if (orig_hideDock) orig_hideDock(self, _cmd);
     if ([coordinator isDockSuppressionActive]) {
         [coordinator suppressHostDockViewIfNeededWithTag:@"hideDock"];
@@ -1379,8 +1597,15 @@ static void LCOSHideDock(id self, SEL _cmd) {
 // MARK: - Host presentation hooks
 
 static void LCOSSetupDecoratedView(id self, SEL _cmd) {
+    LCOSVirtualWindowCoordinator *coordinator = [LCOSVirtualWindowCoordinator shared];
+    // initWindowName... 的顺序是 setupDecoratedView 之后立刻 addRunningApp:，
+    // 后者虽然异步，但会先 showDock。必须在 orig_setupDecoratedView 之前立旗，
+    // 否则原生列表冷启动存在抑制空窗（v1.0.191 首个应用漏 Dock 的窗口就在这里）。
+    if ([self isKindOfClass:UIViewController.class]) {
+        [coordinator setHostChromeSuppressed:YES controller:(UIViewController *)self];
+    }
     if (orig_setupDecoratedView) orig_setupDecoratedView(self, _cmd);
-    [[LCOSVirtualWindowCoordinator shared] applyStructuralFullscreenToWindow:self allowLayout:YES];
+    [coordinator applyStructuralFullscreenToWindow:self allowLayout:YES];
 }
 
 static void LCOSUpdateVerticalConstraints(id self, SEL _cmd) {
@@ -1800,9 +2025,8 @@ static void LCOSFBSceneUpdate(id self, SEL _cmd, id block) {
         // host finishes its own activation pass for this task.
         [self applyStructuralFullscreenToWindow:controller allowLayout:YES];
         // 宿主自己重排时会把 Dock 又放回来：每次激活（含前置已有任务）都重申，
-        // 并在 0.30/0.6 秒各复查一次。第一次复查原来在 0.15 秒——正好压在
-        // 出场缩放的中间，等于在动画里跑一遍宿主的 dock/chrome 逻辑，起步掉帧。
-        [self setHostChromeSuppressed:YES controller:controller];
+        // 并在 0.35 秒后复查一次（这里原先还紧跟一次重复的 set YES，已删）。
+        // 复查不能压在出场缩放中间，否则等于在动画里跑一遍宿主的 dock/chrome 逻辑。
         __weak LCOSVirtualWindowCoordinator *weakDockSelf = self;
         __weak UIViewController *weakDockController = controller;
         // v1.0.172：以前是 0.30 / 0.60 两次复查，而且 -activateTask: 一次打开会被调用两次
@@ -1811,12 +2035,13 @@ static void LCOSFBSceneUpdate(id self, SEL _cmd, id block) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             LCOSVirtualWindowCoordinator *strongSelf = weakDockSelf;
             UIViewController *strongController = weakDockController;
-            if (!strongSelf || !strongController) return;
+            if (!strongSelf || !strongController || !strongSelf.LCOSForeground) return;
             BOOL wasSuppressed = strongSelf.chromeSuppressed;
             [strongSelf setHostChromeSuppressed:YES controller:strongController];
+            BOOL changed = wasSuppressed != strongSelf.chromeSuppressed;
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
                 @"LCOS Window: chrome re-asserted after %.2fs dockVisible=%d changed=%d t=%.3f",
-                0.35, strongSelf.isHostDockVisible ? 1 : 0, wasSuppressed ? 0 : 1,
+                0.35, strongSelf.isHostDockVisible ? 1 : 0, changed ? 1 : 0,
                 CACurrentMediaTime()]];
         });
         __weak LCOSVirtualWindowCoordinator *weakSelf = self;
