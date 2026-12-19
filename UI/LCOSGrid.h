@@ -14,6 +14,8 @@ NS_ASSUME_NONNULL_BEGIN
 
 /** 设置要显示的应用模型数组（会自动分页） */
 - (void)setApps:(NSArray<LCOSAppModel *> *)apps;
+/** 当前网格里的全部应用（桌面空闲预热启动图用）。 */
+@property (nonatomic, copy, readonly, nullable) NSArray<LCOSAppModel *> *allApps;
 
 /** 点击图标回调 */
 @property (nonatomic, copy, nullable) void (^onAppTapped)(LCOSAppModel *appModel);
