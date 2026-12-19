@@ -30,12 +30,12 @@ static UIWindow *LCOSGuestSceneKeyWindow(void) {
 // 客应用跑在独立进程里，宿主拿到的是跨进程托管图层：宿主截不到它的画面
 // （drawViewHierarchy / snapshotViewAfterScreenUpdates 只会得到黑图），
 // 也无法从宿主侧知道它第一帧什么时候上屏。可验证的信号只有一个：客进程自己知道。
-// 客进程在应用变为活跃后挂一条显示链接，第二帧回调时（此时第一帧已经提交并上屏）
-// 把时刻写进 App Group 的共享文件；宿主在起播前轮询这个时刻，
-// 有画面才起播，从而不会把一张白色空窗口放大给用户看。
+// 客进程在应用变为活跃后挂一条显示链接，满足帧数/时长/根视图门禁后把首帧时刻写进
+// App Group 的共享文件，继续观察到根视图稳定后再追加一行内容 settled 戳；宿主揭卡
+// 前轮询这个文件，有画面且内容稳定才揭，从而不会把一张白色空窗口放大给用户看。
 //
-// 为什么不用 Darwin 通知：这里只需要"最多 0.6 秒、每 50ms 看一眼"的短轮询，
-// 读一个 64 字节的文件比跨进程回调更简单，也不用关心通知丢失或重复投递。
+// 为什么不用 Darwin 通知：这里只需要短轮询，读这个共享文件比跨进程回调更简单，
+// 也不用关心通知丢失或重复投递。
 
 NSString *LCOSAppearanceFirstFramePath(void) {
     return LCOSSharedStateFile(@"appearance.firstframe");
@@ -51,6 +51,11 @@ static NSInteger LCOSGeometryProbeGeneration = 0;
 @property (nonatomic, assign) NSInteger frames;
 @property (nonatomic, assign) CFTimeInterval armedAt;
 @property (nonatomic, assign) BOOL reported;
+@property (nonatomic, assign) CFTimeInterval settleStartedAt;
+@property (nonatomic, assign) NSInteger settleFrames;
+@property (nonatomic, assign) NSInteger stableFrames;
+@property (nonatomic, weak) UIWindow *lastKeyWindow;
+@property (nonatomic, assign) NSUInteger lastRootSubviewCount;
 - (BOOL)rootViewIsReady;
 @end
 
@@ -66,12 +71,21 @@ static NSInteger LCOSGeometryProbeGeneration = 0;
     self.reported = NO;
     self.frames = 0;
     self.armedAt = CACurrentMediaTime();
+    self.settleStartedAt = 0;
+    self.settleFrames = 0;
+    self.stableFrames = 0;
+    self.lastKeyWindow = nil;
+    self.lastRootSubviewCount = 0;
     CADisplayLink *link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
     [link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
     self.link = link;
 }
 
 - (void)tick:(CADisplayLink *)link {
+    if (self.reported) {
+        [self tickSettle];
+        return;
+    }
     self.frames += 1;
     // 第 2 帧只代表"第一帧提交了"：冷启动的 UIKit / Flutter 应用那时还是白屏或
     // launch screen，宿主照着这个戳起播就是整屏闪白。要求至少 2 帧、活跃后 0.18 秒，
@@ -86,7 +100,7 @@ static NSInteger LCOSGeometryProbeGeneration = 0;
     // v1.0.176 把门禁改成"真的画了 10 帧 + 活跃 0.22 秒"，宿主那边再等两帧才揭。
     if (self.frames < 10 || elapsed < 0.22) {
         // 0.60 秒还没凑够 10 帧（主线程被别的东西整段占住）：不再等，按现有帧报。
-        // 上限是防"卡一直盖着"——没有这条，重应用会把占位卡拖到 2 秒兜底。
+        // 上限是防止重应用拖住首帧戳，让宿主一路等到 5 秒无首帧兜底。
         if (elapsed < 0.60) return;
     }
     if (elapsed < 1.5 && ![self rootViewIsReady]) return;
@@ -106,29 +120,93 @@ static NSInteger LCOSGeometryProbeGeneration = 0;
 }
 
 - (void)finish {
-    self.reported = YES;
-    [self.link invalidate];
-    self.link = nil;
     NSString *path = LCOSAppearanceFirstFramePath();
-    if (!path.length) return;
+    if (!path.length) {
+        [self.link invalidate];
+        self.link = nil;
+        return;
+    }
     // 判据：报戳这一帧客进程自己排成什么样。insets 从 {31,0,3} 跳到 {62,0,34}
     // 说明它刚被按全屏重排过——宿主揭卡时看到的那一下就有可能来自这次重排。
     UIWindow *key = LCOSGuestSceneKeyWindow();
     UIViewController *root = key.rootViewController;
     UIView *rootView = (root && root.isViewLoaded) ? root.view : nil;
     UIEdgeInsets insets = rootView ? rootView.safeAreaInsets : UIEdgeInsetsZero;
-    // 一行写完：首帧时刻 + 这一帧的安全区。宿主用第一段判"画面到了"，用后四段判
+    CFTimeInterval now = CACurrentMediaTime();
+    // 第一行：首帧时刻 + 这一帧的安全区。宿主用第一段判"画面到了"，用后四段判
     // "它已经按全屏安全区排好"——同一行，宿主一次读全，不会出现"时刻对得上、安全区是旧的"。
     NSString *line = [NSString stringWithFormat:@"%.6f %.1f %.1f %.1f %.1f\n",
-        CACurrentMediaTime(), insets.top, insets.left, insets.bottom, insets.right];
+        now, insets.top, insets.left, insets.bottom, insets.right];
     NSError *error = nil;
     BOOL written = [line writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&error];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"LCOS Appearance: guest first frame %@ frames=%ld elapsed=%.3fs rootSubviews=%lu insets={%.0f,%.0f,%.0f,%.0f} t=%.3f",
         written ? @"reported" : @"write failed", (long)self.frames,
-        CACurrentMediaTime() - self.armedAt,
+        now - self.armedAt,
         (unsigned long)(rootView ? rootView.subviews.count : 0),
-        insets.top, insets.left, insets.bottom, insets.right, CACurrentMediaTime()]];
+        insets.top, insets.left, insets.bottom, insets.right, now]];
+    if (!written) {
+        [self.link invalidate];
+        self.link = nil;
+        return;
+    }
+    // 首帧报完不撤显示链接：再画 6–8 帧（≥0.08s），等 key window / 根视图子视图
+    // 数量稳定后写下第二行"内容 settled"戳。宿主必须同时看到两行才揭卡。
+    self.reported = YES;
+    self.settleStartedAt = CACurrentMediaTime();
+    self.settleFrames = 0;
+    self.stableFrames = 0;
+    self.lastKeyWindow = key;
+    self.lastRootSubviewCount = rootView ? rootView.subviews.count : 0;
+}
+
+- (void)tickSettle {
+    self.settleFrames += 1;
+    CFTimeInterval now = CACurrentMediaTime();
+    UIWindow *key = LCOSGuestSceneKeyWindow();
+    UIViewController *root = key.rootViewController;
+    UIView *rootView = (root && root.isViewLoaded) ? root.view : nil;
+    NSUInteger subviewCount = rootView ? rootView.subviews.count : 0;
+    BOOL stable = (key != nil && key == self.lastKeyWindow && subviewCount == self.lastRootSubviewCount);
+    if (stable) {
+        self.stableFrames += 1;
+    } else {
+        self.stableFrames = 0;
+        self.lastKeyWindow = key;
+        self.lastRootSubviewCount = subviewCount;
+    }
+    CFTimeInterval elapsed = now - self.settleStartedAt;
+    if (elapsed >= 2.5) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Appearance: guest content settle timeout frames=%ld stable=%ld rootSubviews=%lu elapsed=%.3fs",
+            (long)self.settleFrames, (long)self.stableFrames,
+            (unsigned long)subviewCount, elapsed]];
+        [self.link invalidate];
+        self.link = nil;
+        return;
+    }
+    if (self.settleFrames < 6 || elapsed < 0.08 || self.stableFrames < 4) return;
+    NSString *path = LCOSAppearanceFirstFramePath();
+    NSString *existing = path.length
+        ? [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:NULL]
+        : nil;
+    if (!existing.length) {
+        [self.link invalidate];
+        self.link = nil;
+        return;
+    }
+    if (![existing hasSuffix:@"\n"]) existing = [existing stringByAppendingString:@"\n"];
+    NSString *settledLine = [NSString stringWithFormat:@"%.6f %lu\n", now, (unsigned long)subviewCount];
+    NSString *text = [existing stringByAppendingString:settledLine];
+    NSError *error = nil;
+    BOOL written = [text writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&error];
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Appearance: guest content settled %@ frames=%ld stable=%ld rootSubviews=%lu elapsed=%.3fs t=%.3f",
+        written ? @"reported" : @"write failed",
+        (long)self.settleFrames, (long)self.stableFrames,
+        (unsigned long)subviewCount, elapsed, now]];
+    [self.link invalidate];
+    self.link = nil;
 }
 
 @end
@@ -159,6 +237,21 @@ CFTimeInterval LCOSHostAppearanceFirstFrameStampFresh(void) {
     NSString *text = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:NULL];
     if (!text.length) return 0;
     CFTimeInterval stamp = text.doubleValue;
+    CFTimeInterval now = CACurrentMediaTime();
+    if (stamp <= 0 || stamp > now + 1.0) return 0;
+    return stamp;
+}
+
+CFTimeInterval LCOSHostAppearanceContentSettledStampFresh(void) {
+    NSString *path = LCOSAppearanceFirstFramePath();
+    if (!path.length) return 0;
+    NSString *text = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:NULL];
+    if (!text.length) return 0;
+    NSArray<NSString *> *lines = [text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet];
+    if (lines.count < 2) return 0;
+    NSString *settledLine = lines[1];
+    if (!settledLine.length) return 0;
+    CFTimeInterval stamp = settledLine.doubleValue;
     CFTimeInterval now = CACurrentMediaTime();
     if (stamp <= 0 || stamp > now + 1.0) return 0;
     return stamp;
