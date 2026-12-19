@@ -1014,7 +1014,7 @@ static void LCOSDockViewDidMoveToSuperview(id self, SEL _cmd) {
         id found = nil;
         for (unsigned int index = 0; index < count; index++) {
             const char *name = ivar_getName(ivars[index]);
-            if (!name || ![name containsString:@"hostingController"]) continue;
+            if (!name || !strstr(name, "hostingController")) continue;
             const char *type = ivar_getTypeEncoding(ivars[index]);
             if (!type || type[0] != '@') continue;
             found = object_getIvar(manager, ivars[index]);
