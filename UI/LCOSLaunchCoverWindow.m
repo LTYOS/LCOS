@@ -1,4 +1,5 @@
 #import "LCOSLaunchCoverWindow.h"
+#import "LCOSCore.h"
 #import "LCOSLaunchCurtain.h"
 #import "LCOSLauncherView.h"
 #import "LCOSLaunchTimeline.h"
