@@ -118,6 +118,13 @@
 @property (nonatomic, assign) BOOL appearanceGeometryRetried;
 /// 首帧已经到了、但缩放还没走完：先记下来，等落地那一帧再换画面。
 @property (nonatomic, assign) BOOL appearancePendingReveal;
+/// 热启动卡内画面透明度的计时起点（第一次 appearanceTick 时刻）：不跟着点击前
+/// 已流逝的时间跑，避免卡还没上屏 alpha 就已经到 1。
+@property (nonatomic, assign) CFTimeInterval appearanceLiveAlphaStartTime;
+/// 等首帧超过 2 秒但还没到时只告警一次，不撤卡。
+@property (nonatomic, assign) BOOL appearanceFirstFrameWarned;
+/// 开始等首帧的时刻（2s 告警 / 5s 无首帧兜底 / 8s 绝对清理的基准）。
+@property (nonatomic, assign) CFTimeInterval appearanceAwaitStartedAt;
 /// 揭卡门禁的重试截止时刻（0 = 没在重试）。落地之后几何没全屏、或首帧戳不够新，
 /// 就先不换画面，16ms 后再问一次；过了这个时刻就不再等——黑卡绝不能留在屏幕上。
 @property (nonatomic, assign) CFTimeInterval appearanceRevealGateUntil;
@@ -140,14 +147,17 @@
 @property (nonatomic, assign) BOOL presentedAfterActivation;
 - (void)presentTaskAlreadyActivated:(UIView *)task;
 - (void)poseAppearanceForTask:(UIView *)task fromCenter:(CGPoint)center scale:(CGFloat)scale;
-- (void)awaitAppearanceFirstFrameForTask:(UIView *)task;
-/// 占位卡这条路：等真画面（首帧戳）到了再交叉淡入，兜底 2 秒。
+/// 出场缩放是否已经到 94%（或已等满 2.5 秒兜底）：首帧到了也要等这一档再揭卡。
+- (BOOL)appearanceMorphSettledForTask:(UIView *)task;
+/// 占位卡这条路：等宿主双戳（首帧 + 客进程内容 settled）、安全区与任务几何都落定
+/// 再揭卡；2s 无首帧只告警、5s 完全无首帧兜底、8s 绝对清理。
 - (void)awaitAppearanceContentForTask:(UIView *)task;
-/// 兜底：点击那张卡没接住（超时撤掉/被顶掉）时自己建一张，挂在 overlay 上。
+/// 兜底：点击那张卡没接住（超时撤掉/被顶掉）时自己建一张，挂在开场覆盖层里；
+/// 覆盖层不可用就不建卡，绝不落回宿主主窗口 root。
 - (void)attachAppearanceCurtainForTask:(UIView *)task model:(LCOSAppModel *)model;
 /// 接管点击那一刻起播的占位卡：几何抄任务眼前那一格，时间轴由 tick 按墙钟接着走。
 - (void)adoptAppearanceCurtain:(LCOSLaunchCurtain *)curtain forTask:(UIView *)task;
-/// 首帧到：任务露出来，占位卡 0.05 秒淡出后移除（落地之后才换，免得半空中换画面）。
+/// 首帧与内容 settled 都到、缩放也过了 94%：任务露出来，占位卡/开场覆盖层 0.12 秒淡出后移除。
 - (void)revealAppearanceContentForTask:(UIView *)task;
 /// 立刻撤掉占位卡（每一段新出场、回桌面、进后台、动画异常收尾都要调）。
 - (void)removeAppearanceCurtain;
