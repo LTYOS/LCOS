@@ -38,6 +38,15 @@ NS_ASSUME_NONNULL_BEGIN
 
 @property (nonatomic, readonly) BOOL opaqueBase;
 
+/// 开关 lcos_curtain_host_window（默认开）：卡挂宿主主窗口 root 最上层，和任务/桌面同窗。
++ (BOOL)hostWindowMountEnabled;
+/// 卡应挂的容器：宿主主窗口 root（开关关闭或宿主窗口未捕获时退回 overlay 的 root）。
++ (UIView *)preferredContainerForOverlay:(UIWindow *)overlay;
+/// 把卡挂到指定容器并抬到最上层（记录当前卡，供重排时重新 raise/重挂）。
+- (void)mountInContainer:(UIView *)container;
+/// 每次桌面层重排 / 布局后调用：宿主窗口重建时把卡重挂到新 root 最上层，否则重新 raise。
++ (void)reassertLayerOrder;
+
 /// 起播那条 CA 时间轴的 0 点（= 提交时刻 + FirstFrameDelay）。壳的显示链接拿它当
 /// **绝对基准**：第一帧比交接晚多少，算出来都是同一条轴上的同一格。
 /// 没起播（安全模式 / 直接接管）时为 0，调用方只能从自己的第一帧起算。
@@ -62,11 +71,15 @@ NS_ASSUME_NONNULL_BEGIN
                              duration:(CFTimeInterval)duration
                                 steps:(NSInteger)steps;
 
-/// 交接（壳的第一帧）：同一事务里撤掉 CA 关键帧、把模型层写成这一帧的几何，然后立刻
-/// 提交——撤帧与写值一起上屏，中间不插一帧。返回撤帧前 CA 呈现的缩放，调用方拿它和
-/// 写入值比对（同一条时间轴上两者应该完全相等）。
+/// 交接（壳的第一帧）：同一事务里撤掉 CA 关键帧、把模型层写成 presentationLayer
+/// 的呈现几何（transform.m11 + position），然后立刻提交——撤帧与写值一起上屏，中间
+/// 不插一帧。返回采用的呈现缩放，呈现几何由 handedOverCenter 给出。
 /// 交接时**不要**先撤帧再等下一帧写值：中间那一帧就是"卡片放大到全屏又缩回去"。
 - (CGFloat)handOverFromAnimationWithScale:(CGFloat)scale center:(CGPoint)center;
+/// 交接写回模型的中心（优先取 presentationLayer.position，无呈现层时为入参 center）。
+@property (nonatomic, readonly) CGPoint handedOverCenter;
+/// 本次交接是否真的读到了 presentationLayer。
+@property (nonatomic, readonly) BOOL handedOverFromPresentation;
 
 /// 逐帧接管：写缩放与中心。卡里只有一层底，跟着整张卡一起缩放，不用单独写。
 - (void)applyScale:(CGFloat)scale center:(CGPoint)center;
