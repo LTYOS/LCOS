@@ -9,8 +9,8 @@
 //      点击那一刻主线程马上被建窗占住，第一个可见帧要到 +40~+70ms 才上屏，不留
 //      这一段，卡一露面就已经走到 0.24（v1.0.185 的实际判据），看不到"从图标
 //      长出来"，只看到闪一下；
-//   2. 卡底：**纯黑**（v1.0.180 起不再用图标主色）；应用有启动图时，启动图晚到就
-//      补进黑底把它换掉（晚到补图这条路保留）。卡底透明度挂在**行程**上
+//   2. 卡底：**纯黑**（v1.0.180 起不再用图标主色）；应用有启动图时，启动图直接
+//      写进黑底把它覆盖（启动图在桌面空闲时预热缓存，点击后不再同步渲染）。卡底透明度挂在**行程**上
 //      （LCOSLaunchTimelineCardAlphaForElapsed），和 transform 同一组 keyTimes、同一个
 //      beginTime：起点 alpha 0，到最小卡片那一档正好 1，之后一路上屏实心；
 //   3. 逐帧接管与交棒：撤关键帧、按显示链接算出的进度写几何。
@@ -21,6 +21,7 @@
 #import "LCOSAppearanceBridge.h"
 #import "LCOSLogManager.h"
 #import "LCOSCore.h"
+#import "LCOSLaunchCoverWindow.h"
 
 static NSString *const LCOSCurtainTransformKey = @"lcos.curtain.transform";
 static NSString *const LCOSCurtainPositionKey = @"lcos.curtain.position";
@@ -36,7 +37,7 @@ static __weak LCOSLaunchCurtain *LCOSMountedCurtain = nil;
 @property (nonatomic, assign) BOOL firstFrameLogged;
 /// 卡底：冷启动的黑卡 / 启动图容器；热启动没有。起播时整层淡入。
 @property (nonatomic, strong, nullable) UIView *baseView;
-/// 卡底里的启动图（晚到时补进来，跟着 baseView 的 alpha 走）。
+/// 卡底里的启动图（建卡时写入，跟着 baseView 的 alpha 走）。
 @property (nonatomic, strong, nullable) UIImageView *baseImageView;
 @property (nonatomic, assign) BOOL opaqueBase;
 /// 起播关键帧的采样段数：卡底淡入必须用同一组 keyTimes，两条曲线才对得上。
@@ -73,9 +74,8 @@ static __weak LCOSLaunchCurtain *LCOSMountedCurtain = nil;
     if (opaqueBase) {
         UIView *base = [[UIView alloc] initWithFrame:CGRectZero];
         base.userInteractionEnabled = NO;
-        // 冷启动的卡底就是纯黑（和实时后台卡片的深色底同一观感）；应用有启动图时，
-        // 启动图晚到会补进这一层把它换掉（见 -setBaseImage:），换的是图不是颜色。
-        // 热启动没有这一层，露出来的就是应用的活画面。
+        // 冷启动的卡底就是纯黑（和实时后台卡片的深色底同一观感）；应用有启动图时
+        // 在下面直接写入图片，换的是图不是颜色。热启动没有这一层，露出来的就是应用活画面。
         base.backgroundColor = UIColor.blackColor;
         [curtain addSubview:base];
         curtain.baseView = base;
@@ -148,6 +148,11 @@ static __weak LCOSLaunchCurtain *LCOSMountedCurtain = nil;
         LCOSMountedCurtain = nil;
         return;
     }
+    if ([LCOSLaunchCoverWindow coverContainingCurtain:curtain]) {
+        // 冷启动卡挂在独立覆盖层里：覆盖层自己管理层级，绝不能按旧规则重挂回宿主 root。
+        LCOSMountedCurtain = curtain;
+        return;
+    }
     UIWindow *overlay = [LCOSCore sharedInstance].overlayWindow;
     UIView *preferred = [self preferredContainerForOverlay:overlay];
     if (!preferred) return;
@@ -209,28 +214,6 @@ static __weak LCOSLaunchCurtain *LCOSMountedCurtain = nil;
         : CACurrentMediaTime() + LCOSLaunchTimelineFirstFrameDelay;
     base.layer.opacity = 1.0f;
     [base.layer addAnimation:fade forKey:LCOSCurtainBaseFadeKey];
-}
-
-- (void)setBaseImage:(nullable UIImage *)image {
-    if (!self.opaqueBase) return;   // 热启动没有卡底：启动图不在这条路上
-    if (!image) return;
-    UIView *base = self.baseView;
-    if (!base) return;
-    UIImageView *existing = self.baseImageView;
-    if (existing) {
-        existing.image = image;
-        return;
-    }
-    // 启动图晚到：补进卡底里，alpha 跟着容器走（容器可能正在淡入），不掉一帧。
-    // 卡里没有图标，图晚到只换卡底这一层，不需要和任何东西对时间。
-    UIImageView *view = [[UIImageView alloc] initWithImage:image];
-    view.contentMode = UIViewContentModeScaleAspectFill;
-    view.clipsToBounds = YES;
-    view.userInteractionEnabled = NO;
-    view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    view.frame = base.bounds;
-    [base addSubview:view];
-    self.baseImageView = view;
 }
 
 #pragma mark - 逐帧
