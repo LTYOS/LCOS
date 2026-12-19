@@ -20,6 +20,11 @@ FOUNDATION_EXPORT CFTimeInterval LCOSHostAppearanceFirstFrameStamp(void);
 /// 不走 50ms 缓存、每次直读文件：等首帧那一刻用它，最多省 50ms。
 FOUNDATION_EXPORT CFTimeInterval LCOSHostAppearanceFirstFrameStampFresh(void);
 
+/// 宿主：客进程在首帧之后又继续画了 6–8 帧 / 约 0.08–0.10 秒、且 key window
+/// 与根视图子视图数量稳定后写下的第二行内容 settled 戳（CACurrentMediaTime 同一时钟）。
+/// 读不到（旧格式只有首帧一行）或时刻异常返回 0。
+FOUNDATION_EXPORT CFTimeInterval LCOSHostAppearanceContentSettledStampFresh(void);
+
 /// 宿主：首帧戳里同时写下的客进程安全区。返回 {-1,-1,-1,-1} 表示这次没写（旧格式）。
 /// 用途：客进程第一帧常常是在错的安全区上排出来的（日志里 {31,0,3} / {0,0,34}，
 /// 之后才 drift 到 {62,0,34}），宿主若在这之前揭卡，露出来的就是它正在重排的那一帧。

@@ -8,6 +8,8 @@
 #import "LCOSVirtualWindowCoordinator.h"
 #import "LCOSAppearanceBridge.h"
 #import "LCOSLaunchCurtain.h"
+#import "LCOSLaunchCoverWindow.h"
+#import "LCOSGrid.h"
 #import "LCOSLaunchTimeline.h"
 #import "LCOSLauncherView.h"
 #import "LCOSLayout.h"
@@ -23,6 +25,8 @@
 + (BOOL)restoreHostWindowKeyBeforeDispatch;
 + (void)dispatchLaunchURL:(NSURL *)url app:(LCOSAppModel *)app fromLCOS:(BOOL)fromLCOS
                 multitask:(BOOL)multitask virtualLaunch:(BOOL)virtualLaunch;
++ (void)prewarmLaunchImagesForLauncher:(LCOSLauncherView *)launcher;
++ (void)prewarmLaunchImages:(NSArray<LCOSAppModel *> *)apps index:(NSUInteger)index generation:(NSUInteger)generation;
 @end
 
 @implementation LCOSLaunchCoordinator
@@ -420,6 +424,9 @@ static NSString *LCOSLaunchStepPath(void) {
 /// 安全模式：上一次死在起播块里，本进程不再建占位卡、也不动桌面页缩放与模糊。
 /// 宁可没有动画，也不能让"打开应用"这件事跟着动画一起死。
 static BOOL LCOSLaunchVisualsDisabled = NO;
+static BOOL LCOSPrewarmImagesRunning = NO;
+static __weak LCOSGrid *LCOSPrewarmedGrid = nil;
+static NSUInteger LCOSPrewarmImagesGeneration = 0;
 
 /// 这一次启动的"桌面页收缩 + 整页失焦"有没有发过。起播与接管谁先到谁发，另一个不再发。
 static BOOL LCOSDesktopHandoffStarted = NO;
@@ -546,32 +553,57 @@ static const NSInteger kLCOSCurtainSteps = 30;   // 11ms 一个采样，比 120H
     [self cancelLaunchCurtain];
     UIWindow *overlay = [LCOSCore sharedInstance].overlayWindow;
     if (!model || !overlay || CGRectIsEmpty(iconFrame)) return;
-    // 卡最终挂在首选容器（v1.0.191 起是宿主主窗口 root）：几何一律用容器自己的 bounds，
-    // 不拿 overlay 的坐标去套另一个窗口。
-    UIView *container = [LCOSLaunchCurtain preferredContainerForOverlay:overlay];
-    if (!container) return;
+    // 冷启动：卡必须挂在独立的开场覆盖层里，绝不落回宿主主窗口 root。
+    // 热启动仍是透明卡，继续走原来的宿主挂载路径。
+    UIView *container = nil;
+    LCOSLaunchCoverWindow *cover = nil;
+    if (opaqueBase) {
+        LCOSLauncherView *launcher = [LCOSCore sharedInstance].launcherView;
+        cover = [LCOSLaunchCoverWindow coverForLaunchWithLauncher:launcher];
+        if (!cover) {
+            [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: cover unavailable, cold curtain skipped"];
+            return;
+        }
+        container = cover.rootViewController.view;
+    } else {
+        container = [LCOSLaunchCurtain preferredContainerForOverlay:overlay];
+    }
+    if (!container) {
+        if (cover) [LCOSLaunchCoverWindow destroyCover];
+        return;
+    }
     CGRect hostRect = container.bounds;
-    if (hostRect.size.width < 1 || hostRect.size.height < 1) return;
+    if (hostRect.size.width < 1 || hostRect.size.height < 1) {
+        if (cover) [LCOSLaunchCoverWindow destroyCover];
+        return;
+    }
     // 起点只取图标本体那个正方形（不是含名称的整格 68.5×91.5，中心低 11.5pt）。
     CGFloat iconSide = MIN(iconFrame.size.width, iconFrame.size.height);
-    if (iconSide < 20.0 || iconSide > hostRect.size.width * 0.6) return;
+    if (iconSide < 20.0 || iconSide > hostRect.size.width * 0.6) {
+        if (cover) [LCOSLaunchCoverWindow destroyCover];
+        return;
+    }
     // iconFrame 来自桌面点击时 launcher.view.window 的坐标：桌面可能挂在宿主
-    // 主窗口（首选容器同窗），也可能退回 overlay。一律从 launcher 所在窗口换算
-    // 到卡容器坐标，避免跨窗口时起点偏移。
+    // 主窗口，也可能退回 overlay。一律从 launcher 所在窗口换算到卡容器坐标，
+    // 避免跨窗口时起点偏移。
     CGPoint iconCenter = CGPointMake(CGRectGetMidX(iconFrame), CGRectGetMidY(iconFrame));
     UIView *launcherSource = [LCOSCore sharedInstance].launcherView.view;
     UIWindow *sourceWindow = launcherSource.window ?: overlay;
     CGPoint fromCenter = iconCenter;
-    if (sourceWindow && container.window) {
+    UIWindow *targetWindow = container.window;
+    if (sourceWindow && targetWindow && sourceWindow != targetWindow) {
+        // 桌面在宿主窗口，冷启动卡在独立覆盖层窗口：经屏幕坐标换算。
+        CGPoint onScreen = [sourceWindow convertPoint:iconCenter toWindow:nil];
+        CGPoint inTarget = [targetWindow convertPoint:onScreen fromWindow:nil];
+        fromCenter = [container convertPoint:inTarget fromView:targetWindow];
+    } else if (sourceWindow && targetWindow) {
         fromCenter = [container convertPoint:iconCenter fromView:sourceWindow];
     }
-    // 起点 = 桌面图标本体（v1.0.185）：图标宽 ÷ 屏宽 ≈ 0.156，卡从这一档开始长大，
-    // 不再从最小卡片（0.25）起播——那一下"跳到最小卡片"就是真机上"卡先闪现一下"。
+    // 起点 = 桌面图标本体（v1.0.185）：图标宽 ÷ 屏宽 ≈ 0.156，卡从这一档开始长大。
     CGFloat fromScale = MAX(0.02, iconSide / hostRect.size.width);
     CGPoint toCenter = CGPointMake(CGRectGetMidX(hostRect), CGRectGetMidY(hostRect));
-    // 冷启动优先用应用自己的启动图（缓存过才有）；没渲染过就先黑卡，等下一次
-    // runloop 渲染出来再补进卡底把它换掉——起播已经提交，渲染那 10–40ms 被 CA 的动画
-    // 和卡底的淡入（0.24 秒同一条曲线）盖住。
+    // 冷启动优先用桌面空闲时预热好的启动图；没预热到就直接黑卡。
+    // 点击后不再同步渲染启动图，也不在启动后 runloop 里补图（那条路会给主线程加 10–40ms）。
     UIImage *baseImage = opaqueBase ? [model cachedLaunchImage] : nil;
     LCOSLaunchStepMark(1);
     LCOSLaunchCurtain *curtain = [LCOSLaunchCurtain curtainWithBaseImage:baseImage
@@ -584,39 +616,20 @@ static const NSInteger kLCOSCurtainSteps = 30;   // 11ms 一个采样，比 120H
     curtain.alpha = 0.0;
     LCOSLaunchStepMark(2);
     [curtain layoutIfNeeded];
-    // v1.0.191：卡和桌面/任务挂在同一个宿主主窗口 root 的最上层（开关关闭时退回
-    // overlay root）。跨 UIWindow 的层级由系统窗口顺序决定，宿主窗口一旦被抬前，
-    // overlay 里的卡就会掉到应用后面——冷启动"闪一下"的窗口来源之一。
-    [curtain mountInContainer:container];
+    if (opaqueBase) {
+        [cover attachCurtain:curtain];
+    } else {
+        [curtain mountInContainer:container];
+    }
     [[LCOSLaunchCurtainDriver sharedDriver] prepareWithCurtain:curtain
                                                   fromCenter:fromCenter
                                                    fromScale:fromScale
                                                     toCenter:toCenter];
     LCOSLaunchStepClear();
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launch: curtain prepared base=%@ from=%@ scale=%.3f",
+        @"LCOS Launch: curtain prepared base=%@ from=%@ scale=%.3f cover=%d",
         baseImage ? @"launch" : (opaqueBase ? @"black" : @"live"),
-        NSStringFromCGPoint(fromCenter), fromScale]];
-    if (opaqueBase && !baseImage) {
-        // 启动图还没渲染过：补一次。渲染成功就换成启动图（baseView 里的图跟着容器
-        // 的 alpha 走，卡底正在淡入时补进来也不会掉一帧）；没渲染出来就一直是黑卡。
-        __weak LCOSLaunchCurtain *weakCurtain = curtain;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            UIImage *rendered = [model launchImage];
-            LCOSLaunchCurtain *live = weakCurtain;
-            if (!live) return;
-            // 判据：卡底到底是启动图还是黑卡——起播时打的是 black，这里补上结果。
-            if (rendered) {
-                [live setBaseImage:rendered];
-                [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                    @"LCOS Launch: card base image set %.0fx%.0f (rendered after tap)",
-                    rendered.size.width, rendered.size.height]];
-            } else {
-                [[LCOSLogManager sharedManager] forceLog:
-                    @"LCOS Launch: card base image absent (card stays black)"];
-            }
-        });
-    }
+        NSStringFromCGPoint(fromCenter), fromScale, cover ? 1 : 0]];
     // 1.6 秒还没被 shell 接管（宿主始终没建出窗口）：自己撤掉，把桌面还回去。
     __weak LCOSLaunchCurtain *timeoutCurtain = curtain;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -682,6 +695,7 @@ static const NSInteger kLCOSCurtainSteps = 30;   // 11ms 一个采样，比 120H
     LCOSDesktopHandoffStarted = YES;
     [[LCOSCore sharedInstance] setDesktopPageScale:LCOSDesktopPageScale animated:YES duration:LCOSLaunchTimelineTotalDuration];
     [[LCOSCore sharedInstance] setDesktopBackdropBlurProgress:1.0 animated:YES duration:LCOSLaunchTimelineTotalDuration];
+    [[LCOSLaunchCoverWindow currentCover] startHandoffVisualsIfNeeded];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"LCOS Launch: desktop handoff scale=%.2f blur=1 duration=%.2fs t=%.3f",
         LCOSDesktopPageScale, LCOSLaunchTimelineTotalDuration, CACurrentMediaTime()]];
@@ -724,9 +738,58 @@ static const NSInteger kLCOSCurtainSteps = 30;   // 11ms 一个采样，比 120H
     LCOSLaunchCurtainDriver *driver = [LCOSLaunchCurtainDriver sharedDriver];
     LCOSLaunchCurtain *curtain = driver.curtain;
     [driver stop];
-    [curtain removeFromSuperview];
+    if (curtain) {
+        [LCOSLaunchCoverWindow destroyCoverIfContainingCurtain:curtain];
+        [curtain removeFromSuperview];
+    }
     // 这一次启动的桌面页收缩到此作废：下一次点击重新发一次。
     LCOSDesktopHandoffStarted = NO;
+}
+
++ (void)prewarmLaunchCoverWithLauncher:(LCOSLauncherView *)launcher {
+    if (!launcher || !launcher.isViewLoaded) return;
+    __weak LCOSLauncherView *weakLauncher = launcher;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.30 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        LCOSLauncherView *strongLauncher = weakLauncher;
+        if (!strongLauncher || !strongLauncher.isViewLoaded || !strongLauncher.view.window) return;
+        [LCOSLaunchCoverWindow prewarmForLauncher:strongLauncher];
+        [self prewarmLaunchImagesForLauncher:strongLauncher];
+    });
+}
+
++ (void)prewarmLaunchImagesForLauncher:(LCOSLauncherView *)launcher {
+    LCOSGrid *grid = launcher.grid;
+    if (!grid) return;
+    if (LCOSPrewarmImagesRunning && LCOSPrewarmedGrid == grid) return;
+    LCOSPrewarmedGrid = grid;
+    LCOSPrewarmImagesRunning = YES;
+    NSUInteger generation = ++LCOSPrewarmImagesGeneration;
+    [self prewarmLaunchImages:grid.allApps index:0 generation:generation];
+}
+
++ (void)prewarmLaunchImages:(NSArray<LCOSAppModel *> *)apps index:(NSUInteger)index generation:(NSUInteger)generation {
+    if (generation != LCOSPrewarmImagesGeneration) return;
+    if (LCOSLaunchVisualsDisabled) {
+        LCOSPrewarmImagesRunning = NO;
+        return;
+    }
+    if ([self pendingVirtualLaunchActive]) {
+        // 正在启动：不抢主线程渲染别的应用启动图，稍后再接着预跑。
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self prewarmLaunchImages:apps index:index generation:generation];
+        });
+        return;
+    }
+    while (index < apps.count && [apps[index] cachedLaunchImage]) index += 1;
+    if (index >= apps.count) {
+        LCOSPrewarmImagesRunning = NO;
+        return;
+    }
+    LCOSAppModel *app = apps[index];
+    (void)[app launchImage];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.07 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [self prewarmLaunchImages:apps index:index + 1 generation:generation];
+    });
 }
 
 @end

@@ -1,6 +1,7 @@
 #import "LCOSCore+Private.h"
 #import "LCOSLogManager.h"
 #import "LCOSLaunchCurtain.h"
+#import "LCOSLaunchCoordinator.h"
 #import "LCOSLayout.h"
 #import "LCOSDataStore.h"
 #import "LCOSVirtualWindowCoordinator.h"
@@ -149,6 +150,8 @@
         self.navigationBar.hidden = YES;
         [self saveLauncherState];
         [self updateInteractionState];
+        // 桌面空闲：预热冷启动覆盖层空窗口与启动图缓存，点击时才同步拍快照。
+        [LCOSLaunchCoordinator prewarmLaunchCoverWithLauncher:self.launcherView];
         return;
     }
     if (!self.isGuestNavigation && !self.isLauncherVisible && ![self canSwitchShellFromLCOS:NO]) return;
@@ -308,6 +311,8 @@
     if (self.isLauncherVisible) [self saveLauncherState];
     [self updateInteractionState];
     [[LCOSLogManager sharedManager] forceLog:@"LCOS Launcher: presentation mounted"];
+    // 桌面空闲：预热冷启动覆盖层空窗口与启动图缓存，避免点击后才同步渲染启动图。
+    [LCOSLaunchCoordinator prewarmLaunchCoverWithLauncher:self.launcherView];
 }
 
 // Internal handoff, not a user-initiated shell switch: a verified task has just

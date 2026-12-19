@@ -4,6 +4,7 @@
 
 @class LCOSAppModel;
 @class LCOSLaunchCurtain;
+@class LCOSLauncherView;
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -44,6 +45,10 @@ NS_ASSUME_NONNULL_BEGIN
 + (nullable LCOSLaunchCurtain *)takeLaunchCurtainWithElapsed:(nullable CFTimeInterval *)outElapsed;
 /// 立刻撤掉（启动失败、被新一次启动顶掉、超时）。
 + (void)cancelLaunchCurtain;
+
+/// 桌面空闲时预热冷启动覆盖层（拍快照前的空窗口）与各应用启动图缓存。
+/// 点击后不再同步渲染启动图；调用多次安全。
++ (void)prewarmLaunchCoverWithLauncher:(nullable LCOSLauncherView *)launcher;
 
 /// 宿主启动时调用一次：读上一轮留下的起播阶段标记（见 .m 里的说明）。
 /// 上一次死在起播块里就打开安全模式——本进程不建占位卡、不动桌面页缩放与模糊，
