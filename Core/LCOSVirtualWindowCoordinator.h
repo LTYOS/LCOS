@@ -20,6 +20,12 @@
 /// 宿主 Dock 此刻是否可见（isVisible / isDockHidden）。以前读的是 isCollapsed——
 /// 那是 Dock 的折叠形状，不是可见性。
 - (BOOL)isHostDockVisible;
+/// 只读探针用：Dock 管理器 flag 与 Dock 视图状态一行。
+- (NSString *)dockProbeStateString;
+/// 客应用初始化回调（DecoratedAppSceneViewController 的
+/// appSceneVC:didInitializeWithError:）后：记录 keyWindow 手势数、在 0/1/2 个
+/// runloop 复检 Dock 视图抑制，并给 Dock 视图安装 superview 变化复检 hook。
+- (void)handleGuestInitializationCallback;
 /// 诊断用：结构式全屏是否已落到该任务视图上、guest 内容是否有尺寸。
 /// 启动交接不再等待它——桌面在宿主窗口里位于任务之下，撤桌面已不存在。
 - (BOOL)isFullscreenSettledForView:(UIView *)view;

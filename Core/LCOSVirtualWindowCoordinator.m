@@ -50,6 +50,11 @@
 /// 其它正在后台的客进程仍按宿主自己的窗口化规则写，不会被误钉成全屏安全区。
 @property (nonatomic, strong) NSHashTable *pinnedGuestScenes;
 @property (nonatomic, assign) CFTimeInterval lastGeometryCorrectionLog;
+/// v1.0.191 Dock 视图级抑制：宿主的 hideDock 是异步/带弹簧动画的，光看 isVisible
+/// 不够。直接拿到 MultitaskDockManager.hostingController.view，强制 hidden + 清动画，
+/// 并在客应用初始化回调后的第 0/1/2 个 runloop 及 superview 变化时复检。
+@property (nonatomic, weak) UIView *cachedHostDockView;
+@property (nonatomic, assign) BOOL weHidHostDockView;
 - (UIViewController *)controllerForTaskView:(UIView *)view;
 - (id)guestSceneForController:(UIViewController *)controller;
 /// 取锁定值（几何锁定期间有效）。调用方用它把宿主这一次 settings 写入就地合并回去。
@@ -73,8 +78,25 @@
 - (void)hostTransformWatchdogTick:(NSTimer *)timer;
 - (void)reapplyLockedSettingsForSceneController:(UIViewController *)scene;
 - (void)installSceneSafeAreaHooksIfPossible;
+- (void)installSceneConfigureHookIfPossible;
+- (CGRect)expectedFullscreenFrame;
+- (UIEdgeInsets)expectedFullscreenInsets;
+- (CGRect)fullscreenFrameForTaskView:(UIView *)view controller:(UIViewController *)controller;
+- (BOOL)isTaskViewFullscreenForWindow:(UIViewController *)window;
 - (void)setHostChromeSuppressed:(BOOL)suppressed controller:(UIViewController *)controller;
 - (BOOL)isHostDockVisible;
+- (BOOL)isHostDockViewOffscreen;
+- (BOOL)isDockSuppressionActive;
+- (UIView *)hostDockView;
+- (id)hostingControllerOfDockManager;
+- (void)forceHideHostDockViewWithTag:(NSString *)tag;
+- (void)suppressHostDockViewIfNeededWithTag:(NSString *)tag;
+- (void)restoreHostDockViewIfNeededWithTag:(NSString *)tag;
+- (void)installDockViewSuperviewHookIfPossible;
+- (NSString *)dockManagerStateString;
+- (void)logKeyWindowGesturesWithTag:(NSString *)tag;
+- (BOOL)protectLCOSGesturesWithTag:(NSString *)tag;
+- (void)scheduleHostDockViewCheckAttempt:(NSUInteger)attempt;
 - (BOOL)hideHostDockImmediately;
 - (void)waitForHostDockHideAttempt:(NSUInteger)attempt completion:(void (^)(BOOL hidden))completion;
 - (void)installWindowHooksIfPossible;
@@ -113,6 +135,8 @@ static void (*orig_fbscenePerformUpdate)(id, SEL, id);
 static IMP orig_fbsceneRawUpdate = NULL;
 static SEL LCOSFBSceneRawSelector = NULL;
 static BOOL LCOSSceneSafeAreaHooksInstalled = NO;
+static NSMutableDictionary<NSString *, NSValue *> *LCOSDockViewOriginalDidMove = nil;
+static void LCOSDockViewDidMoveToSuperview(id self, SEL _cmd);
 static void LCOSHideDock(id self, SEL _cmd);
 static void LCOSShowDock(id self, SEL _cmd);
 static void LCOSSetupDecoratedView(id self, SEL _cmd);
@@ -122,6 +146,10 @@ static void LCOSSetUpAppPresenter(id self, SEL _cmd);
 static void LCOSAppSceneVCAppDidExit(id self, SEL _cmd, id scene);
 static void LCOSAppSceneUpdateSettings(id self, SEL _cmd, id block);
 static void LCOSFBSceneUpdate(id self, SEL _cmd, id block);
+static void LCOSFBSceneConfigureParameters(id self, SEL _cmd, id block);
+static void (*orig_fbsceneConfigureParameters)(id, SEL, id);
+static BOOL LCOSSceneConfigureHookInstalled = NO;
+static BOOL LCOSSetUpAppPresenterInProgress = NO;
 // 宿主把装饰视图在"最大化 956"和"窗口化 894"之间搬的那两条路。几何锁定期间整段跳过：
 // 只挡 scene settings 是不够的——容器自己缩成 894，客进程按 956 画出来的内容会被裁掉 62pt，
 // 卡片下面就是空的（"卡片有时变短"）。
@@ -160,6 +188,90 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
     if (original && !*original) *original = (void *)method_getImplementation(method);
     method_setImplementation(method, replacement);
     return YES;
+}
+
+@interface NSObject (LCOSBSCornerRadiusConfiguration)
+- (instancetype)initWithTopLeft:(CGFloat)topLeft
+                      bottomLeft:(CGFloat)bottomLeft
+                     bottomRight:(CGFloat)bottomRight
+                        topRight:(CGFloat)topRight;
+@end
+
+static id LCOSGuestCornerRadiusConfiguration(CGFloat radius) {
+    Class cls = NSClassFromString(@"BSCornerRadiusConfiguration");
+    if (!cls) cls = objc_lookUpClass("BSCornerRadiusConfiguration");
+    if (!cls) return nil;
+    SEL selector = NSSelectorFromString(@"initWithTopLeft:bottomLeft:bottomRight:topRight:");
+    if (![cls instancesRespondToSelector:selector]) return nil;
+    return [[cls alloc] initWithTopLeft:radius bottomLeft:radius bottomRight:radius topRight:radius];
+}
+
+// 四个入口写进客进程 scene settings 的最终值必须完全一致：frame 440×956、
+// insets {62,0,34,0}、圆角 62、状态栏关闭。所有字段逐个 respondsToSelector，
+// 任何一版 iOS 缺某个 setter 都只是少写一个字段，不会抛异常打断首拍。
+// 返回实际写进去的字段清单，跟着判据日志一起打印——"想写"和"真写进去"要分得开。
+static NSString *LCOSApplyFinalGuestSettings(id settings, CGRect frame, UIEdgeInsets insets, CGFloat radius) {
+    if (!settings) return @"none";
+    NSMutableArray<NSString *> *applied = [NSMutableArray array];
+    @try {
+        SEL setFrame = NSSelectorFromString(@"setFrame:");
+        if ([settings respondsToSelector:setFrame]) {
+            ((void (*)(id, SEL, CGRect))objc_msgSend)(settings, setFrame, frame);
+            [applied addObject:@"frame"];
+        }
+        SEL setPeriphery = NSSelectorFromString(@"setPeripheryInsets:");
+        if ([settings respondsToSelector:setPeriphery]) {
+            ((void (*)(id, SEL, UIEdgeInsets))objc_msgSend)(settings, setPeriphery, insets);
+            [applied addObject:@"periphery"];
+        }
+        SEL setSafeArea = NSSelectorFromString(@"setSafeAreaInsetsPortrait:");
+        if ([settings respondsToSelector:setSafeArea]) {
+            ((void (*)(id, SEL, UIEdgeInsets))objc_msgSend)(settings, setSafeArea, insets);
+            [applied addObject:@"safeAreaPortrait"];
+        }
+        SEL setEdge = NSSelectorFromString(@"setSafeAreaEdgeInsets:");
+        if ([settings respondsToSelector:setEdge]) {
+            ((void (*)(id, SEL, UIEdgeInsets))objc_msgSend)(settings, setEdge, insets);
+            [applied addObject:@"safeAreaEdge"];
+        }
+        SEL setCorner = NSSelectorFromString(@"setCornerRadiusConfiguration:");
+        if ([settings respondsToSelector:setCorner]) {
+            id config = LCOSGuestCornerRadiusConfiguration(radius);
+            if (config) {
+                ((void (*)(id, SEL, id))objc_msgSend)(settings, setCorner, config);
+                [applied addObject:@"cornerRadius"];
+            }
+        }
+        SEL setStatusBar = NSSelectorFromString(@"setStatusBarDisabled:");
+        if ([settings respondsToSelector:setStatusBar]) {
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(settings, setStatusBar, YES);
+            [applied addObject:@"statusBar"];
+        }
+    } @catch (NSException *exception) {
+        [applied addObject:@"exception"];
+    }
+    return applied.count ? [applied componentsJoinedByString:@","] : @"none";
+}
+
+static void LCOSLogGuestSettingsBeat(NSString *source, CGRect frame, UIEdgeInsets insets,
+                                     CGFloat radius, NSString *applied) {
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Window: guest settings beat source=%@ frame=%@ insets=%@ radius=%.1f applied=%@ t=%.3f",
+        source ?: @"-", NSStringFromCGRect(frame), NSStringFromUIEdgeInsets(insets),
+        radius, applied ?: @"none", CACurrentMediaTime()]];
+}
+
+static void LCOSDockViewDidMoveToSuperview(id self, SEL _cmd) {
+    NSValue *value = nil;
+    for (Class cls = object_getClass(self); cls && !value; cls = class_getSuperclass(cls)) {
+        value = LCOSDockViewOriginalDidMove[NSStringFromClass(cls)];
+    }
+    IMP original = (IMP)value.pointerValue;
+    if (original) ((void (*)(id, SEL))original)(self, _cmd);
+    LCOSVirtualWindowCoordinator *coordinator = [LCOSVirtualWindowCoordinator shared];
+    if (![coordinator isDockSuppressionActive]) return;
+    UIView *dockView = [coordinator hostDockView];
+    if (self == dockView) [coordinator suppressHostDockViewIfNeededWithTag:@"superview-change"];
 }
 
 @implementation LCOSVirtualWindowCoordinator
@@ -571,14 +683,68 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
 // overlay 永远铺满整屏，它的安全区与任务窗口此刻是否已放大无关，是这份几何唯一的
 // 稳定来源。已经钉住时一律沿用钉住值，保证 settle / 几何锁 / 客进程 pin 三处永远
 // 是同一份数。
-- (UIEdgeInsets)fullscreenSafeAreaInsetsForTaskView:(UIView *)view
-                                         controller:(UIViewController *)controller {
+- (CGRect)expectedFullscreenFrame {
+    UIWindow *overlay = [LCOSCore sharedInstance].overlayWindow;
+    CGSize size = overlay ? overlay.bounds.size : CGSizeZero;
+    if (size.width < 1 || size.height < 1) {
+        size = UIScreen.mainScreen.bounds.size;
+    }
+    if (size.width < 1 || size.height < 1) size = CGSizeMake(440, 956);
+    return CGRectMake(0, 0, size.width, size.height);
+}
+
+- (UIEdgeInsets)expectedFullscreenInsets {
     if (self.pinnedSafeAreaValid) return self.pinnedSafeAreaInsets;
     UIWindow *overlay = [LCOSCore sharedInstance].overlayWindow;
     if (overlay) {
         UIEdgeInsets insets = overlay.safeAreaInsets;
         if (insets.top + insets.bottom + insets.left + insets.right > 0.5) return insets;
     }
+    UIWindow *host = [LCOSCore capturedHostMainWindow];
+    if (host) {
+        UIEdgeInsets insets = host.safeAreaInsets;
+        if (insets.top + insets.bottom + insets.left + insets.right > 0.5) return insets;
+    }
+    // 这台设备全屏客窗口的固定安全区。overlay 还没上屏时不能退回任务窗口的
+    // 中间值（31/3），否则首拍和落地后的值会不一样，客进程必然再排一次版。
+    CGSize screen = UIScreen.mainScreen.bounds.size;
+    if (fabs(screen.width - 440.0) < 1.0 && fabs(screen.height - 956.0) < 1.0) {
+        return UIEdgeInsetsMake(62, 0, 34, 0);
+    }
+    return UIEdgeInsetsZero;
+}
+
+- (CGRect)fullscreenFrameForTaskView:(UIView *)view controller:(UIViewController *)controller {
+    UIWindow *overlay = [LCOSCore sharedInstance].overlayWindow;
+    if (overlay && overlay.bounds.size.width >= 1 && overlay.bounds.size.height >= 1) {
+        return CGRectMake(0, 0, overlay.bounds.size.width, overlay.bounds.size.height);
+    }
+    UIView *hosting = view.superview;
+    if (hosting && hosting.bounds.size.width >= 1 && hosting.bounds.size.height >= 1) {
+        return CGRectMake(0, 0, hosting.bounds.size.width, hosting.bounds.size.height);
+    }
+    if (view && view.bounds.size.width >= 1 && view.bounds.size.height >= 1) {
+        return CGRectMake(0, 0, view.bounds.size.width, view.bounds.size.height);
+    }
+    return [self expectedFullscreenFrame];
+}
+
+- (BOOL)isTaskViewFullscreenForWindow:(UIViewController *)window {
+    if (![window isKindOfClass:UIViewController.class]) return NO;
+    UIView *taskView = window.view;
+    UIView *hosting = taskView.superview;
+    if (!taskView || !hosting) return NO;
+    CGSize expected = hosting.bounds.size;
+    if (expected.width < 1 || expected.height < 1) return NO;
+    return fabs(taskView.bounds.size.width - expected.width) < 1.0 &&
+           fabs(taskView.bounds.size.height - expected.height) < 1.0;
+}
+
+- (UIEdgeInsets)fullscreenSafeAreaInsetsForTaskView:(UIView *)view
+                                         controller:(UIViewController *)controller {
+    if (self.pinnedSafeAreaValid) return self.pinnedSafeAreaInsets;
+    UIEdgeInsets expected = [self expectedFullscreenInsets];
+    if (expected.top + expected.bottom + expected.left + expected.right > 0.5) return expected;
     UIView *window = view.window ?: controller.view.window;
     return window ? window.safeAreaInsets : UIEdgeInsetsZero;
 }
@@ -596,26 +762,13 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
     if (![scene isKindOfClass:UIViewController.class]) return;
     SEL update = NSSelectorFromString(@"updateSettingsWithBlock:");
     if (![scene respondsToSelector:update]) return;
-    CGSize size = view.bounds.size;
-    if (size.width < 1 || size.height < 1) return;
+    CGRect frame = [self fullscreenFrameForTaskView:view controller:controller];
+    if (frame.size.width < 1 || frame.size.height < 1) return;
     UIEdgeInsets insets = [self fullscreenSafeAreaInsetsForTaskView:view controller:controller];
-    CGRect frame = CGRectMake(0, 0, size.width, size.height);
+    CGFloat radius = LCOSDisplayCornerRadius();
     void (^apply)(id) = ^(id settings) {
-        @try {
-            id target = settings;
-            SEL setFrame = NSSelectorFromString(@"setFrame:");
-            if ([target respondsToSelector:setFrame]) {
-                ((void (*)(id, SEL, CGRect))objc_msgSend)(target, setFrame, frame);
-            }
-            SEL setPeriphery = NSSelectorFromString(@"setPeripheryInsets:");
-            if ([target respondsToSelector:setPeriphery]) {
-                ((void (*)(id, SEL, UIEdgeInsets))objc_msgSend)(target, setPeriphery, insets);
-            }
-            SEL setSafeArea = NSSelectorFromString(@"setSafeAreaInsetsPortrait:");
-            if ([target respondsToSelector:setSafeArea]) {
-                ((void (*)(id, SEL, UIEdgeInsets))objc_msgSend)(target, setSafeArea, insets);
-            }
-        } @catch (NSException *exception) {}
+        NSString *applied = LCOSApplyFinalGuestSettings(settings, frame, insets, radius);
+        LCOSLogGuestSettingsBeat(@"settle", frame, insets, radius, applied);
     };
     @try {
         ((void (*)(id, SEL, id))objc_msgSend)(scene, update, apply);
@@ -673,11 +826,10 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
     // 与 -settleSceneSettingsForTaskView: 和客进程 pin 用同一个来源：锁里存的必须
     // 就是起播前写进客进程的那份安全区，否则落地那一帧合并通道会写第二次。
     UIEdgeInsets insets = [self fullscreenSafeAreaInsetsForTaskView:view controller:controller];
-    UIView *hosting = view.superview;
-    CGSize size = hosting ? hosting.bounds.size : view.bounds.size;
-    if (size.width < 1 || size.height < 1) return;
+    CGRect frame = [self fullscreenFrameForTaskView:view controller:controller];
+    if (frame.size.width < 1 || frame.size.height < 1) return;
     [self.geometryLockedWindows addObject:controller];
-    [self.lockedFrames setObject:[NSValue valueWithCGRect:CGRectMake(0, 0, size.width, size.height)]
+    [self.lockedFrames setObject:[NSValue valueWithCGRect:frame]
                           forKey:controller];
     [self.lockedInsets setObject:[NSValue valueWithUIEdgeInsets:insets] forKey:controller];
 }
@@ -852,6 +1004,234 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
 
 // MARK: - Dock / chrome
 
+- (id)hostingControllerOfDockManager {
+    id manager = [self dockManager];
+    if (!manager) return nil;
+    Class cls = object_getClass(manager);
+    while (cls && cls != NSObject.class) {
+        unsigned int count = 0;
+        Ivar *ivars = class_copyIvarList(cls, &count);
+        id found = nil;
+        for (unsigned int index = 0; index < count; index++) {
+            const char *name = ivar_getName(ivars[index]);
+            if (!name || !strstr(name, "hostingController")) continue;
+            const char *type = ivar_getTypeEncoding(ivars[index]);
+            if (!type || type[0] != '@') continue;
+            found = object_getIvar(manager, ivars[index]);
+            if (found) break;
+        }
+        if (ivars) free(ivars);
+        if (found) return found;
+        cls = class_getSuperclass(cls);
+    }
+    return nil;
+}
+
+- (UIView *)hostDockView {
+    id hosting = [self hostingControllerOfDockManager];
+    UIView *view = nil;
+    if ([hosting isKindOfClass:UIViewController.class]) {
+        UIViewController *controller = (UIViewController *)hosting;
+        if (!controller.isViewLoaded) {
+            self.cachedHostDockView = nil;
+            return nil;
+        }
+        view = controller.view;
+    } else if ([hosting isKindOfClass:UIView.class]) {
+        view = (UIView *)hosting;
+    }
+    self.cachedHostDockView = view;
+    return view;
+}
+
+- (BOOL)isDockSuppressionActive {
+    return self.LCOSForeground || self.chromeSuppressed || self.launchChromeSuppressed;
+}
+
+- (BOOL)isHostDockViewOffscreen {
+    UIView *view = self.cachedHostDockView ?: [self hostDockView];
+    if (!view) return YES;
+    if (view.hidden) return YES;
+    if (!view.window) return YES;
+    if (view.alpha <= 0.001) return YES;
+    return NO;
+}
+
+- (void)installDockViewSuperviewHookIfPossible {
+    UIView *view = [self hostDockView];
+    if (!view) return;
+    Class cls = object_getClass(view);
+    if (!cls || cls == UIView.class) return;
+    NSString *key = NSStringFromClass(cls);
+    if (!LCOSDockViewOriginalDidMove) {
+        LCOSDockViewOriginalDidMove = [NSMutableDictionary dictionary];
+    }
+    if (LCOSDockViewOriginalDidMove[key]) return;
+    // 同一继承链只挂最上层那一次：子类 override 里的 [super didMoveToSuperview]
+    // 会落回这里，再按 self 的类查原 IMP 就会递归。
+    for (NSString *existing in LCOSDockViewOriginalDidMove) {
+        Class hooked = NSClassFromString(existing);
+        for (Class walk = cls; walk && hooked; walk = class_getSuperclass(walk)) {
+            if (walk == hooked) return;
+        }
+        for (Class walk = hooked; walk && cls; walk = class_getSuperclass(walk)) {
+            if (walk == cls) return;
+        }
+    }
+    SEL selector = NSSelectorFromString(@"didMoveToSuperview");
+    Method method = class_getInstanceMethod(cls, selector);
+    if (!method) return;
+    IMP original = method_getImplementation(method);
+    if (original == (IMP)LCOSDockViewDidMoveToSuperview) return;
+    LCOSDockViewOriginalDidMove[key] = [NSValue valueWithPointer:original];
+    const char *types = method_getTypeEncoding(method);
+    if (!class_addMethod(cls, selector, (IMP)LCOSDockViewDidMoveToSuperview, types)) {
+        Method own = class_getInstanceMethod(cls, selector);
+        if (own) method_setImplementation(own, (IMP)LCOSDockViewDidMoveToSuperview);
+    }
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Window: dock view superview hook installed class=%@ t=%.3f",
+        key, CACurrentMediaTime()]];
+}
+
+- (void)forceHideHostDockViewWithTag:(NSString *)tag {
+    [self installDockViewSuperviewHookIfPossible];
+    UIView *view = self.cachedHostDockView ?: [self hostDockView];
+    if (!view) return;
+    BOOL wasHidden = view.hidden;
+    BOOL wasOffscreen = wasHidden || !view.window || view.alpha <= 0.001;
+    BOOL hadAnimations = view.layer.animationKeys.count > 0;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    [view.layer removeAllAnimations];
+    view.hidden = YES;
+    [CATransaction commit];
+    // 只有本来没隐藏、被我们改成隐藏的视图才记成"我们藏过"；宿主自己藏的不要在
+    // 恢复时误放出来。
+    if (!wasHidden) self.weHidHostDockView = YES;
+    if (!wasOffscreen || hadAnimations) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Window: dock view force hidden tag=%@ hidden=%d alpha=%.2f anims=%lu view=%@ t=%.3f %@",
+            tag ?: @"-", view.hidden ? 1 : 0, view.alpha, (unsigned long)hadAnimations,
+            NSStringFromClass(view.class), CACurrentMediaTime(), [self dockManagerStateString]]];
+    }
+}
+
+- (void)suppressHostDockViewIfNeededWithTag:(NSString *)tag {
+    if (![self isDockSuppressionActive]) return;
+    [self installDockViewSuperviewHookIfPossible];
+    UIView *view = self.cachedHostDockView ?: [self hostDockView];
+    if (!view) return;
+    BOOL wasHidden = view.hidden;
+    NSUInteger animations = view.layer.animationKeys.count;
+    BOOL changed = !wasHidden || animations > 0;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    [view.layer removeAllAnimations];
+    view.hidden = YES;
+    [CATransaction commit];
+    if (!wasHidden) self.weHidHostDockView = YES;
+    if (changed) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Window: dock view suppressed tag=%@ hidden=%d alpha=%.2f anims=%lu view=%@ t=%.3f %@",
+            tag ?: @"-", view.hidden ? 1 : 0, view.alpha, (unsigned long)animations,
+            NSStringFromClass(view.class), CACurrentMediaTime(), [self dockManagerStateString]]];
+    }
+}
+
+- (void)restoreHostDockViewIfNeededWithTag:(NSString *)tag {
+    if (!self.weHidHostDockView) return;
+    self.weHidHostDockView = NO;
+    UIView *view = self.cachedHostDockView ?: [self hostDockView];
+    if (!view) return;
+    if (!view.hidden) return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    view.hidden = NO;
+    [CATransaction commit];
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Window: dock view restored tag=%@ hidden=%d alpha=%.2f view=%@ t=%.3f %@",
+        tag ?: @"-", view.hidden ? 1 : 0, view.alpha, NSStringFromClass(view.class),
+        CACurrentMediaTime(), [self dockManagerStateString]]];
+}
+
+- (NSString *)dockManagerStateString {
+    id manager = [self dockManager];
+    UIView *view = self.cachedHostDockView ?: [self hostDockView];
+    SEL visibleSel = NSSelectorFromString(@"isVisible");
+    SEL hiddenSel = NSSelectorFromString(@"isDockHidden");
+    BOOL hasVisible = manager && [manager respondsToSelector:visibleSel];
+    BOOL visible = hasVisible ? ((BOOL (*)(id, SEL))objc_msgSend)(manager, visibleSel) : NO;
+    BOOL hasHidden = manager && [manager respondsToSelector:hiddenSel];
+    BOOL hidden = hasHidden ? ((BOOL (*)(id, SEL))objc_msgSend)(manager, hiddenSel) : NO;
+    return [NSString stringWithFormat:
+        @"dock.manager=%d isVisible.sel=%d isVisible=%d isDockHidden.sel=%d isDockHidden=%d "
+        @"dock.v.h=%d dock.v.a=%.2f dock.v.win=%d dock.v.anims=%lu",
+        manager ? 1 : 0, hasVisible ? 1 : 0, visible ? 1 : 0,
+        hasHidden ? 1 : 0, hidden ? 1 : 0,
+        view ? (view.hidden ? 1 : 0) : -1, view ? view.alpha : -1.0,
+        view ? (view.window ? 1 : 0) : -1,
+        (unsigned long)(view.layer.animationKeys.count)];
+}
+
+- (NSString *)dockProbeStateString {
+    return [[self dockManagerStateString] stringByAppendingFormat:@" dock.v=%@",
+            self.cachedHostDockView ? NSStringFromClass(self.cachedHostDockView.class) : @"nil"];
+}
+
+- (UIWindow *)keyWindowForGestureCheck {
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class]) continue;
+        for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+            if (window.isKeyWindow) return window;
+        }
+    }
+    return nil;
+}
+
+- (BOOL)protectLCOSGesturesWithTag:(NSString *)tag {
+    UIWindow *keyWindow = [self keyWindowForGestureCheck];
+    LCOSCore *core = [LCOSCore sharedInstance];
+    UILongPressGestureRecognizer *gesture = core.overlayLongPressGesture;
+    if (!keyWindow || keyWindow != core.overlayWindow || !gesture) return NO;
+    if (gesture.view == keyWindow) return NO;
+    [keyWindow addGestureRecognizer:gesture];
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Window: keyWindow gesture reattached tag=%@ gesture=%@ count=%lu t=%.3f",
+        tag ?: @"-", NSStringFromClass(gesture.class),
+        (unsigned long)keyWindow.gestureRecognizers.count, CACurrentMediaTime()]];
+    return YES;
+}
+
+- (void)logKeyWindowGesturesWithTag:(NSString *)tag {
+    UIWindow *keyWindow = [self keyWindowForGestureCheck];
+    NSUInteger before = keyWindow.gestureRecognizers.count;
+    BOOL reattached = [self protectLCOSGesturesWithTag:tag];
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Window: keyWindow gestures tag=%@ window=%@ count=%lu reattached=%d t=%.3f",
+        tag ?: @"-", keyWindow ? NSStringFromClass(keyWindow.class) : @"nil",
+        (unsigned long)before, reattached ? 1 : 0, CACurrentMediaTime()]];
+}
+
+- (void)scheduleHostDockViewCheckAttempt:(NSUInteger)attempt {
+    if (attempt >= 3) return;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        LCOSVirtualWindowCoordinator *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf installDockViewSuperviewHookIfPossible];
+        [strongSelf suppressHostDockViewIfNeededWithTag:
+            [NSString stringWithFormat:@"guest-init-%lu", (unsigned long)attempt]];
+        [strongSelf scheduleHostDockViewCheckAttempt:attempt + 1];
+    });
+}
+
+- (void)handleGuestInitializationCallback {
+    [self installDockViewSuperviewHookIfPossible];
+    [self logKeyWindowGesturesWithTag:@"guest-init"];
+    [self scheduleHostDockViewCheckAttempt:0];
+}
+
 - (BOOL)isHostDockVisible {
     id manager = [self dockManager];
     if (!manager) return NO;
@@ -873,36 +1253,40 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
 // 就露在屏上（真机"冷启动第一个应用漏 Dock"）。
 - (BOOL)hideHostDockImmediately {
     id manager = [self dockManager];
-    if (!manager) return NO;
     SEL hide = NSSelectorFromString(@"hideDock");
-    if ([manager respondsToSelector:hide]) {
+    if (manager && [manager respondsToSelector:hide]) {
         LCOSRunHostAnimationFree(^{
             ((void (*)(id, SEL))objc_msgSend)(manager, hide);
         });
     }
-    return ![self isHostDockVisible];
+    [self forceHideHostDockViewWithTag:@"hideImmediately"];
+    return ![self isHostDockVisible] && [self isHostDockViewOffscreen];
 }
 
 - (void)prepareHostForFullscreenCreationWithCompletion:(void (^)(BOOL hidden))completion {
     if (!completion) return;
     BOOL hidden = [self hideHostDockImmediately];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launch: host dock hidden before creation=%d visible=%d",
-        hidden ? 1 : 0, [self isHostDockVisible] ? 1 : 0]];
+        @"LCOS Launch: host dock hidden before creation=%d visible=%d offscreen=%d t=%.3f %@",
+        hidden ? 1 : 0, [self isHostDockVisible] ? 1 : 0, [self isHostDockViewOffscreen] ? 1 : 0,
+        CACurrentMediaTime(), [self dockManagerStateString]]];
     [self waitForHostDockHideAttempt:0 completion:completion];
 }
 
 - (void)waitForHostDockHideAttempt:(NSUInteger)attempt completion:(void (^)(BOOL hidden))completion {
-    if (![self isHostDockVisible]) {
+    if (![self isHostDockVisible] && [self isHostDockViewOffscreen]) {
         if (attempt > 0) {
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                @"LCOS Launch: host dock hidden before creation waits=%lu", (unsigned long)attempt]];
+                @"LCOS Launch: host dock hidden before creation waits=%lu t=%.3f %@",
+                (unsigned long)attempt, CACurrentMediaTime(), [self dockManagerStateString]]];
         }
         completion(YES);
         return;
     }
     if (attempt >= 10) {
-        [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: host dock still visible before creation"];
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Launch: host dock still visible before creation t=%.3f %@",
+            CACurrentMediaTime(), [self dockManagerStateString]]];
         completion(NO);
         return;
     }
@@ -918,7 +1302,17 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
         // 已经抑制过：只在宿主真的又把 Dock 放回来时才再收一次。以前这里无条件
         // hideDock，而 -activateTask: 一次打开会跑两遍、每遍再复查两次——落地后
         // 0.06–0.36 秒里宿主被反复要求隐藏悬浮条，那就是"落地后又动一下"的来源。
-        if (suppressed) [self hideHostDockImmediately];
+        if (suppressed) {
+            // 只有宿主真的又把 Dock 摆出来（或 manager 标记可见）才再收一次；
+            // 重复的 set YES 不再无条件 hideDock，避免落地后反复动 Dock。
+            if ([self isHostDockVisible] || ![self isHostDockViewOffscreen]) {
+                [self hideHostDockImmediately];
+            }
+        } else if (![self isDockSuppressionActive]) {
+            // 失败回滚会走"已经未抑制"的 early return：必须把视图 hidden 补回来，
+            // 否则 Dock 被我们隐藏后永远不再出现。
+            [self restoreHostDockViewIfNeededWithTag:@"unchanged-unsuppressed"];
+        }
         return;
     }
     self.chromeSuppressed = suppressed;
@@ -929,6 +1323,9 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
     if (suppressed) {
         [self hideHostDockImmediately];
     } else {
+        if (![self isDockSuppressionActive]) {
+            [self restoreHostDockViewIfNeededWithTag:@"chrome-restored"];
+        }
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             if (generation != self.transitionGeneration || self.chromeSuppressed || self.LCOSForeground) return;
             Class registryClass = NSClassFromString(@"LCOSTaskRegistry");
@@ -948,14 +1345,35 @@ static BOOL LCOSReplaceInstanceMethod(Class cls, SEL selector, IMP replacement, 
 
 static void LCOSShowDock(id self, SEL _cmd) {
     LCOSVirtualWindowCoordinator *coordinator = [LCOSVirtualWindowCoordinator shared];
+    BOOL suppressed = [coordinator isDockSuppressionActive];
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Window: dock showDock called suppressed=%d t=%.3f %@",
+        suppressed ? 1 : 0, CACurrentMediaTime(), [coordinator dockManagerStateString]]];
     // 抑制期间直接不显示。先让宿主的 showDock 播一遍入场弹簧、再把它藏回去，
     // 用户看到的就是"dock 图标隐藏动画"——原生列表启动应用时尤其明显。
-    if (coordinator.LCOSForeground || coordinator.chromeSuppressed || coordinator.launchChromeSuppressed) return;
+    if (suppressed) {
+        [coordinator suppressHostDockViewIfNeededWithTag:@"showDock"];
+        [coordinator logKeyWindowGesturesWithTag:@"showDock"];
+        return;
+    }
+    // 抑制结束时若视图还保持 hidden，这里在宿主真正 showDock 之前补一次恢复，
+    // 否则宿主把 alpha/位置动画到可见了，视图仍然被 hidden 挡着。
+    [coordinator restoreHostDockViewIfNeededWithTag:@"showDock"];
     if (orig_showDock) orig_showDock(self, _cmd);
+    [coordinator logKeyWindowGesturesWithTag:@"showDock-after"];
 }
 
 static void LCOSHideDock(id self, SEL _cmd) {
+    LCOSVirtualWindowCoordinator *coordinator = [LCOSVirtualWindowCoordinator shared];
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Window: dock hideDock called suppressed=%d t=%.3f %@",
+        [coordinator isDockSuppressionActive] ? 1 : 0, CACurrentMediaTime(),
+        [coordinator dockManagerStateString]]];
     if (orig_hideDock) orig_hideDock(self, _cmd);
+    if ([coordinator isDockSuppressionActive]) {
+        [coordinator suppressHostDockViewIfNeededWithTag:@"hideDock"];
+    }
+    [coordinator logKeyWindowGesturesWithTag:@"hideDock-after"];
 }
 
 // MARK: - Host presentation hooks
@@ -994,16 +1412,36 @@ static void LCOSSetUpAppPresenter(id self, SEL _cmd) {
     id window = nil;
     @try { window = [self delegate]; } @catch (NSException *exception) {}
     LCOSVirtualWindowCoordinator *coordinator = [LCOSVirtualWindowCoordinator shared];
+    [coordinator installSceneSafeAreaHooksIfPossible];
     // 出场期间和落地之后的几何锁定期间，都按"宿主会把这套窗口化约束装回去"处理：
     // 先落全屏约束、再让 orig 跑、最后同一个 runloop 内再落一遍。
-    BOOL locked = [window isKindOfClass:UIViewController.class] &&
-        [coordinator isGeometryLockedForController:(UIViewController *)window];
+    UIViewController *windowController = [window isKindOfClass:UIViewController.class]
+        ? (UIViewController *)window : nil;
+    BOOL locked = windowController && [coordinator isGeometryLockedForController:windowController];
     BOOL zooming = coordinator.appearanceZoomActive;
+    BOOL taskFullscreen = windowController &&
+        [coordinator isTaskViewFullscreenForWindow:windowController];
+    if ((zooming || locked) && windowController && !taskFullscreen) {
+        // 首拍 updateSceneSettings 会按 task 视图此刻的尺寸算 frame/安全区。正常起播前
+        // 已经 settle 成 440×956；只有异常路径上还没铺满时，才走这条只装约束/layout、
+        // 绝不碰 transform 的路径补一次，避免把出场缩放掰回 identity。
+        [[LCOSLogManager sharedManager] forceLog:@"LCOS Window: setUpAppPresenter task view not fullscreen, installing constraints"];
+        [coordinator installFullscreenConstraintsDuringAppearanceForWindow:windowController];
+    }
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Window: setUpAppPresenter pre zoom=%d locked=%d fullscreen=%d t=%.3f",
+        zooming ? 1 : 0, locked ? 1 : 0, taskFullscreen ? 1 : 0, CACurrentMediaTime()]];
     // Before: the guest view is shown by the original implementation, so the
     // fullscreen geometry has to be in place first. After: the presenter install
     // may rebuild constraints and reintroduce the window bar.
     if (!zooming && !locked) [coordinator applyStructuralFullscreenToWindow:window allowLayout:NO];
-    if (orig_setUpAppPresenter) orig_setUpAppPresenter(self, _cmd);
+    // orig 内部的 FBScene configureParameters: 首拍由 configure 钩子改写成最终值。
+    LCOSSetUpAppPresenterInProgress = YES;
+    @try {
+        if (orig_setUpAppPresenter) orig_setUpAppPresenter(self, _cmd);
+    } @finally {
+        LCOSSetUpAppPresenterInProgress = NO;
+    }
     if (zooming) {
         // 出场期间：orig 刚把宿主那套（带 44pt 条）约束装回去，必须在同一个 runloop
         // 里把全屏约束再落一遍并同步 layout，否则内容会按"有窗口条"的尺寸排到下一帧，
@@ -1106,47 +1544,45 @@ static void LCOSUpdateWindowedFrame(id self, SEL _cmd, id settings) {
 
 // 宿主对客进程 scene settings 的写入都要过这里。应用大小（settings.frame）与
 // 安全区（peripheryInsets / safeAreaInsetsPortrait）都在这条通道上。
-// · 出场放大期间整段拒绝：起播前的值已经由 -settleSceneSettingsForTaskView: 写死。
-// · 几何锁定期间（前台 + 后台卡片）**就地合并**：让宿主的 block 先跑，然后在同一个
-//   settings 对象里把尺寸与安全区覆盖回锁定值。以前是"先让宿主写进去、再发第二次
-//   update 改回来"——那会让客进程收到两次 update，重的应用会先按 894 排一遍版再改回
-//   956，屏幕上就是"内容跳了一下"。合并之后客进程只收到一次，值还是原来的值，
-//   一次重排都不会发生；foreground / 方向 / 风格这些宿主真正想改的东西照旧生效。
+// · 出场放大期间 + 几何锁定期间（前台 + 后台卡片）**就地合并**：让宿主的 block 先跑，
+//   然后在同一个 settings 对象里把尺寸、安全区、圆角、状态栏覆盖回最终值。以前出场
+//   期间直接 return，连首拍都吞掉；锁定期间则是"先写宿主的值、再发第二次 update 改
+//   回来"——客进程会先按 894 排一遍版再改回 956，屏幕上就是"内容跳了一下"。
+//   合并之后客进程只收到一次 update，值就是最终全屏值；foreground / 方向 / 风格这些
+//   宿主真正想改的东西照旧生效。
 static void LCOSAppSceneUpdateSettings(id self, SEL _cmd, id block) {
     LCOSVirtualWindowCoordinator *coordinator = [LCOSVirtualWindowCoordinator shared];
-    if (coordinator.appearanceZoomActive) {
-        [[LCOSLogManager sharedManager] forceLog:@"LCOS Window: appearance blocked scene settings"];
-        return;
-    }
     UIViewController *scene = [self isKindOfClass:UIViewController.class] ? (UIViewController *)self : nil;
     UIViewController *window = scene.parentViewController;
     CGRect lockedFrame = CGRectZero;
     UIEdgeInsets lockedInsets = UIEdgeInsetsZero;
-    if (window && [coordinator lockedGeometryForController:window frame:&lockedFrame insets:&lockedInsets]) {
+    BOOL zooming = coordinator.appearanceZoomActive;
+    BOOL locked = window && [coordinator lockedGeometryForController:window
+                                                               frame:&lockedFrame
+                                                              insets:&lockedInsets];
+    if (zooming || locked) {
+        // 出场期间以前直接 return，结果宿主在 setUpAppPresenter 里通过
+        // appSceneVCWillActivateScene 写的首拍被吞掉，客进程直到落地合并才收到
+        // 第一次 settings；这里改成同一个 block 内合并：宿主 block 先跑（方向/风格/
+        // foreground 等照旧生效），紧接着把 frame/insets/圆角/状态栏覆盖成最终值。
+        // 客进程只收到一次 update，且这次就是全屏值。
+        CGRect frame = locked ? lockedFrame : [coordinator expectedFullscreenFrame];
+        UIEdgeInsets insets = locked ? lockedInsets : [coordinator expectedFullscreenInsets];
+        CGFloat radius = LCOSDisplayCornerRadius();
         void (^merged)(id) = ^(id settings) {
             if (block) ((void (^)(id))block)(settings);
-            @try {
-                SEL setFrame = NSSelectorFromString(@"setFrame:");
-                if ([settings respondsToSelector:setFrame]) {
-                    ((void (*)(id, SEL, CGRect))objc_msgSend)(settings, setFrame, lockedFrame);
-                }
-                SEL setPeriphery = NSSelectorFromString(@"setPeripheryInsets:");
-                if ([settings respondsToSelector:setPeriphery]) {
-                    ((void (*)(id, SEL, UIEdgeInsets))objc_msgSend)(settings, setPeriphery, lockedInsets);
-                }
-                SEL setSafeArea = NSSelectorFromString(@"setSafeAreaInsetsPortrait:");
-                if ([settings respondsToSelector:setSafeArea]) {
-                    ((void (*)(id, SEL, UIEdgeInsets))objc_msgSend)(settings, setSafeArea, lockedInsets);
-                }
-            } @catch (NSException *exception) {}
+            NSString *applied = LCOSApplyFinalGuestSettings(settings, frame, insets, radius);
+            LCOSLogGuestSettingsBeat(@"appscene-update", frame, insets, radius, applied);
         };
         if (orig_appSceneUpdateSettings) orig_appSceneUpdateSettings(self, _cmd, merged);
-        CFTimeInterval now = CACurrentMediaTime();
-        if (now - coordinator.lastGeometryCorrectionLog > 2.0) {
-            coordinator.lastGeometryCorrectionLog = now;
-            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                @"LCOS Window: geometry merged into host scene update frame=%@ insets=%@ t=%.3f",
-                NSStringFromCGRect(lockedFrame), NSStringFromUIEdgeInsets(lockedInsets), now]];
+        if (locked) {
+            CFTimeInterval now = CACurrentMediaTime();
+            if (now - coordinator.lastGeometryCorrectionLog > 2.0) {
+                coordinator.lastGeometryCorrectionLog = now;
+                [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                    @"LCOS Window: geometry merged into host scene update frame=%@ insets=%@ t=%.3f",
+                    NSStringFromCGRect(frame), NSStringFromUIEdgeInsets(insets), now]];
+            }
         }
         return;
     }
@@ -1202,21 +1638,10 @@ static void LCOSAppSceneUpdateSettings(id self, SEL _cmd, id block) {
         return;
     }
     SEL update = NSSelectorFromString(@"updateSettingsWithBlock:");
+    CGFloat radius = LCOSDisplayCornerRadius();
     void (^apply)(id) = ^(id settings) {
-        @try {
-            SEL setFrame = NSSelectorFromString(@"setFrame:");
-            if ([settings respondsToSelector:setFrame]) {
-                ((void (*)(id, SEL, CGRect))objc_msgSend)(settings, setFrame, frame);
-            }
-            SEL setPeriphery = NSSelectorFromString(@"setPeripheryInsets:");
-            if ([settings respondsToSelector:setPeriphery]) {
-                ((void (*)(id, SEL, UIEdgeInsets))objc_msgSend)(settings, setPeriphery, insets);
-            }
-            SEL setSafeArea = NSSelectorFromString(@"setSafeAreaInsetsPortrait:");
-            if ([settings respondsToSelector:setSafeArea]) {
-                ((void (*)(id, SEL, UIEdgeInsets))objc_msgSend)(settings, setSafeArea, insets);
-            }
-        } @catch (NSException *exception) {}
+        NSString *applied = LCOSApplyFinalGuestSettings(settings, frame, insets, radius);
+        LCOSLogGuestSettingsBeat(@"lock-reapply", frame, insets, radius, applied);
     };
     @try {
         orig_appSceneUpdateSettings(scene, update, apply);
@@ -1226,9 +1651,10 @@ static void LCOSAppSceneUpdateSettings(id self, SEL _cmd, id block) {
 #pragma mark - Guest safe area during the zoom
 
 // 必须在 LiveContainer 自己的 UIKitFixesInit 之后安装：那时 -hook__performUpdateWithoutActivation:
-// 才指向 UIKit 的原始实现（它自己换上去的那个方法会算 62/scale）。没装成不重试，
-// 下一次 settle 还会再试一遍。
+// 才指向 UIKit 的原始实现（它自己换上去的那个方法会算 62/scale）。每次上新窗口
+// （-setUpAppPresenter:）和 settle 都会再试一次，直到装上为止。
 - (void)installSceneSafeAreaHooksIfPossible {
+    [self installSceneConfigureHookIfPossible];
     if (LCOSSceneSafeAreaHooksInstalled) return;
     Class sceneClass = NSClassFromString(@"FBScene");
     if (!sceneClass) return;
@@ -1246,6 +1672,75 @@ static void LCOSAppSceneUpdateSettings(id self, SEL _cmd, id block) {
     [[LCOSLogManager sharedManager] forceLog:@"LCOS Window: guest scene safe-area pin installed"];
 }
 
+// -setUpAppPresenter 内部走 -[FBScene configureParameters:]，宿主自己的
+// updateSceneSettings 在 block 里写入首次 settings（frame 可能还是默认值，圆角取自
+// AppSceneVC.view.layer 的 0，statusBarDisabled 取自 isNativeWindow）。在它之后追加
+// 一次 updateSettingsWithBlock:，让客进程收到的第一次配置就已经是最终全屏值。
+- (void)installSceneConfigureHookIfPossible {
+    if (LCOSSceneConfigureHookInstalled) return;
+    Class sceneClass = NSClassFromString(@"FBScene");
+    if (!sceneClass) return;
+    SEL selector = NSSelectorFromString(@"configureParameters:");
+    Method method = class_getInstanceMethod(sceneClass, selector);
+    if (!method) return;
+    NSMethodSignature *signature = [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(method)];
+    if (!signature) return;
+    const char *returnType = signature.methodReturnType;
+    if (signature.numberOfArguments != 3 || !returnType ||
+        returnType[0] != 'v' || returnType[1] != '\0') return;
+    const char *argument = [signature getArgumentTypeAtIndex:2];
+    if (!argument || argument[0] != '@') return;
+    orig_fbsceneConfigureParameters = (void *)method_getImplementation(method);
+    method_setImplementation(method, (IMP)LCOSFBSceneConfigureParameters);
+    LCOSSceneConfigureHookInstalled = YES;
+    [[LCOSLogManager sharedManager] forceLog:@"LCOS Window: guest scene configure hook installed"];
+}
+
+static void LCOSFBSceneConfigureParameters(id self, SEL _cmd, id block) {
+    if (!orig_fbsceneConfigureParameters) return;
+    LCOSVirtualWindowCoordinator *coordinator = [LCOSVirtualWindowCoordinator shared];
+    BOOL tracking = coordinator.pinnedGuestScenes.count > 0;
+    BOOL tracked = tracking && [coordinator.pinnedGuestScenes containsObject:self];
+    // 与 -LCOSFBSceneUpdate 同一判据：只给正在出场的/已登记的客 scene 写最终
+    // settings；后台别的客 scene 的 configure 不能被误写成全屏。
+    BOOL finalize = LCOSSetUpAppPresenterInProgress
+        || tracked
+        || (!tracking && (coordinator.appearanceZoomActive
+                          || (coordinator.pinnedSafeAreaValid && coordinator.LCOSForeground)));
+    if (!finalize || !block) {
+        orig_fbsceneConfigureParameters(self, _cmd, block);
+        return;
+    }
+    CGRect frame = [coordinator expectedFullscreenFrame];
+    UIEdgeInsets insets = [coordinator expectedFullscreenInsets];
+    CGFloat radius = LCOSDisplayCornerRadius();
+    void (^wrapped)(id) = ^(id parameters) {
+        if (block) ((void (^)(id))block)(parameters);
+        SEL update = NSSelectorFromString(@"updateSettingsWithBlock:");
+        if (![parameters respondsToSelector:update]) return;
+        void (^apply)(id) = ^(id settings) {
+            NSString *applied = LCOSApplyFinalGuestSettings(settings, frame, insets, radius);
+            LCOSLogGuestSettingsBeat(LCOSSetUpAppPresenterInProgress ? @"setUpAppPresenter" : @"configureParameters",
+                                     frame, insets, radius, applied);
+        };
+        @try {
+            ((void (*)(id, SEL, id))objc_msgSend)(parameters, update, apply);
+        } @catch (NSException *exception) {
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"LCOS Window: guest configure settings apply threw %@", exception.name]];
+        }
+    };
+    @try {
+        orig_fbsceneConfigureParameters(self, _cmd, wrapped);
+    } @catch (NSException *exception) {
+        // 不吞异常、也不重试 orig（可能已产生一半副作用）：记一笔后按原样抛回
+        // 给调用方，保持未挂钩时的失败语义。
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Window: guest scene configure hook threw %@", exception.name]];
+        @throw;
+    }
+}
+
 // 出场放大这 0.26 秒里，客进程的安全区由我们自己写：起播前定下的 62/34。
 // 这里直接调 UIKit 原始实现，跳过 LiveContainer 那段"superview 安全区 ÷ transform"，
 // 否则动画把 superview 缩到 0.164 时，应用会收到 378pt 的顶部安全区并当场重排。
@@ -1257,8 +1752,10 @@ static void LCOSFBSceneUpdate(id self, SEL _cmd, id block) {
     // 以前只挡 0.26 秒，其余时间客进程每次都要按错值重排一次。
     // 一条都没登记上时退回旧行为（只在动画期间全局覆盖），不会把后台应用也钉成全屏安全区。
     BOOL tracking = coordinator.pinnedGuestScenes.count > 0;
-    BOOL managed = coordinator.appearanceZoomActive
-        || (tracking && [coordinator.pinnedGuestScenes containsObject:self]);
+    BOOL tracked = tracking && [coordinator.pinnedGuestScenes containsObject:self];
+    // 已登记过客 scene 时只认登记过的：动画期间其它后台应用的 scene update
+    // 不能被顺手写成全屏安全区。一条都没登记上时才退回全局兜底。
+    BOOL managed = tracked || (!tracking && coordinator.appearanceZoomActive);
     BOOL onStage = coordinator.appearanceZoomActive || coordinator.LCOSForeground;
     if (!managed || !onStage || !coordinator.pinnedSafeAreaValid) {
         if (orig_fbscenePerformUpdate) orig_fbscenePerformUpdate(self, _cmd, block);
@@ -1269,32 +1766,20 @@ static void LCOSFBSceneUpdate(id self, SEL _cmd, id block) {
         return;
     }
     UIEdgeInsets insets = coordinator.pinnedSafeAreaInsets;
+    CGRect frame = [coordinator expectedFullscreenFrame];
+    CGFloat radius = LCOSDisplayCornerRadius();
     void (^wrapped)(id, id) = ^(id settings, id context) {
         if (block) ((void (^)(id, id))block)(settings, context);
-        @try {
-            SEL setSafeArea = NSSelectorFromString(@"setSafeAreaInsetsPortrait:");
-            if ([settings respondsToSelector:setSafeArea]) {
-                ((void (*)(id, SEL, UIEdgeInsets))objc_msgSend)(settings, setSafeArea, insets);
-            }
-            SEL setEdge = NSSelectorFromString(@"setSafeAreaEdgeInsets:");
-            if ([settings respondsToSelector:setEdge]) {
-                ((void (*)(id, SEL, UIEdgeInsets))objc_msgSend)(settings, setEdge, insets);
-            }
-        } @catch (NSException *exception) {}
+        NSString *applied = LCOSApplyFinalGuestSettings(settings, frame, insets, radius);
+        LCOSLogGuestSettingsBeat(@"fbscene-update", frame, insets, radius, applied);
     };
     @try {
         ((void (*)(id, SEL, id))orig_fbsceneRawUpdate)(self, LCOSFBSceneRawSelector, wrapped);
     } @catch (NSException *exception) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Window: guest scene update hook threw %@ fallback=1", exception.name]];
         if (orig_fbscenePerformUpdate) orig_fbscenePerformUpdate(self, _cmd, block);
         return;
-    }
-    static CFTimeInterval lastLog = 0;
-    CFTimeInterval now = CACurrentMediaTime();
-    if (now - lastLog > 1.0) {
-        lastLog = now;
-        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"LCOS Window: appearance pinned guest safe area insets=%@",
-            NSStringFromUIEdgeInsets(insets)]];
     }
 }
 

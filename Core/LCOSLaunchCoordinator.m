@@ -9,6 +9,7 @@
 #import "LCOSAppearanceBridge.h"
 #import "LCOSLaunchCurtain.h"
 #import "LCOSLaunchTimeline.h"
+#import "LCOSLauncherView.h"
 #import "LCOSLayout.h"
 #import <QuartzCore/QuartzCore.h>
 #import <objc/message.h>
@@ -186,6 +187,9 @@ static CFTimeInterval LCOSLaunchRequestTime = 0;
                 return;
             }
             [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: existing task foreground unavailable, retaining real task and desktop"];
+            // prepareHostForFullscreenCreation 已经收起并强制隐藏了宿主 Dock；
+            // 激活没走到协调器，必须在这里恢复，否则 Dock 会被留在隐藏态。
+            [self restoreHostChromeAfterFailedLaunch];
             [app finishLaunch];
         }];
         return;
@@ -542,12 +546,25 @@ static const NSInteger kLCOSCurtainSteps = 30;   // 11ms 一个采样，比 120H
     [self cancelLaunchCurtain];
     UIWindow *overlay = [LCOSCore sharedInstance].overlayWindow;
     if (!model || !overlay || CGRectIsEmpty(iconFrame)) return;
-    CGRect hostRect = overlay.bounds;
+    // 卡最终挂在首选容器（v1.0.191 起是宿主主窗口 root）：几何一律用容器自己的 bounds，
+    // 不拿 overlay 的坐标去套另一个窗口。
+    UIView *container = [LCOSLaunchCurtain preferredContainerForOverlay:overlay];
+    if (!container) return;
+    CGRect hostRect = container.bounds;
     if (hostRect.size.width < 1 || hostRect.size.height < 1) return;
     // 起点只取图标本体那个正方形（不是含名称的整格 68.5×91.5，中心低 11.5pt）。
     CGFloat iconSide = MIN(iconFrame.size.width, iconFrame.size.height);
     if (iconSide < 20.0 || iconSide > hostRect.size.width * 0.6) return;
-    CGPoint fromCenter = CGPointMake(CGRectGetMidX(iconFrame), CGRectGetMidY(iconFrame));
+    // iconFrame 来自桌面点击时 launcher.view.window 的坐标：桌面可能挂在宿主
+    // 主窗口（首选容器同窗），也可能退回 overlay。一律从 launcher 所在窗口换算
+    // 到卡容器坐标，避免跨窗口时起点偏移。
+    CGPoint iconCenter = CGPointMake(CGRectGetMidX(iconFrame), CGRectGetMidY(iconFrame));
+    UIView *launcherSource = [LCOSCore sharedInstance].launcherView.view;
+    UIWindow *sourceWindow = launcherSource.window ?: overlay;
+    CGPoint fromCenter = iconCenter;
+    if (sourceWindow && container.window) {
+        fromCenter = [container convertPoint:iconCenter fromView:sourceWindow];
+    }
     // 起点 = 桌面图标本体（v1.0.185）：图标宽 ÷ 屏宽 ≈ 0.156，卡从这一档开始长大，
     // 不再从最小卡片（0.25）起播——那一下"跳到最小卡片"就是真机上"卡先闪现一下"。
     CGFloat fromScale = MAX(0.02, iconSide / hostRect.size.width);
@@ -567,7 +584,10 @@ static const NSInteger kLCOSCurtainSteps = 30;   // 11ms 一个采样，比 120H
     curtain.alpha = 0.0;
     LCOSLaunchStepMark(2);
     [curtain layoutIfNeeded];
-    [overlay addSubview:curtain];
+    // v1.0.191：卡和桌面/任务挂在同一个宿主主窗口 root 的最上层（开关关闭时退回
+    // overlay root）。跨 UIWindow 的层级由系统窗口顺序决定，宿主窗口一旦被抬前，
+    // overlay 里的卡就会掉到应用后面——冷启动"闪一下"的窗口来源之一。
+    [curtain mountInContainer:container];
     [[LCOSLaunchCurtainDriver sharedDriver] prepareWithCurtain:curtain
                                                   fromCenter:fromCenter
                                                    fromScale:fromScale

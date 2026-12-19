@@ -1,5 +1,6 @@
 #import "LCOSCore+Private.h"
 #import "LCOSLogManager.h"
+#import "LCOSLaunchCurtain.h"
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <CoreFoundation/CoreFoundation.h>
@@ -197,6 +198,8 @@ static void LCOSResetGuestBridge(void);
     [self.lcosShell bringSystemChromeToFront];
     [self.nativeShell bringSystemChromeToFront];
     [self refreshEdgeSurface];
+    // 启动卡挂在宿主 root 最上层，布局收尾时再校准一次（窗口重建时由它重挂）。
+    [LCOSLaunchCurtain reassertLayerOrder];
 }
 
 - (void)refreshInteractionState {

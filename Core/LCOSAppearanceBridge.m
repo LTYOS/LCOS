@@ -271,6 +271,7 @@ void LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable guestIden
 }
 
 - (void)applyRadius:(CGFloat)radius {
+    CFTimeInterval start = CACurrentMediaTime();
     CGFloat value = MAX(0.0, radius);
     // 同一个值不重复写：改 UIWindow 的 masksToBounds / cornerRadius 会让那个应用
     // 把整窗重新渲染一遍，重复写等于白白多一次全窗渲染。
@@ -301,10 +302,11 @@ void LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable guestIden
     if (!key) key = [self appWindows].firstObject;
     CGRect bounds = key ? key.bounds : CGRectZero;
     UIEdgeInsets insets = key ? key.safeAreaInsets : UIEdgeInsetsZero;
+    CFTimeInterval end = CACurrentMediaTime();
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Appearance: guest window corner radius=%.1f windows=%lu bounds=%@ insets=%@ t=%.3f",
+        @"LCOS Appearance: guest window corner radius=%.1f windows=%lu bounds=%@ insets=%@ start=%.3f elapsed=%.2fms t=%.3f",
         value, (unsigned long)count, NSStringFromCGRect(bounds), NSStringFromUIEdgeInsets(insets),
-        CACurrentMediaTime()]];
+        start, (end - start) * 1000.0, end]];
     // 值没变时 applyRadius: 会在上面提前返回，探针由 -armGeometryProbe 单独负责。
 }
 
@@ -382,8 +384,9 @@ void LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable guestIden
     // 不是本进程：静默返回。这里以前每个客进程都会写一条 "guest corner skipped"，
     // 一次出场 6–7 条，纯噪音（v1.0.173 的删除清单写了、代码里漏删）。
     if (!match) return;
-    [self armGeometryProbe];
+    // 先落圆角再挂探针：通知到达当拍就把窗口圆角设好，探针负责记之后有没有几何漂移。
     [self applyRadius:radius];
+    [self armGeometryProbe];
 }
 
 @end
@@ -391,9 +394,15 @@ void LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable guestIden
 static void LCOSGuestCornerNotificationCallback(CFNotificationCenterRef center, void *observer,
                                                 CFStringRef name, const void *object,
                                                 CFDictionaryRef userInfo) {
-    dispatch_async(dispatch_get_main_queue(), ^{
+    // Darwin 通知可能就在主线程回调：此时同步执行，省掉一次 dispatch 排队，圆角更早
+    // 落到窗口上；只有在后台线程收到时才切回主线程。
+    if ([NSThread isMainThread]) {
         [[LCOSGuestCornerApplier sharedApplier] applyFromDisk];
-    });
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [[LCOSGuestCornerApplier sharedApplier] applyFromDisk];
+        });
+    }
 }
 
 void LCOSGuestInstallCornerRadiusObserver(void) {

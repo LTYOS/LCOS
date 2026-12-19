@@ -49,6 +49,8 @@ FOUNDATION_EXPORT void LCOSBootStepFinish(void);
 - (BOOL)edgeBarOnScreen;
 /// 探针用：边缘窗口与条的一行当前值（模型与 presentation）。
 - (NSString *)edgeProbeStateString;
+/// 探针用：边缘窗口本身的窗口状态（hidden/scene/level/key），用于窗口跳变判据。
+- (NSString *)edgeWindowStateString;
 - (void)flashEdgeBar;
 - (void)fadeEdgeBar;
 /// 打开应用 / 从卡片回应用：条淡入，停 hold 秒后淡出。窗口没上屏不起动画。

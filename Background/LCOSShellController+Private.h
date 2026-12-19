@@ -1,6 +1,7 @@
 #pragma once
 
 #import <UIKit/UIKit.h>
+#import <QuartzCore/QuartzCore.h>
 #import "LCOSShellController.h"
 #import "LCOSNavigationBar.h"
 #import "LCOSEdgeZone.h"
@@ -120,12 +121,15 @@
 /// 揭卡门禁的重试截止时刻（0 = 没在重试）。落地之后几何没全屏、或首帧戳不够新，
 /// 就先不换画面，16ms 后再问一次；过了这个时刻就不再等——黑卡绝不能留在屏幕上。
 @property (nonatomic, assign) CFTimeInterval appearanceRevealGateUntil;
-/// 落地后到揭示完成的探针（v1.0.190 判据）：主线程 runloop 采样，值变化才记一行。
-/// 只读，不改任何状态；帘子撤掉或 1.5 秒后自行收掉。
-@property (nonatomic, assign) CFRunLoopObserverRef appearanceProbeObserver;
+/// 只读探针（v1.0.191）：每帧采样（仅变化时打印），从起播一直跟到揭示完成；
+/// 记录 host/overlay/edge/task 窗口状态、curtain 模型 vs presentation、dock 视图、
+/// keyWindow 手势数，并在模型≥.99 而呈现明显更小 / 窗口状态跳变时打 old frame detected。
+@property (nonatomic, strong) CADisplayLink *appearanceProbeLink;
 @property (nonatomic, assign) CFTimeInterval appearanceProbeStartedAt;
 @property (nonatomic, assign) CFTimeInterval appearanceProbeAnchor;
 @property (nonatomic, copy) NSString *appearanceProbeLastState;
+@property (nonatomic, copy) NSString *appearanceProbeLastWindowState;
+@property (nonatomic, assign) BOOL appearanceProbeOldFrameLogged;
 @property (nonatomic, assign) NSUInteger appearanceProbeGeneration;
 @property (nonatomic, weak) UIView *appearanceProbeTask;
 - (void)startAppearanceFinishProbeForTask:(UIView *)task anchor:(CFTimeInterval)anchor;

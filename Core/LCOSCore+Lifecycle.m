@@ -1,5 +1,6 @@
 #import "LCOSCore+Private.h"
 #import "LCOSLogManager.h"
+#import "LCOSLaunchCurtain.h"
 #import "LCOSLayout.h"
 #import "LCOSDataStore.h"
 #import "LCOSVirtualWindowCoordinator.h"
@@ -117,6 +118,8 @@
     [[LCOSDesktopMount shared] reassert];
     // 宿主每次重排桌面都会把层级改一遍，尾巴上再校准一次边缘层。
     [self refreshEdgeSurface];
+    // 启动卡与桌面/任务同挂宿主 root：每次重排后必须重新抬到最上层。
+    [LCOSLaunchCurtain reassertLayerOrder];
 }
 
 - (void)showLauncher {
