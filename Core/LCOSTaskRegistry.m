@@ -198,6 +198,7 @@ static void LCOSAppDidInitialize(id self, SEL _cmd, id scene, NSError *error) {
         @"LCOS Launch: host initialization callback controller=%@ scene=%@ error=%@", [self class], scene, error.localizedDescription ?: @"none"]];
     if (orig_appDidInitialize) orig_appDidInitialize(self, _cmd, scene, error);
     dispatch_async(dispatch_get_main_queue(), ^{
+        [[LCOSVirtualWindowCoordinator shared] handleGuestInitializationCallback];
         [[LCOSTaskRegistry shared] taskDidFinishInitialization:self error:error];
     });
 }
