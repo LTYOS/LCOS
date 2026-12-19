@@ -20,10 +20,14 @@
 #import "LCOSLaunchTimeline.h"
 #import "LCOSAppearanceBridge.h"
 #import "LCOSLogManager.h"
+#import "LCOSCore.h"
 
 static NSString *const LCOSCurtainTransformKey = @"lcos.curtain.transform";
 static NSString *const LCOSCurtainPositionKey = @"lcos.curtain.position";
 static NSString *const LCOSCurtainBaseFadeKey = @"lcos.curtain.base.fade";
+static NSString *const LCOSCurtainHostWindowKey = @"lcos_curtain_host_window";
+// 当前正在展示的卡（弱引用）：reassert 只需要把这一张重新 raise / 重挂。
+static __weak LCOSLaunchCurtain *LCOSMountedCurtain = nil;
 
 @interface LCOSLaunchCurtain () <CAAnimationDelegate>
 /// 起播时刻（CA 关键帧挂上去的那一刻），用来量"第一帧真的提交了"有多晚。
@@ -42,6 +46,8 @@ static NSString *const LCOSCurtainBaseFadeKey = @"lcos.curtain.base.fade";
 @property (nonatomic, assign) CFTimeInterval animationBeginTime;
 /// 这一趟的起点比例：alpha 的"最小卡片"换算要用它（-fadeBaseInAlongScaleCurve）。
 @property (nonatomic, assign) CGFloat animationFromScale;
+@property (nonatomic, readwrite) CGPoint handedOverCenter;
+@property (nonatomic, readwrite) BOOL handedOverFromPresentation;
 /// 卡的大小与位置只在这里写（事务由调用方开）：逐帧和交接两条入口共用同一句。
 - (void)writeScale:(CGFloat)scale center:(CGPoint)center;
 /// 只撤 CA 关键帧、不碰模型：只有交接（-handOverFromAnimationWithScale:center:）会调。
@@ -90,6 +96,79 @@ static NSString *const LCOSCurtainBaseFadeKey = @"lcos.curtain.base.fade";
     [super layoutSubviews];
     self.baseView.frame = self.bounds;
     self.baseImageView.frame = self.baseView.bounds;
+}
+
+#pragma mark - 挂载层（宿主主窗口 / overlay）
+
++ (BOOL)hostWindowMountEnabled {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    if ([defaults objectForKey:LCOSCurtainHostWindowKey] == nil) return YES;
+    return [defaults boolForKey:LCOSCurtainHostWindowKey];
+}
+
++ (UIView *)preferredContainerForOverlay:(UIWindow *)overlay {
+    if ([self hostWindowMountEnabled]) {
+        UIWindow *host = [LCOSCore capturedHostMainWindow];
+        UIView *root = host.rootViewController.view;
+        if (root) return root;
+    }
+    UIView *overlayRoot = overlay.rootViewController.view;
+    return overlayRoot ?: overlay;
+}
+
+- (void)mountInContainer:(UIView *)container {
+    if (!container) return;
+    if (self.superview != container) {
+        [self removeFromSuperview];
+        self.frame = container.bounds;
+        self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [container addSubview:self];
+    } else if (container.subviews.lastObject != self) {
+        [container bringSubviewToFront:self];
+    }
+    LCOSMountedCurtain = self;
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Launch: curtain mounted container=%@ bounds=%@ hostWindow=%d t=%.3f",
+        NSStringFromClass(container.class), NSStringFromCGRect(container.bounds),
+        [[self class] hostWindowMountEnabled] ? 1 : 0, CACurrentMediaTime()]];
+}
+
+- (void)didMoveToSuperview {
+    [super didMoveToSuperview];
+    // 摘下去就注销挂载指针：否则后续 layout 的 reassertLayerOrder 会把已经
+    // 淡出/撤掉的卡重新挂回宿主 root（僵尸卡）。重挂时 -mountInContainer:
+    // 会重新登记。
+    if (!self.superview && LCOSMountedCurtain == self) LCOSMountedCurtain = nil;
+}
+
++ (void)reassertLayerOrder {
+    LCOSLaunchCurtain *curtain = LCOSMountedCurtain;
+    if (!curtain) return;
+    if (!curtain.superview) {
+        LCOSMountedCurtain = nil;
+        return;
+    }
+    UIWindow *overlay = [LCOSCore sharedInstance].overlayWindow;
+    UIView *preferred = [self preferredContainerForOverlay:overlay];
+    if (!preferred) return;
+    if (curtain.superview != preferred) {
+        // 宿主窗口重建（或首次捕获到宿主窗口）后旧 root 已经不可见：重挂到新容器最上层。
+        // 重挂前把模型中心换算过去，避免动画中途换容器时卡片跳位。
+        UIView *oldSuperview = curtain.superview;
+        CGPoint oldCenter = curtain.center;
+        CGPoint newCenter = [oldSuperview convertPoint:oldCenter toView:preferred];
+        [curtain removeFromSuperview];
+        curtain.frame = preferred.bounds;
+        curtain.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [preferred addSubview:curtain];
+        curtain.center = newCenter;
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Launch: curtain remounted container=%@ bounds=%@ t=%.3f",
+            NSStringFromClass(preferred.class), NSStringFromCGRect(preferred.bounds), CACurrentMediaTime()]];
+    } else if (preferred.subviews.lastObject != curtain) {
+        [preferred bringSubviewToFront:curtain];
+    }
+    LCOSMountedCurtain = curtain;
 }
 
 #pragma mark - 点击反馈与卡底
@@ -164,17 +243,21 @@ static NSString *const LCOSCurtainBaseFadeKey = @"lcos.curtain.base.fade";
 }
 
 - (CGFloat)handOverFromAnimationWithScale:(CGFloat)scale center:(CGPoint)center {
-    // CA 还在跑关键帧，呈现层就是用户此刻正看着的那一格：先读回来给调用方做判据。
-    // 它在同一条时间轴上算出的值和下面写进去的 model 应该完全相等；不相等就说明
-    // 两边的 0 点还不是同一个（真机上"卡片又缩一下"的来源）。
-    CALayer *presented = self.layer.presentationLayer ?: self.layer;
-    CGFloat presentedScale = presented.transform.m11;
+    // CA 还在跑关键帧，呈现层就是用户此刻正看着的那一格。v1.0.191 起把呈现的
+    // transform.m11 与 position 一起写回模型：撤帧后模型必须就是屏幕上那一格，
+    // 不能再沿用"交接时刻的旧值"（旧模型落后于呈现，撤帧瞬间就回退一次）。
+    CALayer *presentation = (CALayer *)self.layer.presentationLayer;
+    CGFloat presentedScale = presentation && presentation.transform.m11 > 0.001
+        ? presentation.transform.m11 : scale;
+    CGPoint presentedCenter = presentation ? presentation.position : center;
+    self.handedOverFromPresentation = presentation != nil;
+    self.handedOverCenter = presentedCenter;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     // 撤帧和写值必须在同一事务里完成并在本帧内提交：中间只要插一帧，屏幕上就是
     // "卡片已经放大到全屏、又缩回去、再放大"。
     [self stopScaleAnimation];
-    [self writeScale:scale center:center];
+    [self writeScale:presentedScale center:presentedCenter];
     [CATransaction commit];
     [CATransaction flush];
     return presentedScale;
