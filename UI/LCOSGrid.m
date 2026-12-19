@@ -18,7 +18,7 @@
 @property (nonatomic, assign) NSInteger columns;
 @property (nonatomic, assign) NSInteger rows;
 @property (nonatomic, assign) NSInteger itemsPerPage;
-@property (nonatomic, strong) NSArray<LCOSAppModel *> *allApps;
+@property (nonatomic, copy, readwrite, nullable) NSArray<LCOSAppModel *> *allApps;
 @property (nonatomic, assign) CGSize lastLayoutSize;
 @property (nonatomic, copy) NSDictionary<NSString *, NSNumber *> *lastLayoutValues;
 - (CGRect)iconFrameForAppModel:(LCOSAppModel *)appModel page:(UIView *)pageView inView:(UIView *)view;
