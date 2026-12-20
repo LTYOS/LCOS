@@ -1,3 +1,29 @@
+# LCOS v1.0.194
+
+主题：**揭盖去掉 v1.0.193 新增的 settled 第二戳与 33ms 等待，恢复按首帧戳、安全区与任务几何触发；探针补采开场覆盖层窗口状态。** 本版只收窄揭盖门禁与补日志，视觉规格、94% 揭盖、0.12s easeIn 淡出、覆盖层销毁时机均不变。
+
+## 1. 揭盖门禁：只认首帧戳、安全区与任务几何
+- 根因：v1.0.193 在 `pollAppearanceFirstFrameForTask:` 的 `ready` 里加入了 `settledValid` 与 `now - stamp >= 0.033`。客进程的内容 settled 第二戳比首帧戳晚 ≥0.08s（首帧后再画 6 帧、稳定 4 帧才写），日志里 `rootSubviews` 始终是 1，settled 只证明子视图数没变；结果不透明全屏卡在客画面落地后又白留 100–150ms（193 日志落地 `.410` → 首帧 `.459` → 揭盖 `.570`），闪帧就落在这段停顿里。首帧行本身已要求客进程画满 10 帧 / 0.22s 且根视图挂上子视图，露出来的不再是白纸或重排中的那一帧。
+- 方案：`ready = stampValid && insetsSettled && geometrySettled`，去掉 `now - stamp >= 0.033` 与 `settledValid`；settled 戳的读取与 `settledAge/settledValid` 日志保留作观察。94% 揭盖门禁、首帧/安全区/几何判据、2s/5s/8s 兜底、0.12s easeIn 淡出与卡销毁时机不变。
+- 94% 揭盖逻辑 v1.0.193 已在（`revealAppearanceContentForTask:` 的 94% 门、`appearanceTick:` 到档当场换、`finishAppearanceZoomWithReason:` 落地补换），门禁缩短后它按首帧戳到点触发。
+
+## 2. 探针：补采开场覆盖层窗口
+- `sampleAppearanceFinishProbe` 新增 `cover.*`：`hidden / scene / level / alpha / windowNumber / frame`，无覆盖层时 `cover=nil`；并计入 `windowSignature`，覆盖层窗口状态变化会落 `windowJump=1` 记录。
+- 覆盖层销毁已有 `LCOS Launch: cover destroyed t=` 日志；揭盖、落地、94% 延迟、首帧、内容 settled 日志均保留。
+
+## 3. 删除与合并
+- 删除揭盖门禁对 settled 第二戳与 33ms 等待的依赖；settled 写入保留作观察。本版无其他删除、无新增方法、无第二条路径。
+- 同步更新 `LCOSShellController+Private.h`、`LCOSAppearanceBridge.h/.m` 与 `LCOSShellController.m` 中“双戳才揭卡/必须同时看到两行”的旧注释。
+
+## 4. 判据日志
+- 揭盖就绪：`..: appearance content ready (frame) after .. polls age=..s settledAge=..s settledValid=.. insets=.. settled=.. geometry=.. stampValid=1`
+- 超时：`timeout (waiting insets/geometry)` / `timeout (no first frame)`。
+- 探针 state 行新增 `cover.h=.. cover.scene=.. cover.level=.. cover.a=.. cover.win=.. cover.frame=..`（原先只采 host / overlay / edge / task.win）。
+- 预期：`appearance content overlaid` 从 193 的落地后 160ms 提前到首帧戳到即换（193 日志首帧戳在落地 `finish` 后 49ms）。
+
+## 5. 未真机验证
+- 本版未做真机验证。复测用出现过闪帧的同一应用冷启动，录屏 + 240fps 慢动作拍屏各一次：慢动作无旧帧而录屏有 → 采集/播放管线；两边都有 → 窗口合成层，下一步再按“去掉合成卡、直接缩放真实任务视图”的结构方案确认，不在本版做。
+
 # LCOS v1.0.193
 
 主题：**冷启动改用独立开场覆盖层，桌面快照按真实桌面的收缩/失焦曲线重播；等客进程首帧与内容 settled 双戳、出场缩放到 94% 后再揭盖，收掉冷启动“闪屏”。** 本版只改冷启动开场覆盖层与揭盖判据，热启动、返回桌面、Dock、导航条路径保持原样。
