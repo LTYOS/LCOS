@@ -1324,9 +1324,9 @@ static CGRect LCOSConvertRectBetweenViews(UIView *fromView, CGRect rect, UIView 
     // edge/task.win，看不到真正承载启动场景的那一层，闪帧区间因此没有任何窗口证据。
     LCOSLaunchCoverWindow *cover = [LCOSLaunchCoverWindow currentCover];
     NSString *coverState = cover
-        ? [NSString stringWithFormat:@"cover.h=%d cover.scene=%d cover.level=%.0f cover.a=%.2f cover.win=%ld cover.frame=%@",
+        ? [NSString stringWithFormat:@"cover.h=%d cover.scene=%d cover.level=%.0f cover.a=%.2f cover.key=%d cover.sub=%lu cover.frame=%@",
             cover.hidden ? 1 : 0, cover.windowScene ? 1 : 0, cover.windowLevel, cover.alpha,
-            (long)cover.windowNumber, NSStringFromCGRect(cover.frame)]
+            cover.isKeyWindow ? 1 : 0, (unsigned long)cover.subviews.count, NSStringFromCGRect(cover.frame)]
         : @"cover=nil";
     NSString *windowState = [NSString stringWithFormat:@"%@ %@ %@ %@ %@ keyWin=%@ key.gestures=%lu",
         hostState, overlayState, edgeWindowState, coverState, taskWindowState,
