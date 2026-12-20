@@ -8,7 +8,7 @@
 - 94% 揭盖逻辑 v1.0.193 已在（`revealAppearanceContentForTask:` 的 94% 门、`appearanceTick:` 到档当场换、`finishAppearanceZoomWithReason:` 落地补换），门禁缩短后它按首帧戳到点触发。
 
 ## 2. 探针：补采开场覆盖层窗口
-- `sampleAppearanceFinishProbe` 新增 `cover.*`：`hidden / scene / level / alpha / windowNumber / frame`，无覆盖层时 `cover=nil`；并计入 `windowSignature`，覆盖层窗口状态变化会落 `windowJump=1` 记录。
+- `sampleAppearanceFinishProbe` 新增 `cover.*`：`hidden / scene / level / alpha / key / subviews / frame`，无覆盖层时 `cover=nil`；并计入 `windowSignature`，覆盖层窗口状态变化会落 `windowJump=1` 记录。
 - 覆盖层销毁已有 `LCOS Launch: cover destroyed t=` 日志；揭盖、落地、94% 延迟、首帧、内容 settled 日志均保留。
 
 ## 3. 删除与合并
@@ -18,7 +18,7 @@
 ## 4. 判据日志
 - 揭盖就绪：`..: appearance content ready (frame) after .. polls age=..s settledAge=..s settledValid=.. insets=.. settled=.. geometry=.. stampValid=1`
 - 超时：`timeout (waiting insets/geometry)` / `timeout (no first frame)`。
-- 探针 state 行新增 `cover.h=.. cover.scene=.. cover.level=.. cover.a=.. cover.win=.. cover.frame=..`（原先只采 host / overlay / edge / task.win）。
+- 探针 state 行新增 `cover.h=.. cover.scene=.. cover.level=.. cover.a=.. cover.key=.. cover.sub=.. cover.frame=..`（原先只采 host / overlay / edge / task.win）。
 - 预期：`appearance content overlaid` 从 193 的落地后 160ms 提前到首帧戳到即换（193 日志首帧戳在落地 `finish` 后 49ms）。
 
 ## 5. 未真机验证
