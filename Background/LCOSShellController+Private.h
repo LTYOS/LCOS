@@ -149,15 +149,15 @@
 - (void)poseAppearanceForTask:(UIView *)task fromCenter:(CGPoint)center scale:(CGFloat)scale;
 /// 出场缩放是否已经到 94%（或已等满 2.5 秒兜底）：首帧到了也要等这一档再揭卡。
 - (BOOL)appearanceMorphSettledForTask:(UIView *)task;
-/// 占位卡这条路：等宿主双戳（首帧 + 客进程内容 settled）、安全区与任务几何都落定
-/// 再揭卡；2s 无首帧只告警、5s 完全无首帧兜底、8s 绝对清理。
+/// 占位卡这条路：等宿主首帧戳、安全区与任务几何都落定再揭卡；客进程内容 settled
+/// 第二戳只记日志（v1.0.194 起不再当门禁）；2s 无首帧只告警、5s 完全无首帧兜底、8s 绝对清理。
 - (void)awaitAppearanceContentForTask:(UIView *)task;
 /// 兜底：点击那张卡没接住（超时撤掉/被顶掉）时自己建一张，挂在开场覆盖层里；
 /// 覆盖层不可用就不建卡，绝不落回宿主主窗口 root。
 - (void)attachAppearanceCurtainForTask:(UIView *)task model:(LCOSAppModel *)model;
 /// 接管点击那一刻起播的占位卡：几何抄任务眼前那一格，时间轴由 tick 按墙钟接着走。
 - (void)adoptAppearanceCurtain:(LCOSLaunchCurtain *)curtain forTask:(UIView *)task;
-/// 首帧与内容 settled 都到、缩放也过了 94%：任务露出来，占位卡/开场覆盖层 0.12 秒淡出后移除。
+/// 首帧戳到、缩放也过了 94%：任务露出来，占位卡/开场覆盖层 0.12 秒淡出后移除。
 - (void)revealAppearanceContentForTask:(UIView *)task;
 /// 立刻撤掉占位卡（每一段新出场、回桌面、进后台、动画异常收尾都要调）。
 - (void)removeAppearanceCurtain;
