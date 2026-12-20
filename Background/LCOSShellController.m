@@ -347,7 +347,7 @@ static CGRect LCOSConvertRectBetweenViews(UIView *fromView, CGRect rect, UIView 
         }
         [self beginAppearancePresentationForTask:task contentReady:YES];
         if (deferred) {
-            // 冷启动：卡里是黑底或应用启动图，等宿主双戳与几何都落定再换画面。
+            // 冷启动：卡里是黑底或应用启动图，等宿主首帧戳与几何都落定再换画面。
             [self awaitAppearanceContentForTask:task];
         }
     } else {
@@ -715,7 +715,9 @@ static CGRect LCOSConvertRectBetweenViews(UIView *fromView, CGRect rect, UIView 
 // 等客进程报到首帧。读到的时刻必须是这次启动前后写下的（3 秒内），
 // 否则说明是上一个应用留下的，当作没有。
 // 占位卡这条路：起播已经发生，这里等的是"什么时候把真画面淡进来"。
-// 宿主双戳齐全、安全区与任务几何都落定后才揭；2 秒无首帧只告警，5 秒完全无首帧
+// v1.0.194：首帧戳、安全区与任务几何落定就揭；客进程的内容 settled 第二戳只进
+// 判据日志、不再当门禁（它比首帧戳晚 0.08 秒以上，且日志里根视图子视图数始终是 1，
+// 只会让不透明全屏卡白多留 100–150ms）。2 秒无首帧只告警，5 秒完全无首帧
 // 兜底露画面，8 秒绝对清理（覆盖层绝不长期盖住应用）。
 - (void)awaitAppearanceContentForTask:(UIView *)task {
     if (!task || !task.superview) return;
@@ -771,9 +773,11 @@ static CGRect LCOSConvertRectBetweenViews(UIView *fromView, CGRect rect, UIView 
     CFTimeInterval settledStamp = LCOSHostAppearanceContentSettledStampFresh();
     BOOL settledValid = settledStamp > 0 && (now - settledStamp < 3.0) &&
         (!hasFirstFrame || settledStamp >= stamp - 0.001);
-    // 戳到了还要再等两帧（33ms）才揭卡：客进程报戳时还在重排，露出来的可能是它
-    // 正在按新安全区重排的那一帧。v1.0.182 起还要等安全区一致；v1.0.193 起再等
-    // 客进程自己报"内容 settled"（首帧后又稳定画了 6–8 帧）。
+    // v1.0.194：settled 第二戳只进判据日志、不再挡揭卡。v1.0.193 要求它到位后
+    // 才揭，而客进程落地后还要再画 6–8 帧（≥0.08s）才写这一行，日志里 rootSubviews
+    // 始终是 1，等于让不透明全屏卡白多留 100–150ms；闪帧就落在这段停顿里。
+    // 首帧戳本身已要求客进程画满 10 帧 / 0.22s 且根视图挂上子视图，露出来的不再
+    // 是白纸；安全区一致性仍由 insetsSettled 单独把关，不再追加以时间为准的 33ms 等待。
     UIEdgeInsets guestInsets = LCOSHostAppearanceFirstFrameInsets();
     BOOL insetsKnown = guestInsets.top >= 0.0;
     UIEdgeInsets hostInsets = task.window ? task.window.safeAreaInsets : UIEdgeInsetsZero;
@@ -796,8 +800,7 @@ static CGRect LCOSConvertRectBetweenViews(UIView *fromView, CGRect rect, UIView 
             self.name, applied ? 1 : 0, NSStringFromCGRect(task.frame), NSStringFromCGRect(task.bounds)]];
         geometrySettled = [self appearanceTaskGeometryIsFullscreen:task];
     }
-    BOOL ready = stampValid && (now - stamp >= 0.033) && settledValid &&
-                 insetsSettled && geometrySettled;
+    BOOL ready = stampValid && insetsSettled && geometrySettled;
     // 2 秒没有首帧：只告警一次，继续等（不撤卡，避免露白纸）。
     if (!hasFirstFrame && !self.appearanceFirstFrameWarned &&
         self.appearanceAwaitStartedAt > 0 && now - self.appearanceAwaitStartedAt >= 2.0) {
@@ -829,7 +832,7 @@ static CGRect LCOSConvertRectBetweenViews(UIView *fromView, CGRect rect, UIView 
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"%@: appearance content %@ after %lu polls age=%.3fs settledAge=%.3fs settledValid=%d insets=%@ settled=%d geometry=%d stampValid=%d",
         self.name,
-        ready ? @"ready (frame+content settled)" : (stampValid ? @"timeout (waiting settle)" : @"timeout (no first frame)"),
+        ready ? @"ready (frame)" : (stampValid ? @"timeout (waiting insets/geometry)" : @"timeout (no first frame)"),
         (unsigned long)polls, stamp > 0 ? (now - stamp) : -1.0,
         settledStamp > 0 ? (now - settledStamp) : -1.0,
         settledValid ? 1 : 0,
@@ -1317,8 +1320,16 @@ static CGRect LCOSConvertRectBetweenViews(UIView *fromView, CGRect rect, UIView 
         overlay && overlay.isKeyWindow ? 1 : 0,
         overlayRoot ? NSStringFromClass(overlayRoot.class) : @"nil"];
     NSString *edgeWindowState = [core edgeWindowStateString];
-    NSString *windowState = [NSString stringWithFormat:@"%@ %@ %@ %@ keyWin=%@ key.gestures=%lu",
-        hostState, overlayState, edgeWindowState, taskWindowState,
+    // v1.0.194：冷启动的卡挂在开场覆盖层窗口里（Normal+74），此前探针只采宿主/overlay/
+    // edge/task.win，看不到真正承载启动场景的那一层，闪帧区间因此没有任何窗口证据。
+    LCOSLaunchCoverWindow *cover = [LCOSLaunchCoverWindow currentCover];
+    NSString *coverState = cover
+        ? [NSString stringWithFormat:@"cover.h=%d cover.scene=%d cover.level=%.0f cover.a=%.2f cover.win=%ld cover.frame=%@",
+            cover.hidden ? 1 : 0, cover.windowScene ? 1 : 0, cover.windowLevel, cover.alpha,
+            (long)cover.windowNumber, NSStringFromCGRect(cover.frame)]
+        : @"cover=nil";
+    NSString *windowState = [NSString stringWithFormat:@"%@ %@ %@ %@ %@ keyWin=%@ key.gestures=%lu",
+        hostState, overlayState, edgeWindowState, coverState, taskWindowState,
         keyWindow ? NSStringFromClass(keyWindow.class) : @"nil", (unsigned long)keyGestures];
     LCOSLauncherView *launcher = core.launcherView;
     NSString *desktopState = launcher ? [NSString stringWithFormat:
@@ -1331,8 +1342,8 @@ static CGRect LCOSConvertRectBetweenViews(UIView *fromView, CGRect rect, UIView 
 
     CFTimeInterval now = CACurrentMediaTime();
     CFTimeInterval anchor = self.appearanceProbeAnchor;
-    NSString *windowSignature = [NSString stringWithFormat:@"%@ %@ %@ %@",
-        hostState, overlayState, edgeWindowState, taskWindowState];
+    NSString *windowSignature = [NSString stringWithFormat:@"%@ %@ %@ %@ %@",
+        hostState, overlayState, edgeWindowState, coverState, taskWindowState];
     BOOL windowJump = self.appearanceProbeLastWindowState != nil &&
         ![windowSignature isEqualToString:self.appearanceProbeLastWindowState];
     // 关键帧还在跑（起播 CA 段）时模型写的是终点 scale=1，呈现层当然更小：
