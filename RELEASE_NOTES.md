@@ -1,3 +1,33 @@
+# LCOS v1.0.195
+
+主题：**撤除启动遮盖（reveal 淡出）时，客任务不再仍在缩放：新增任务 presentation 呈现门禁、揭盖前清宿主动画，并把出场几何锁的撤销推迟到 cover 真正销毁之后。** 只改出场收尾与宿主首拍 presenter 的 zoom 判定，视觉规格、94% 起步、0.12s easeIn 淡出、覆盖层窗口结构不变。
+
+## 1. 根因：揭盖只看模型几何，宿主动画让呈现层仍在缩放
+- `Background/LCOSShellController.m` 的 `revealAppearanceContentForTask:` 旧门禁只检查 `task.bounds` 是否等于父视图（模型几何）与 94% 模型缩放；`task.layer.presentationLayer` 上若还挂着宿主窗口重建/布局产生的 transform/position 动画，模型已经是 440×956，屏幕上的客任务却还在缩放，启动遮盖淡出时看到的那一帧就是缩放中的画面。
+- 同时 `finishAppearanceZoomWithReason:` 在落地那一帧就把 `LCOSVirtualWindowCoordinator.appearanceZoomActive` 清成 NO，而不透明冷启动卡还要留到真画面接上、淡出 0.12 秒并销毁 cover；这段窗口里宿主可以重新布局/加动画，任务呈现层再次被缩小。
+- 首拍 `LCOSSetUpAppPresenter` 在壳 `presentTask` 之前执行（日志 `.43` 早于 `.51`），此时 `appearanceZoomActive` 仍是 NO，`zooming=0` 会走 `applyStructuralFullscreenToWindow` 与宿主 presenter 重建，给窗口化约束/窗口条留下可乘之机。
+
+## 2. 方案
+- **呈现门禁**（`LCOSShellController.m`）：`revealAppearanceContentForTask:` 改为同时检查 94% 出场模型（不再依赖 `appearanceLink`）、任务模型铺满宿主（`appearanceTaskGeometryIsFullscreen:`）与新增 `appearanceTaskPresentationIsFullscreen:`。后者用 `task.layer.presentationLayer`（无则回退模型层）的 `bounds × (m11,m22)` 与 `position` 计算视觉矩形，与宿主全屏矩形误差 ≤1pt，或 `m11/m22 ≥ 0.999` 且中心误差 ≤1pt。未通过时用独立 `appearanceRevealPresentationUntil = now + 0.40`（不复用落地时已清零的 `appearanceStartTime`），16ms 重试，延后日志限频 50ms 一条；超时打日志后照常揭盖。
+- **揭盖前清宿主动画**：新增 `clearHostAppearanceAnimationsForTask:normalizeGeometry:`，白名单只清 `task.layer`、`DecoratedAppSceneViewController.view`、`AppSceneViewController.view` 与其 `contentView` 的 `removeAllAnimations`（不递归客应用内部 sublayers）。`finishAppearanceZoomWithReason:` 在 `performWithoutAnimation` 写全屏几何前调用；`revealAppearanceContentForTask:` 入口再清一次，并在显示链接已结束时把任务几何归位（`normalizeFullscreenGeometryForTaskView:`）；显示链接仍在跑时只清动画、不归位模型。
+- **呈现判据串**：新增 `appearanceTaskPresentationProbeForTask:`，采样 task 与客场景容器的模型缩放、presentation 缩放/位置、animationKeys；揭盖入口打 `task presentation gate pre`，门禁通过/超时后打 `task presentation gate post result=pass|timeout`，并接入 `sampleAppearanceFinishProbe` 的 taskState。
+- **appearanceZoomActive 区间**：`finishAppearanceZoomWithReason:` 不再直接清 NO；不透明冷启动卡留在屏上时保留到 reveal 淡出 completion 中 cover 真正销毁之后（仅当淡出仍是当前卡，防止覆盖新一段出场）。非 opaque / 非 complete、无卡路径在 finish 立即清；切后台、任务退出、8s 绝对清理、回桌面、进后台等中止路径在 removeAppearanceCurtain 后清。
+- **启动预置位**（`LCOSVirtualWindowCoordinator.m`）：`prepareHostForFullscreenCreationWithCompletion:` 仅在 `[LCOSLaunchCoordinator pendingVirtualApp] != nil`（新桌面虚拟启动）时置 `appearanceLaunchPending`；`LCOSSetUpAppPresenter` 的 `zooming` 改为 `appearanceZoomActive || appearanceLaunchPendingActive`，使首拍 `pre zoom=1` 并走 zooming=1 分支（阻止宿主 presenter 重建并落全屏约束）。其他读取（`applyStructuralFullscreenToWindow`、几何锁、deferred 隐藏等）仍只读 `appearanceZoomActive`，保持 .30 结构全屏落点不变；预置位在 shell 写入 `appearanceZoomActive` 时清除，2 秒未接管自动失效。
+
+## 3. 删除清单
+- 删除 `appearanceRevealGateUntil` 属性及 `revealAppearanceContentForTask:` / `finishAppearanceZoomWithReason:` / `removeAppearanceCurtain` 中的旧门禁读写；由 `appearanceRevealPresentationUntil`、`appearanceRevealPresentationLogAt`、`appearanceRevealRetryPending` 取代，取消每 16ms 刷屏日志。
+- 删除 `finishAppearanceZoomWithReason:` 中提前的 `coordinator.appearanceZoomActive = NO;`。
+- 清理 `LCOSShellController+Private.h` 旧门禁注释与 `revealAppearanceContentForTask:` 旧“94% 或 2.5 秒兜底 / not fullscreen 门禁”注释，同步为新呈现门禁说明。
+
+## 4. 判据日志
+- 揭盖前：`LCOSShell: task presentation gate pre task.s=.. task.ps=.. task.px=.. task.py=.. task.anim=.. guest.scene.s=.. guest.scene.ps=.. guest.scene.anim=.. guest.content...`
+- 延后：`task presentation gate deferred morph=.. fullscreen=.. present=.. frame=.. bounds=.. stampAge=..ms, retry`（限频 50ms）
+- 通过/超时：`task presentation gate post result=pass|timeout ...`；超时另打 `task presentation gate timeout ... reveal anyway`
+- 探针 state 行 task 部分新增 `task.ps/task.px/task.py/task.anim/task.frame/task.bounds` 与 `guest.scene.*/guest.content.*`。
+
+## 5. 未真机验证
+- 本版未做真机验证。复测用视频中同一应用冷启动：确认 `task presentation gate` 行 `present=1`、`pre`/`post` 的 `task.ps` 与 `guest.scene.ps` 在揭盖时均为 1；若仍看到缩小，查看 `gate timeout ... reveal anyway` 或探针 `task.ps < 1` 定位是哪一层动画未被清理。
+
 # LCOS v1.0.194
 
 主题：**揭盖去掉 v1.0.193 新增的 settled 第二戳与 33ms 等待，恢复按首帧戳、安全区与任务几何触发；探针补采开场覆盖层窗口状态。** 本版只收窄揭盖门禁与补日志，视觉规格、94% 揭盖、0.12s easeIn 淡出、覆盖层销毁时机均不变。

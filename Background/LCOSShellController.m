@@ -51,6 +51,28 @@ static CGRect LCOSConvertRectBetweenViews(UIView *fromView, CGRect rect, UIView 
                       fabs(opposite.x - origin.x), fabs(opposite.y - origin.y));
 }
 
+// 取任务对应的客场景容器视图：DecoratedAppSceneViewController 的 appSceneVC（若可用）
+// 以及它自己的 contentView。只用于揭卡前的动画清理和判据采样，拿不到就返回 nil。
+static void LCOSCollectGuestSceneViews(UIView *task, UIView **outSceneView, UIView **outContentView) {
+    if (outSceneView) *outSceneView = nil;
+    if (outContentView) *outContentView = nil;
+    if (![task isKindOfClass:UIView.class]) return;
+    id controller = [[LCOSTaskRegistry shared] controllerForTask:task];
+    if (![controller isKindOfClass:UIViewController.class]) return;
+    id scene = nil;
+    @try { scene = [controller valueForKey:@"appSceneVC"]; } @catch (NSException *exception) { scene = nil; }
+    if (![scene isKindOfClass:UIViewController.class]) return;
+    UIView *sceneView = ((UIViewController *)scene).view;
+    if (outSceneView) *outSceneView = sceneView;
+    SEL contentSelector = NSSelectorFromString(@"contentView");
+    if ([scene respondsToSelector:contentSelector]) {
+        @try {
+            id content = ((id (*)(id, SEL))objc_msgSend)(scene, contentSelector);
+            if ([content isKindOfClass:UIView.class] && outContentView) *outContentView = content;
+        } @catch (NSException *exception) {}
+    }
+}
+
 @implementation LCOSShellController
 
 - (instancetype)initWithOverlay:(UIWindow *)overlay fromLCOS:(BOOL)fromLCOS {
@@ -80,13 +102,19 @@ static CGRect LCOSConvertRectBetweenViews(UIView *fromView, CGRect rect, UIView 
     [self removeAppearanceCurtain];
     [LCOSLaunchCoordinator cancelLaunchCurtain];
     [LCOSLaunchCoverWindow destroyCover];
+    // 整层已经销毁，出场缩放不再继续占用宿主的几何锁。
+    [LCOSVirtualWindowCoordinator shared].appearanceZoomActive = NO;
 }
 
 - (void)hostTaskDidExit:(NSNotification *)notification {
     UIView *task = [notification.object isKindOfClass:UIView.class] ? notification.object : nil;
     if (!task) return;
     // 正在等真画面的那个任务退出了：占位卡不能留在屏上等一个不会来的首帧。
-    if (task == self.appearanceCurtainTask) [self removeAppearanceCurtain];
+    if (task == self.appearanceCurtainTask) {
+        [self removeAppearanceCurtain];
+        // 卡已经销毁，出场缩放也随之结束，别把宿主几何继续锁着。
+        [LCOSVirtualWindowCoordinator shared].appearanceZoomActive = NO;
+    }
     if (self.isBackgroundVisible) [self.switcher removeTaskFromCards:task];
     if (self.activeTask == task) {
         [self restoreTaskStage];
@@ -594,52 +622,72 @@ static CGRect LCOSConvertRectBetweenViews(UIView *fromView, CGRect rect, UIView 
     LCOSLaunchCurtain *curtain = self.appearanceCurtainView;
     if (!curtain) return;
     if (self.appearanceCurtainRevealed) return;
-    // 换画面必须等出场缩放的真实呈现值到 94%（或已等满 2.5 秒兜底）：早于这一档
-    // 屏幕四周露出来的就是应用自己的画面（"卡片全屏后最上面边缘一条缝"）；晚于这一档
-    // 又变成"卡都全屏了，画面才换"。到档由 -appearanceTick: 当场换。
-    if (self.appearanceLink && ![self appearanceMorphSettledForTask:task]) {
-        if (!self.appearancePendingReveal) {
-            self.appearancePendingReveal = YES;
-            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                @"%@: appearance reveal deferred to 94%% (e=%.3f)", self.name, self.appearanceLastEased]];
-        }
-        return;
-    }
-    // v1.0.184 门禁：落地之后还要等**宿主任务窗口真的全屏**。
-    // 换画面的时机由"缩放走完"决定，可宿主那套窗口条几何（440×894 + 顶部 62）
-    // 在那一刻可能还没落定——卡已经 1.0，任务却还是小窗，换过去屏幕最上面就是
-    // 一条缝，缝里露出应用自己的画面（1.0.183 真机反馈）。16ms 一问，最多等
-    // 0.40 秒；过了就不再等，黑卡绝不能永远盖着。
+    // v1.0.195：揭盖前先清掉任务与客场景宿主容器层上的 CA 动画（不递归客应用内部）。
+    // 宿主重建/布局时的 UIView 动画若挂在任务或场景容器层上，模型几何已经是全屏，
+    // 屏幕上的呈现层却还在缩放；撤掉动画即回到模型几何。显示链接还在跑时不能归位
+    // 模型几何（会打断出场缩放），落地后（link=nil）才把任务几何再归一成全屏。
+    [self clearHostAppearanceAnimationsForTask:task normalizeGeometry:(self.appearanceLink == nil)];
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"%@: task presentation gate pre %@", self.name,
+        [self appearanceTaskPresentationProbeForTask:task]]];
+    // 换画面必须同时满足三件事：出场缩放模型至少 94%、任务模型铺满宿主、
+    // 任务呈现层（presentationLayer）视觉几何也确实到了全屏。早于这一档揭盖，
+    // 屏幕四周露出来的就是应用自己的缩放画面（"卡片全屏后边缘一条缝 / 揭盖时
+    // 客任务还在缩"）。门禁用独立的 0.40 秒超时：落地时 appearanceStartTime
+    // 已经清零，不能复用 2.5 秒兜底；每 16ms 重试，延后日志限频 50ms 一条。
     CFTimeInterval gateNow = CACurrentMediaTime();
-    CFTimeInterval gateStamp = LCOSHostAppearanceFirstFrameStampFresh();
+    BOOL gateMorph = [self appearanceMorphSettledForTask:task];
     BOOL gateFullscreen = [self appearanceTaskGeometryIsFullscreen:task];
-    if (!gateFullscreen) {
-        if (self.appearanceRevealGateUntil <= 0) self.appearanceRevealGateUntil = gateNow + 0.40;
-        if (gateNow < self.appearanceRevealGateUntil) {
-            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                @"%@: appearance reveal gated (not fullscreen) frame=%@ bounds=%@ stampAge=%.0fms, retry",
-                self.name, NSStringFromCGRect(task.frame), NSStringFromCGRect(task.bounds),
-                gateStamp > 0 ? (gateNow - gateStamp) * 1000.0 : -1.0]];
-            __weak typeof(self) weakSelf = self;
-            __weak UIView *weakTask = task;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.016 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{
-                [weakSelf revealAppearanceContentForTask:weakTask];
-            });
+    BOOL gatePresent = [self appearanceTaskPresentationIsFullscreen:task];
+    if (!gateMorph || !gateFullscreen || !gatePresent) {
+        if (self.appearanceRevealPresentationUntil <= 0) {
+            self.appearanceRevealPresentationUntil = gateNow + 0.40;
+        }
+        if (gateNow < self.appearanceRevealPresentationUntil) {
+            if (self.appearanceRevealPresentationLogAt <= 0 ||
+                gateNow - self.appearanceRevealPresentationLogAt >= 0.050) {
+                self.appearanceRevealPresentationLogAt = gateNow;
+                CFTimeInterval gateStamp = LCOSHostAppearanceFirstFrameStampFresh();
+                [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                    @"%@: task presentation gate deferred morph=%d fullscreen=%d present=%d frame=%@ bounds=%@ stampAge=%.0fms, retry",
+                    self.name, gateMorph ? 1 : 0, gateFullscreen ? 1 : 0, gatePresent ? 1 : 0,
+                    NSStringFromCGRect(task.frame), NSStringFromCGRect(task.bounds),
+                    gateStamp > 0 ? (gateNow - gateStamp) * 1000.0 : -1.0]];
+            }
+            if (!self.appearanceRevealRetryPending) {
+                self.appearanceRevealRetryPending = YES;
+                __weak typeof(self) weakSelf = self;
+                __weak UIView *weakTask = task;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.016 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    LCOSShellController *strongSelf = weakSelf;
+                    if (strongSelf) strongSelf.appearanceRevealRetryPending = NO;
+                    [strongSelf revealAppearanceContentForTask:weakTask];
+                });
+            }
             return;
         }
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"%@: appearance reveal gate timeout (not fullscreen) frame=%@, reveal anyway",
-            self.name, NSStringFromCGRect(task.frame)]];
+            @"%@: task presentation gate timeout morph=%d fullscreen=%d present=%d frame=%@ bounds=%@, reveal anyway",
+            self.name, gateMorph ? 1 : 0, gateFullscreen ? 1 : 0, gatePresent ? 1 : 0,
+            NSStringFromCGRect(task.frame), NSStringFromCGRect(task.bounds)]];
     }
+    self.appearanceRevealPresentationUntil = 0;
+    self.appearanceRevealPresentationLogAt = 0;
+    self.appearanceRevealRetryPending = NO;
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"%@: task presentation gate post result=%@ %@", self.name,
+        (!gateMorph || !gateFullscreen || !gatePresent) ? @"timeout" : @"pass",
+        [self appearanceTaskPresentationProbeForTask:task]]];
+    CFTimeInterval revealNow = CACurrentMediaTime();
+    CFTimeInterval gateStamp = LCOSHostAppearanceFirstFrameStampFresh();
     // 首帧戳只作判据、不作门禁：它是客进程**第一次**画出来的时刻，一次性写入，
     // 本来就会越等越旧。戳太旧只说明"这一帧早就画好、宿主一直没摆好"。
-    if (gateStamp > 0 && (gateNow - gateStamp) >= 0.060) {
+    if (gateStamp > 0 && (revealNow - gateStamp) >= 0.060) {
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
             @"%@: appearance reveal with stale stamp age=%.0fms", self.name,
-            (gateNow - gateStamp) * 1000.0]];
+            (revealNow - gateStamp) * 1000.0]];
     }
-    self.appearanceRevealGateUntil = 0;
     // 淡出之前先把卡按任务眼前的几何摆一次，并留一条判据：逐帧抄的 scale/center
     // 只要差 0.001（956pt 高就是 0.6pt，3x 屏上一像素），淡出那一帧四周
     // 露出来的就是应用画面。
@@ -676,21 +724,32 @@ static CGRect LCOSConvertRectBetweenViews(UIView *fromView, CGRect rect, UIView 
                      completion:^(BOOL finished) {
         LCOSShellController *strongSelf = weakSelf;
         // 淡出期间显示链接还在抄几何（两张画面必须同步移动），这里才真正放手。
-        if (strongSelf.appearanceCurtainView == curtain) {
+        BOOL sameCurtain = strongSelf.appearanceCurtainView == curtain;
+        if (sameCurtain) {
             strongSelf.appearanceCurtainView = nil;
             strongSelf.appearanceCurtainShownAt = 0;
             strongSelf.appearanceCurtainRevealed = NO;
+            strongSelf.appearanceRevealPresentationUntil = 0;
+            strongSelf.appearanceRevealPresentationLogAt = 0;
+            strongSelf.appearanceRevealRetryPending = NO;
             [strongSelf stopAppearanceFinishProbe];
         }
         [curtain removeFromSuperview];
         [LCOSLaunchCoverWindow destroyCoverIfContainingCurtain:curtain];
+        // v1.0.195：出场缩放的几何锁一直保留到 cover 真正销毁之后才放开；
+        // 淡出途中新一段出场已经把卡换成新的（sameCurtain=NO）时不碰它的锁。
+        if (sameCurtain) {
+            [LCOSVirtualWindowCoordinator shared].appearanceZoomActive = NO;
+        }
     }];
 }
 
 // 立刻撤掉（新一段出场、回桌面、进后台、任务退出、动画异常收尾都要调）。
 - (void)removeAppearanceCurtain {
     self.appearancePendingReveal = NO;
-    self.appearanceRevealGateUntil = 0;
+    self.appearanceRevealPresentationUntil = 0;
+    self.appearanceRevealPresentationLogAt = 0;
+    self.appearanceRevealRetryPending = NO;
     self.appearanceFirstFrameWarned = NO;
     self.appearanceAwaitStartedAt = 0;
     self.appearanceLiveAlphaStartTime = 0;
@@ -741,6 +800,92 @@ static CGRect LCOSConvertRectBetweenViews(UIView *fromView, CGRect rect, UIView 
     return taskSize.width >= hostSize.width - 0.5 && taskSize.height >= hostSize.height - 0.5;
 }
 
+// v1.0.195：进度只看模型几何不够——宿主动画挂在任务/场景容器层上时，模型已经
+// 全屏而 presentationLayer 仍是缩放中的视觉几何。这里按呈现层实际的 bounds × m11/m22
+// 与 position 算出视觉矩形，要求与宿主全屏矩形误差 ≤1pt，或缩放 ≥0.999 且中心对齐。
+- (BOOL)appearanceTaskPresentationIsFullscreen:(UIView *)task {
+    if (!task || !task.superview) return NO;
+    if (![self appearanceTaskGeometryIsFullscreen:task]) return NO;
+    CALayer *presentation = task.layer.presentationLayer ?: task.layer;
+    if (!presentation) return NO;
+    CATransform3D transform = presentation.transform;
+    CGFloat scaleX = transform.m11;
+    CGFloat scaleY = transform.m22;
+    CGSize presentationSize = presentation.bounds.size;
+    CGPoint position = presentation.position;
+    if (presentationSize.width < 1.0 || presentationSize.height < 1.0) return NO;
+    CGRect target = task.superview.bounds;
+    CGRect visual = CGRectMake(position.x - presentationSize.width * scaleX / 2.0,
+                               position.y - presentationSize.height * scaleY / 2.0,
+                               presentationSize.width * scaleX,
+                               presentationSize.height * scaleY);
+    BOOL rectMatches = fabs(CGRectGetMinX(visual) - CGRectGetMinX(target)) <= 1.0 &&
+                       fabs(CGRectGetMinY(visual) - CGRectGetMinY(target)) <= 1.0 &&
+                       fabs(CGRectGetWidth(visual) - CGRectGetWidth(target)) <= 1.0 &&
+                       fabs(CGRectGetHeight(visual) - CGRectGetHeight(target)) <= 1.0;
+    BOOL scaleFull = scaleX >= 0.999 && scaleY >= 0.999;
+    BOOL centerMatches = fabs(position.x - CGRectGetMidX(target)) <= 1.0 &&
+                         fabs(position.y - CGRectGetMidY(target)) <= 1.0;
+    return rectMatches || (scaleFull && centerMatches);
+}
+
+// 判据串：任务与客场景容器（AppSceneViewController.view / contentView）的模型缩放、
+// presentationLayer 缩放与位置、animationKeys。探针和揭盖门禁日志共用同一条格式。
+- (NSString *)appearanceTaskPresentationProbeForTask:(UIView *)task {
+    if (![task isKindOfClass:UIView.class]) return @"task=nil";
+    CALayer *presentation = task.layer.presentationLayer ?: task.layer;
+    CATransform3D transform = presentation.transform;
+    UIView *sceneView = nil;
+    UIView *contentView = nil;
+    LCOSCollectGuestSceneViews(task, &sceneView, &contentView);
+    NSString *sceneState = @"guest.scene=nil";
+    if (sceneView) {
+        CALayer *scenePresentation = sceneView.layer.presentationLayer ?: sceneView.layer;
+        sceneState = [NSString stringWithFormat:
+            @"guest.scene.s=%.4f guest.scene.ps=%.4f guest.scene.anim=%lu",
+            sceneView.transform.a, scenePresentation.transform.m11,
+            (unsigned long)sceneView.layer.animationKeys.count];
+    }
+    NSString *contentState = @"guest.content=nil";
+    if (contentView) {
+        CALayer *contentPresentation = contentView.layer.presentationLayer ?: contentView.layer;
+        contentState = [NSString stringWithFormat:
+            @"guest.content.s=%.4f guest.content.ps=%.4f guest.content.anim=%lu",
+            contentView.transform.a, contentPresentation.transform.m11,
+            (unsigned long)contentView.layer.animationKeys.count];
+    }
+    return [NSString stringWithFormat:
+        @"task.s=%.4f task.ps=%.4f task.x=%.1f task.y=%.1f task.px=%.1f task.py=%.1f task.anim=%lu task.frame=%@ task.bounds=%@ %@ %@",
+        task.transform.a, transform.m11, task.center.x, task.center.y,
+        presentation.position.x, presentation.position.y,
+        (unsigned long)task.layer.animationKeys.count,
+        NSStringFromCGRect(task.frame), NSStringFromCGRect(task.bounds),
+        sceneState, contentState];
+}
+
+// 只清任务层与客场景宿主容器层上的 CA 动画（白名单，不递归客应用内部 sublayers）。
+// normalizeGeometry 只在没有出场显示链接时打开：显示链接期间模型几何由 tick 驱动，
+// 在这里归位会把缩放直接截断到全屏。
+- (void)clearHostAppearanceAnimationsForTask:(UIView *)task normalizeGeometry:(BOOL)normalize {
+    if (![task isKindOfClass:UIView.class]) return;
+    UIView *controllerView = nil;
+    id controller = [self.tasks controllerForTask:task];
+    if ([controller isKindOfClass:UIViewController.class]) {
+        UIViewController *viewController = (UIViewController *)controller;
+        if (viewController.isViewLoaded) controllerView = viewController.view;
+    }
+    UIView *sceneView = nil;
+    UIView *contentView = nil;
+    LCOSCollectGuestSceneViews(task, &sceneView, &contentView);
+    [UIView performWithoutAnimation:^{
+        [task.layer removeAllAnimations];
+        if (controllerView && controllerView != task) [controllerView.layer removeAllAnimations];
+        if (sceneView && sceneView != task) [sceneView.layer removeAllAnimations];
+        if (contentView && contentView != task) [contentView.layer removeAllAnimations];
+        if (normalize) [[LCOSVirtualWindowCoordinator shared] normalizeFullscreenGeometryForTaskView:task];
+    }];
+}
+
 - (void)pollAppearanceFirstFrameForTask:(UIView *)task deadline:(CFTimeInterval)deadline polls:(NSUInteger)polls {
     // 收尾（0.24 秒）会把 appearanceTask 置空，但占位卡可能还在等真画面：
     // 只看"这段动画已经结束"就把轮询停掉，占位卡会永远盖在应用上。
@@ -752,6 +897,8 @@ static CGRect LCOSConvertRectBetweenViews(UIView *fromView, CGRect rect, UIView 
             @"%@: appearance timeout 8.0s absolute cleanup", self.name]];
         if (task) task.alpha = 1.0;
         [self removeAppearanceCurtain];
+        // 8 秒绝对清理已经销毁覆盖层，出场缩放同时结束。
+        [LCOSVirtualWindowCoordinator shared].appearanceZoomActive = NO;
         return;
     }
     if (!task || !task.superview) {
@@ -1137,6 +1284,11 @@ static CGRect LCOSConvertRectBetweenViews(UIView *fromView, CGRect rect, UIView 
     if (![(reason ?: @"") isEqualToString:@"complete"] || !finishCardOpaque) {
         [self removeAppearanceCurtain];
     }
+    LCOSVirtualWindowCoordinator *coordinator = [LCOSVirtualWindowCoordinator shared];
+    // v1.0.195：出场缩放对宿主几何的占用不再在这一帧撤销，而是等覆盖层真正销毁。
+    // 不透明冷启动卡还要留到真画面接上（揭盖淡出完成才销毁 cover）；其余路径卡已经
+    // 撤了（或本来就没有卡），这里立即放开宿主。
+    if (!self.appearanceCurtainView) coordinator.appearanceZoomActive = NO;
     UIView *task = self.appearanceTask;
     CFTimeInterval started = self.appearanceStartTime;
     CFTimeInterval anchor = self.appearanceAnchor;
@@ -1156,18 +1308,21 @@ static CGRect LCOSConvertRectBetweenViews(UIView *fromView, CGRect rect, UIView 
     self.appearanceHandoffPending = NO;
     self.appearanceLiveLogged = NO;
     self.appearanceGeometryRetried = NO;
-    self.appearanceRevealGateUntil = 0;
+    self.appearanceRevealPresentationUntil = 0;
+    self.appearanceRevealPresentationLogAt = 0;
+    self.appearanceRevealRetryPending = NO;
     self.appearanceLiveAlphaStartTime = 0;
     self.appearanceFirstFrameWarned = NO;
     self.appearanceAwaitStartedAt = 0;
     self.appearanceGuestIdentifier = nil;
-    LCOSVirtualWindowCoordinator *coordinator = [LCOSVirtualWindowCoordinator shared];
-    coordinator.appearanceZoomActive = NO;
     // 落地不再改客进程的圆角：屏幕上看到的 R × scale 在最后一帧正好等于屏幕圆角，
     // 这一帧再改写只会让四个角"跳"一下。客进程自己的 1.5 秒自愈会在全屏状态下
     // 把它清回 0，那时已经是全屏，看不出差别。
     if (!task || !task.superview) return;
     [UIView performWithoutAnimation:^{
+        // 先清任务/客场景宿主容器层上残存的 CA 动画，再写全屏模型几何：否则一条
+        // 还在跑的 transform/position 动画会让呈现层继续缩放（揭盖时客任务仍缩小）。
+        [self clearHostAppearanceAnimationsForTask:task normalizeGeometry:NO];
         task.transform = CGAffineTransformIdentity;
         if (!CGRectEqualToRect(task.frame, task.superview.bounds)) {
             [coordinator normalizeFullscreenGeometryForTaskView:task];
@@ -1216,8 +1371,9 @@ static CGRect LCOSConvertRectBetweenViews(UIView *fromView, CGRect rect, UIView 
 #pragma mark - 只读探针（v1.0.191：显示链接每帧，仅变化时打印）
 
 // 每帧拍一张：host/overlay/edge/task 窗口状态、curtain 模型 vs presentation、task
-// transform、bar 模型/呈现、dock 视图状态、keyWindow 手势数。值变化才写一行；
-// 额外判定"模型≥.99 且呈现明显更小 / 窗口状态跳变"并打 old frame detected。
+// 模型与呈现层、客场景容器的呈现与动画、bar 模型/呈现、dock 视图状态、keyWindow
+// 手势数。值变化才写一行；额外判定"模型≥.99 且呈现明显更小 / 窗口状态跳变"并打
+// old frame detected。
 - (void)startAppearanceFinishProbeForTask:(UIView *)task anchor:(CFTimeInterval)anchor {
     [self stopAppearanceFinishProbe];
     self.appearanceProbeTask = task;
@@ -1299,11 +1455,13 @@ static CGRect LCOSConvertRectBetweenViews(UIView *fromView, CGRect rect, UIView 
         : @"task.win=nil";
     NSString *taskState = @"task=nil";
     if (task) {
+        // v1.0.195：补采任务 presentationLayer（transform/position/animationKeys）
+        // 与客场景容器（scene/content）的呈现与动画，定位"揭盖时客任务仍在缩放"。
         taskState = [NSString stringWithFormat:
-            @"task.s=%.4f task.a=%.2f task.h=%d task.sup=%@ task.x=%.1f task.y=%.1f",
-            task.transform.a, task.alpha, task.hidden ? 1 : 0,
+            @"task.a=%.2f task.h=%d task.sup=%@ %@",
+            task.alpha, task.hidden ? 1 : 0,
             task.superview ? NSStringFromClass(task.superview.class) : @"nil",
-            task.center.x, task.center.y];
+            [self appearanceTaskPresentationProbeForTask:task]];
     }
     NSString *hostState = [NSString stringWithFormat:
         @"host.h=%d host.scene=%d host.level=%.0f host.key=%d host.root=%@",
@@ -1480,7 +1638,11 @@ static CGRect LCOSConvertRectBetweenViews(UIView *fromView, CGRect rect, UIView 
     // 每次打开都要重排一次 62pt 安全区，重的应用就在放大里"内容跳一下"（v1.0.170 实测：
     // 10 次回桌面有 8 次客进程记到 440x894）。解锁只留两个出口：任务退出
     // （-taskDidExit:）与退回 LiveContainer 原生界面（桌面被拆掉时）。
-    if (self.fromLCOS) [self removeAppearanceCurtain];
+    if (self.fromLCOS) {
+        [self removeAppearanceCurtain];
+        // 回桌面时卡与出场缩放一起结束；下一次打开会重新置位。
+        [LCOSVirtualWindowCoordinator shared].appearanceZoomActive = NO;
+    }
     [self resetTransition];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: returned home, tasks hidden", self.name]];
 }
@@ -1559,8 +1721,9 @@ static CGRect LCOSConvertRectBetweenViews(UIView *fromView, CGRect rect, UIView 
 }
 
 - (void)showBackground {
-    // 占位卡只属于出场那一段，进后台一律撤掉。
+    // 占位卡只属于出场那一段，进后台一律撤掉；同时结束出场缩放对宿主几何的占用。
     [self removeAppearanceCurtain];
+    [LCOSVirtualWindowCoordinator shared].appearanceZoomActive = NO;
     if (self.standardGuest) {
         [self resetTransition];
         return;

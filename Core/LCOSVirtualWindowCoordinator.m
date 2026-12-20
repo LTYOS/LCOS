@@ -29,6 +29,13 @@ typedef NS_ENUM(NSInteger, LCOSHostDockVisibility) {
 @property (nonatomic, strong) NSHashTable<UIView *> *configuredTasks;
 /// 后台卡片在动：卡片就是活任务视图，它们的 transform 由舞台自己写，看门狗必须让路。
 @property (nonatomic, assign) BOOL switcherActive;
+/// v1.0.195：新桌面虚拟启动的预置位。prepareHostForFullscreenCreation 时 shell 还没
+/// 走到 presentTask，appearanceZoomActive 仍是 NO；置位后宿主首拍 LCOSSetUpAppPresenter
+/// 也按"出场缩放中"处理，避免重建窗口化约束/窗口条。任何一次 appearanceZoomActive
+/// 显式写入或 2 秒超时后失效。
+@property (nonatomic, assign) BOOL appearanceLaunchPending;
+@property (nonatomic, assign) CFTimeInterval appearanceLaunchPendingAt;
+- (BOOL)appearanceLaunchPendingActive;
 /// 我们自己的收尾动画（回桌面缩进图标）期间 +1：看门狗也要让路。
 @property (nonatomic, assign) NSInteger hostTransformHold;
 /// 我们自己的跟手转场（边缘拖动）到期时刻：看门狗在这之前一律让路。
@@ -1430,6 +1437,12 @@ static void LCOSDockViewDidMoveToSuperview(id self, SEL _cmd) {
 
 - (void)prepareHostForFullscreenCreationWithCompletion:(void (^)(BOOL hidden))completion {
     if (!completion) return;
+    // v1.0.195：只有新桌面虚拟启动（launchApp 已写入 pendingVirtualApp）才预置位。
+    // 重复打开已有任务（launchApp 的早退路径）不置位：那时没有出场缩放，窗口照常建。
+    if ([LCOSLaunchCoordinator pendingVirtualApp] != nil) {
+        self.appearanceLaunchPending = YES;
+        self.appearanceLaunchPendingAt = CACurrentMediaTime();
+    }
     BOOL hidden = [self hideHostDockImmediately];
     UIView *dockView = self.cachedHostDockView ?: [self hostDockView];
     BOOL absent = (dockView == nil);
@@ -1643,7 +1656,9 @@ static void LCOSSetUpAppPresenter(id self, SEL _cmd) {
     UIViewController *windowController = [window isKindOfClass:UIViewController.class]
         ? (UIViewController *)window : nil;
     BOOL locked = windowController && [coordinator isGeometryLockedForController:windowController];
-    BOOL zooming = coordinator.appearanceZoomActive;
+    // 启动预置位只影响首拍 presenter 的 zoom 判定；applyStructuralFullscreen、几何锁、
+    // deferred 隐藏等仍只读 appearanceZoomActive，保持结构全屏原先的落点不变。
+    BOOL zooming = coordinator.appearanceZoomActive || [coordinator appearanceLaunchPendingActive];
     BOOL taskFullscreen = windowController &&
         [coordinator isTaskViewFullscreenForWindow:windowController];
     if ((zooming || locked) && windowController && !taskFullscreen) {
@@ -2092,6 +2107,21 @@ static void LCOSFBSceneUpdate(id self, SEL _cmd, id block) {
 // 所以漏调 end 也只是多挡 0.35 秒，不会把原生回弹的善后永久关掉。
 - (void)noteInteractiveTransition {
     self.interactiveTransitionUntil = CACurrentMediaTime() + 0.35;
+}
+
+- (void)setAppearanceZoomActive:(BOOL)active {
+    _appearanceZoomActive = active;
+    // shell 已经显式接管出场标记，启动预置位完成使命。
+    self.appearanceLaunchPending = NO;
+}
+
+- (BOOL)appearanceLaunchPendingActive {
+    if (!self.appearanceLaunchPending) return NO;
+    if (CACurrentMediaTime() - self.appearanceLaunchPendingAt > 2.0) {
+        self.appearanceLaunchPending = NO;
+        return NO;
+    }
+    return YES;
 }
 
 - (void)setSwitcherActive:(BOOL)active {
