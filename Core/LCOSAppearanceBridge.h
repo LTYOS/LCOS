@@ -22,6 +22,7 @@ FOUNDATION_EXPORT CFTimeInterval LCOSHostAppearanceFirstFrameStampFresh(void);
 
 /// 宿主：客进程在首帧之后又继续画了 6–8 帧 / 约 0.08–0.10 秒、且 key window
 /// 与根视图子视图数量稳定后写下的第二行内容 settled 戳（CACurrentMediaTime 同一时钟）。
+/// v1.0.194 起只作观察判据，不再挡揭卡（揭卡只看首帧行 + 安全区 + 任务几何）。
 /// 读不到（旧格式只有首帧一行）或时刻异常返回 0。
 FOUNDATION_EXPORT CFTimeInterval LCOSHostAppearanceContentSettledStampFresh(void);
 
