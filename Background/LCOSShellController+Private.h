@@ -125,9 +125,15 @@
 @property (nonatomic, assign) BOOL appearanceFirstFrameWarned;
 /// 开始等首帧的时刻（2s 告警 / 5s 无首帧兜底 / 8s 绝对清理的基准）。
 @property (nonatomic, assign) CFTimeInterval appearanceAwaitStartedAt;
-/// 揭卡门禁的重试截止时刻（0 = 没在重试）。落地之后几何没全屏、或首帧戳不够新，
-/// 就先不换画面，16ms 后再问一次；过了这个时刻就不再等——黑卡绝不能留在屏幕上。
-@property (nonatomic, assign) CFTimeInterval appearanceRevealGateUntil;
+/// 揭卡呈现门禁的重试截止时刻（0 = 没在重试）：不只看模型几何，还要看任务
+/// presentationLayer 的视觉几何真的到了全屏（模型全屏但屏幕还在缩放时，早揭卡
+/// 就会露出缩放中的画面）。16ms 后再问一次；过了这个时刻就不再等——黑卡绝不能
+/// 留在屏幕上。独立计时，不复用落地时已清零的 appearanceStartTime。
+@property (nonatomic, assign) CFTimeInterval appearanceRevealPresentationUntil;
+/// 门禁延后日志的限频时间戳（每 50ms 最多一条，避免 16ms 重试刷屏）。
+@property (nonatomic, assign) CFTimeInterval appearanceRevealPresentationLogAt;
+/// 16ms 门禁重试链是否已在排队（防止多个调用点各排一条）。
+@property (nonatomic, assign) BOOL appearanceRevealRetryPending;
 /// 只读探针（v1.0.191）：每帧采样（仅变化时打印），从起播一直跟到揭示完成；
 /// 记录 host/overlay/edge/task 窗口状态、curtain 模型 vs presentation、dock 视图、
 /// keyWindow 手势数，并在模型≥.99 而呈现明显更小 / 窗口状态跳变时打 old frame detected。
@@ -165,6 +171,14 @@
 /// 任务视图是不是已经落成整个父视图（440×956）：揭卡前判一次，防止把 894/62
 /// 那一版几何当成"应用画面"露出来（卡片边缘露一条就是它）。
 - (BOOL)appearanceTaskGeometryIsFullscreen:(UIView *)task;
+/// 任务呈现层（presentationLayer）的视觉几何是不是也已经全屏：模型全屏但屏幕
+/// 还在缩放时不能揭卡（揭盖淡出那一刻看到的必须是静止全屏画面）。
+- (BOOL)appearanceTaskPresentationIsFullscreen:(UIView *)task;
+/// 揭卡判据串：task / 客场景容器的模型与 presentation 缩放、位置、animationKeys。
+- (NSString *)appearanceTaskPresentationProbeForTask:(UIView *)task;
+/// 揭卡前清掉任务与客场景宿主容器层上的 CA 动画（不递归客应用内部）；
+/// normalize 为 YES 时把任务几何归成全屏（只在没有出场显示链接时调用）。
+- (void)clearHostAppearanceAnimationsForTask:(UIView *)task normalizeGeometry:(BOOL)normalize;
 - (void)beginAppearancePresentationForTask:(UIView *)task contentReady:(BOOL)contentReady;
 - (void)startAppearanceLinkForTask:(UIView *)task contentReady:(BOOL)contentReady;
 - (void)appearanceTick:(CADisplayLink *)link;
