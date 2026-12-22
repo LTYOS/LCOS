@@ -1,3 +1,31 @@
+# LCOS v1.0.196
+
+主题：**启动全程事务探针 + 屏面旧帧判据 + 落地止血（cover 内部切静态纯黑）。** 只加判据日志与一处落地后画面静止化：不改窗口层级、不撤 cover、不改出场/揭盖时长、94% 门禁与 0.12s 淡出。
+
+## 1. 根因与缺口
+- 旧 `old frame detected reason=window-jump` 只看 host/overlay/edge/task 窗口的 hidden/alpha 签名；屏面旧帧重放时窗口签名与模型值都没变，只是 `presentationLayer` 时间序列回退，旧判据抓不到（v1.0.185/186 录屏证实、触发源待定，详见 `docs/03-lessons.md`）。
+- 启动链路缺少一条把 `presentTask`、pre-settle 设置写入、首帧门禁、reveal 前后、cover 落地与销毁串起来的时间轴；主线程被谁卡住、卡在哪个阶段只能从散落日志里猜。
+- 落地时 cover 内部还保留桌面壁纸/页面快照、模糊层与卡的启动图；落地到真画面揭盖之间若宿主重放旧帧或主线程停顿，露出的就是旧桌面/启动图。
+
+## 2. 方案
+- **启动事务探针**（新增 `Core/LCOSLaunchProbe.{h,m}`）：`LCOSLaunchProbeBegin / Beat / Mark / End` 统一写 `LCOS LaunchTx:` 日志，带 `dt` 与 `t`；主线程 8ms heartbeat + 子线程 10ms watchdog，主线程停顿 >20ms 记 `main stall begin/end`；同一时刻只有一个事务，新 Begin 会以 `superseded` 结束旧事务，10s 自动以 `auto-timeout` 兜底收尾。
+- **接入拍点**（`Background/LCOSShellController.m`、`Core/LCOSVirtualWindowCoordinator.m`）：`presentTask` 决定 `appearing` 时 begin（含 fromLCOS/deferred）；`LCOSLogGuestSettingsBeat` 每次写设置追加 guest-settings beat（source/frame/applied）；首帧门禁 ready 记 `guest-first-frame-gate`（polls/age/settled/geometry/insets）；reveal 记 `reveal-pre / reveal-post`，淡出 completion 销毁 cover 后记 `reveal-complete`；落地记 `landed`，cover 冻结记 `cover-static-black`；后台、任务退出、8s 清理、回桌面、进后台分别以 background/task-exit/timeout-8s/return-home/background-page 结束。
+- **呈现串扩展**（`Core/LCOSCore+Edge.m`）：`edgeProbeStateString` 追加 `bar.anim / bar.key / bar.begin / bar.px`，与已有 `bar.a / bar.p` 一起记录模型/呈现值与动画起点。
+- **屏面旧帧判据**（`LCOSShellController.m` 探针）：模型 `bar.alpha >= 0.8` 时跟踪导航条 `presentationLayer.opacity` 峰值；峰值 ≥0.5 后呈现跌到 <0.5 且较峰值降 >0.25，判 `screen old frame detected reason=bar-presentation-replay`（含 model/presented/peak/anim/key/begin/px/t），与窗口签名判据分开；模型落回 <0.8（正常淡出）清零峰值。
+- **落地止血**（`UI/LCOSLaunchCoverWindow.{h,m}`、`UI/LCOSLaunchCurtain.{h,m}`）：新增 `freezeToStaticBlack` / `freezeBaseToStaticBlack`；cover 落地后清壁纸/页面快照、壁纸层固定纯黑、隐藏模糊层、卡底固定纯黑并释放启动图；cover 窗口仍按原路径在 reveal 淡出完成后销毁。
+
+## 3. 删除清单
+- 本版无删除项，未删旧 `window-jump` 判据、未替换原揭盖/cover 链路；新增 API 全部有调用。
+
+## 4. 判据日志
+- 事务：`LCOS LaunchTx: begin source=presentTask fromLCOS=.. deferred=.. t=..`、`beat kind=guest-settings detail=source=.. frame=.. applied=.. dt=..ms t=..`、`mark phase=guest-first-frame-gate|reveal-pre|reveal-post|landed|cover-static-black ...`、`end reason=reveal-complete|landed-..|timeout-8s|background|task-exit|return-home|background-page|superseded|auto-timeout dur=..ms t=..`。
+- 停顿：`LCOS LaunchTx: main stall begin t=.. start=.. age=..ms` / `main stall end t=.. start=.. dur=..ms`。
+- 屏面旧帧：`LCOS Probe: screen old frame detected reason=bar-presentation-replay model=.. presented=.. peak=.. anim=.. key=.. begin=.. px=.. t=..`；state 行新增 `bar.anim / bar.key / bar.begin / bar.px`。
+- 止血：`LCOS Launch: cover switched to static black curtain=1 t=..`（只在落地且不透明冷启动卡仍在时出现一次）。
+
+## 5. 未真机验证
+- 本版未做真机验证。复测点：同一应用冷启动/热启动，取 `LCOS LaunchTx:` 一条完整 begin→…→end 与 `main stall` 区间定位主线程卡顿阶段；核对 `screen old frame detected reason=bar-presentation-replay` 是否出现且与新录屏慢动作对应；确认落地后 `cover switched to static black` 在 reveal 淡出前出现、揭盖仍只有一次 0.12s 淡出，弹出旧桌面/启动图的现象是否消失。根因修法（客进程首帧即最终几何）留待 v1.0.197。
+
 # LCOS v1.0.195
 
 主题：**撤除启动遮盖（reveal 淡出）时，客任务不再仍在缩放：新增任务 presentation 呈现门禁、揭盖前清宿主动画，并把出场几何锁的撤销推迟到 cover 真正销毁之后。** 只改出场收尾与宿主首拍 presenter 的 zoom 判定，视觉规格、94% 起步、0.12s easeIn 淡出、覆盖层窗口结构不变。
