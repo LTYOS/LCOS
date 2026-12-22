@@ -216,6 +216,20 @@ static __weak LCOSLaunchCurtain *LCOSMountedCurtain = nil;
     [base.layer addAnimation:fade forKey:LCOSCurtainBaseFadeKey];
 }
 
+- (void)freezeBaseToStaticBlack {
+    UIView *base = self.baseView;
+    if (!base) return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    base.backgroundColor = UIColor.blackColor;
+    base.alpha = 1.0;
+    base.layer.opacity = 1.0f;
+    [base.layer removeAnimationForKey:LCOSCurtainBaseFadeKey];
+    self.baseImageView.hidden = YES;
+    self.baseImageView.image = nil;
+    [CATransaction commit];
+}
+
 #pragma mark - 逐帧
 
 - (void)applyScale:(CGFloat)scale center:(CGPoint)center {
