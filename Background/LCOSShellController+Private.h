@@ -143,6 +143,10 @@
 @property (nonatomic, copy) NSString *appearanceProbeLastState;
 @property (nonatomic, copy) NSString *appearanceProbeLastWindowState;
 @property (nonatomic, assign) BOOL appearanceProbeOldFrameLogged;
+/// v1.0.196 屏面旧帧判据（导航条呈现层时间序列）：模型稳定 ≥0.8 时记录呈现层
+/// opacity 峰值；呈现值从峰值回落后又跌回低值，说明屏幕重放了先前那一帧。
+@property (nonatomic, assign) CGFloat appearanceProbeBarPeakPresented;
+@property (nonatomic, assign) BOOL appearanceProbeBarReplayLogged;
 @property (nonatomic, assign) NSUInteger appearanceProbeGeneration;
 @property (nonatomic, weak) UIView *appearanceProbeTask;
 - (void)startAppearanceFinishProbeForTask:(UIView *)task anchor:(CFTimeInterval)anchor;

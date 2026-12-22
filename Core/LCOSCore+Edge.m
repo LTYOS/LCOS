@@ -636,8 +636,16 @@ static NSUInteger LCOSEdgeCompositeGeneration = 0;
     LCOSNavigationBar *bar = self.edgeBar;
     CALayer *presentation = (CALayer *)[bar.layer presentationLayer];
     CGFloat presented = presentation ? presentation.opacity : -1.0;
+    // v1.0.196 屏面旧帧判据：除了呈现值，还记录条上现有动画的 key / beginTime 与
+    // 呈现层位移。旧帧重放时模型与窗口签名都可能不变，只有呈现层会在动画结束后
+    // 整段回退再重播；有 beginTime 才能分辨"新的淡入"还是"旧的动画在重放"。
+    NSArray<NSString *> *animationKeys = bar.layer.animationKeys;
+    NSString *animationKey = animationKeys.count ? animationKeys.firstObject : @"-";
+    CAAnimation *animation = animationKeys.count ? [bar.layer animationForKey:animationKey] : nil;
+    CFTimeInterval beginTime = animation ? animation.beginTime : 0.0;
+    CGFloat presentedX = presentation ? presentation.transform.m41 : 0.0;
     return [NSString stringWithFormat:
-        @"edge.h=%d edge.scene=%d edge.level=%.0f edge.key=%d edge.bar=%d bar.a=%.2f bar.p=%.2f bar.on=%d edge.comp=%d edge.compT=%.3f edge.armed=%d",
+        @"edge.h=%d edge.scene=%d edge.level=%.0f edge.key=%d edge.bar=%d bar.a=%.2f bar.p=%.2f bar.anim=%lu bar.key=%@ bar.begin=%.3f bar.px=%.2f bar.on=%d edge.comp=%d edge.compT=%.3f edge.armed=%d",
         window ? (window.hidden ? 1 : 0) : -1,
         window && window.windowScene ? 1 : 0,
         window ? window.windowLevel : -1.0,
@@ -645,6 +653,10 @@ static NSUInteger LCOSEdgeCompositeGeneration = 0;
         window ? 1 : 0,
         bar ? bar.alpha : -1.0,
         presented,
+        (unsigned long)animationKeys.count,
+        animationKey ?: @"-",
+        beginTime,
+        presentedX,
         [self edgeBarOnScreen] ? 1 : 0,
         LCOSEdgeWindowFirstComposite > 0 ? 1 : 0,
         LCOSEdgeWindowFirstComposite,

@@ -20,6 +20,8 @@ static const CGFloat kLCOSCoverBlurRadius = 26.0;
 @property (nonatomic, weak, nullable) LCOSLaunchCurtain *coverCurtain;
 @property (nonatomic, assign) BOOL prepared;
 @property (nonatomic, assign) BOOL handoffVisualsStarted;
+/// v1.0.196：落地后已经切过静态纯黑（幂等）。
+@property (nonatomic, assign) BOOL staticBlack;
 + (UIWindowScene *)launchSceneForLauncher:(nullable LCOSLauncherView *)launcher;
 - (instancetype)initWithScene:(UIWindowScene *)scene;
 - (void)configureCoverLayers;
@@ -173,7 +175,11 @@ static const CGFloat kLCOSCoverBlurRadius = 26.0;
 
     [self clearSnapshotHosts];
     self.handoffVisualsStarted = NO;
+    self.staticBlack = NO;
     self.alpha = 1.0;
+    self.pageHost.hidden = NO;
+    self.blurView.hidden = NO;
+    self.rootViewController.view.backgroundColor = UIColor.clearColor;
     // 壁纸缺失/透明时，露出的应是桌面本来的底色而不是一块黑边。
     self.wallpaperHost.backgroundColor = launcher.view.backgroundColor ?: UIColor.systemBackgroundColor;
 
@@ -256,6 +262,27 @@ static const CGFloat kLCOSCoverBlurRadius = 26.0;
         LCOSDesktopPageScale, LCOSLaunchTimelineTotalDuration, CACurrentMediaTime()]];
 }
 
+- (void)freezeToStaticBlack {
+    if (!self.prepared || self.staticBlack) return;
+    self.staticBlack = YES;
+    // 只改覆盖层内部画面，不碰窗口 hidden/alpha/层级，也不改揭盖门禁与时长。
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    [self clearSnapshotHosts];
+    [self.wallpaperHost.layer removeAllAnimations];
+    self.wallpaperHost.backgroundColor = UIColor.blackColor;
+    self.pageHost.hidden = YES;
+    [self.pageHost.layer removeAllAnimations];
+    self.blurView.hidden = YES;
+    self.blurView.alpha = 0.0;
+    [self.blurView.layer removeAllAnimations];
+    [self.coverCurtain freezeBaseToStaticBlack];
+    [CATransaction commit];
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Launch: cover switched to static black curtain=%d t=%.3f",
+        self.coverCurtain ? 1 : 0, CACurrentMediaTime()]];
+}
+
 - (void)destroyCover {
     if (LCOSSharedLaunchCover == self) LCOSSharedLaunchCover = nil;
     [self clearSnapshotHosts];
@@ -265,6 +292,7 @@ static const CGFloat kLCOSCoverBlurRadius = 26.0;
     self.rootViewController = nil;
     self.prepared = NO;
     self.handoffVisualsStarted = NO;
+    self.staticBlack = NO;
     self.windowScene = nil;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"LCOS Launch: cover destroyed t=%.3f", CACurrentMediaTime()]];

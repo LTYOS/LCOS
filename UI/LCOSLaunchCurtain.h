@@ -60,6 +60,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// 图标大小 0 → 最小卡片 1，之后到全屏恒定不透明。
 - (void)fadeBaseInAlongScaleCurve;
 
+/// v1.0.196 止血：把卡底固定为静态纯黑（隐藏并释放启动图、撤卡底淡入关键帧、
+/// 模型 alpha 固定 1）。不改卡几何、圆角与揭盖时序。
+- (void)freezeBaseToStaticBlack;
+
 /// 起播：等比缩放 + 位移，CA 关键帧（宿主建窗时主线程被占住，显示链接一帧都不走）。
 /// beginTime 会推到调用后 LCOSLaunchTimelineFirstFrameDelay，空档里顶着第 0 帧。
 - (void)startScaleAnimationFromCenter:(CGPoint)fromCenter

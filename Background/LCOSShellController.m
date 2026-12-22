@@ -16,6 +16,7 @@
 #import "LCOSLaunchCurtain.h"
 #import "LCOSLaunchCoverWindow.h"
 #import "LCOSLaunchTimeline.h"
+#import "LCOSLaunchProbe.h"
 #import <QuartzCore/QuartzCore.h>
 #import <objc/message.h>
 
@@ -104,6 +105,7 @@ static void LCOSCollectGuestSceneViews(UIView *task, UIView **outSceneView, UIVi
     [LCOSLaunchCoverWindow destroyCover];
     // 整层已经销毁，出场缩放不再继续占用宿主的几何锁。
     [LCOSVirtualWindowCoordinator shared].appearanceZoomActive = NO;
+    LCOSLaunchProbeEnd(@"background");
 }
 
 - (void)hostTaskDidExit:(NSNotification *)notification {
@@ -114,6 +116,7 @@ static void LCOSCollectGuestSceneViews(UIView *task, UIView **outSceneView, UIVi
         [self removeAppearanceCurtain];
         // 卡已经销毁，出场缩放也随之结束，别把宿主几何继续锁着。
         [LCOSVirtualWindowCoordinator shared].appearanceZoomActive = NO;
+        LCOSLaunchProbeEnd(@"task-exit");
     }
     if (self.isBackgroundVisible) [self.switcher removeTaskFromCards:task];
     if (self.activeTask == task) {
@@ -214,6 +217,12 @@ static void LCOSCollectGuestSceneViews(UIView *task, UIView **outSceneView, UIVi
     // 从桌面图标启动一律走出场动画：回桌面后任务只是几何被复位，hidden/alpha 仍是 1，
     // 判据不能看这两样（"再点同一个应用没有缩放"就是这么来的），只能看启动来源。
     BOOL appearing = !self.returningFromSwitcher && (deferred || self.fromLCOS);
+    // v1.0.196 启动全程事务探针：从这个决定点开始记时间轴，pre-settle 里每次
+    // 客设置写入（LCOSLogGuestSettingsBeat）都会以 beat 串进同一事务。
+    if (appearing) {
+        LCOSLaunchProbeBegin([NSString stringWithFormat:
+            @"presentTask fromLCOS=%d deferred=%d", self.fromLCOS ? 1 : 0, deferred ? 1 : 0]);
+    }
     // 图标矩形要在 activateTask 之前取：activateTask 会先撤桌面、再登记任务，
     // 之后桌面已经不在前台，取不到这一页的图标。
     // 第一次启动时任务注册表里的应用索引还没建好（它是启动完成之后才由
@@ -701,6 +710,8 @@ static void LCOSCollectGuestSceneViews(UIView *task, UIView **outSceneView, UIVi
         curtain.transform.a, NSStringFromCGPoint(cardCenter),
         taskScale, NSStringFromCGPoint(taskCenter),
         cardCenter.x - taskCenter.x, cardCenter.y - taskCenter.y]];
+    LCOSLaunchProbeMark(@"reveal-pre", [NSString stringWithFormat:
+        @"card=%.3f task=%.3f", curtain.transform.a, taskScale]);
     if (taskScale > 0.0) [curtain applyScale:MAX(0.02, taskScale) center:taskCenter];
     self.appearanceCurtainRevealed = YES;
     CFTimeInterval shown = self.appearanceCurtainShownAt;
@@ -740,8 +751,10 @@ static void LCOSCollectGuestSceneViews(UIView *task, UIView **outSceneView, UIVi
         // 淡出途中新一段出场已经把卡换成新的（sameCurtain=NO）时不碰它的锁。
         if (sameCurtain) {
             [LCOSVirtualWindowCoordinator shared].appearanceZoomActive = NO;
+            LCOSLaunchProbeEnd(@"reveal-complete");
         }
     }];
+    LCOSLaunchProbeMark(@"reveal-post", cover ? @"fadeView=cover" : @"fadeView=curtain");
 }
 
 // 立刻撤掉（新一段出场、回桌面、进后台、任务退出、动画异常收尾都要调）。
@@ -899,6 +912,7 @@ static void LCOSCollectGuestSceneViews(UIView *task, UIView **outSceneView, UIVi
         [self removeAppearanceCurtain];
         // 8 秒绝对清理已经销毁覆盖层，出场缩放同时结束。
         [LCOSVirtualWindowCoordinator shared].appearanceZoomActive = NO;
+        LCOSLaunchProbeEnd(@"timeout-8s");
         return;
     }
     if (!task || !task.superview) {
@@ -985,6 +999,12 @@ static void LCOSCollectGuestSceneViews(UIView *task, UIView **outSceneView, UIVi
         settledValid ? 1 : 0,
         insetsKnown ? NSStringFromUIEdgeInsets(guestInsets) : @"none",
         insetsSettled ? 1 : 0, geometrySettled ? 1 : 0, stampValid ? 1 : 0]];
+    if (ready) {
+        LCOSLaunchProbeMark(@"guest-first-frame-gate", [NSString stringWithFormat:
+            @"polls=%lu age=%.0fms settled=%d geometry=%d insets=%d",
+            (unsigned long)polls, stamp > 0 ? (now - stamp) * 1000.0 : -1.0,
+            settledValid ? 1 : 0, geometrySettled ? 1 : 0, insetsSettled ? 1 : 0]);
+    }
     // 占位卡这条路：起播早就发生了，这里只决定"什么时候露真画面"。
     if (self.appearanceCurtainView) {
         [self revealAppearanceContentForTask:task];
@@ -1318,7 +1338,11 @@ static void LCOSCollectGuestSceneViews(UIView *task, UIView **outSceneView, UIVi
     // 落地不再改客进程的圆角：屏幕上看到的 R × scale 在最后一帧正好等于屏幕圆角，
     // 这一帧再改写只会让四个角"跳"一下。客进程自己的 1.5 秒自愈会在全屏状态下
     // 把它清回 0，那时已经是全屏，看不出差别。
-    if (!task || !task.superview) return;
+    if (!task || !task.superview) {
+        LCOSLaunchProbeMark(@"landed", @"task=nil");
+        LCOSLaunchProbeEnd(@"landed-no-task");
+        return;
+    }
     [UIView performWithoutAnimation:^{
         // 先清任务/客场景宿主容器层上残存的 CA 动画，再写全屏模型几何：否则一条
         // 还在跑的 transform/position 动画会让呈现层继续缩放（揭盖时客任务仍缩小）。
@@ -1354,6 +1378,23 @@ static void LCOSCollectGuestSceneViews(UIView *task, UIView **outSceneView, UIVi
         self.appearanceWorstGap, (unsigned long)self.appearanceSlowFrames,
         finishedAt, anchor]];
     self.appearanceFinishReason = nil;
+    // v1.0.196 止血：落地后把 cover 内部（壁纸/页面快照、模糊层、卡底启动图）切成
+    // 静态纯黑，仍走原来的揭盖门禁与 0.12s 淡出；不改层级、不撤 cover、不改时长。
+    if (self.appearanceCurtainView && finishCardOpaque) {
+        LCOSLaunchCoverWindow *landingCover =
+            [LCOSLaunchCoverWindow coverContainingCurtain:self.appearanceCurtainView];
+        if (landingCover) {
+            [landingCover freezeToStaticBlack];
+            LCOSLaunchProbeMark(@"cover-static-black", @"card=1");
+        }
+    }
+    LCOSLaunchProbeMark(@"landed", [NSString stringWithFormat:
+        @"reason=%@ card=%d opaque=%d frames=%lu",
+        reason ?: @"unspecified", finishHadCard ? 1 : 0, finishCardOpaque ? 1 : 0,
+        (unsigned long)frames]);
+    if (!self.appearanceCurtainView) {
+        LCOSLaunchProbeEnd([NSString stringWithFormat:@"landed-%@", reason ?: @"unspecified"]);
+    }
     // 判据探针：v1.0.191 起从出场起播一路跟到落地与揭示淡出完成（f36 那种
     // "上屏即旧帧"两段都覆盖），显示链接每帧采样，只在值变化时记一行；只读。
     if (self.appearanceCurtainView) {
@@ -1382,6 +1423,8 @@ static void LCOSCollectGuestSceneViews(UIView *task, UIView **outSceneView, UIVi
     self.appearanceProbeLastState = nil;
     self.appearanceProbeLastWindowState = nil;
     self.appearanceProbeOldFrameLogged = NO;
+    self.appearanceProbeBarPeakPresented = 0.0;
+    self.appearanceProbeBarReplayLogged = NO;
     self.appearanceProbeGeneration += 1;
     CADisplayLink *link = [CADisplayLink displayLinkWithTarget:self selector:@selector(sampleAppearanceFinishProbe)];
     if (@available(iOS 15.0, *)) {
@@ -1408,6 +1451,8 @@ static void LCOSCollectGuestSceneViews(UIView *task, UIView **outSceneView, UIVi
     self.appearanceProbeLastState = nil;
     self.appearanceProbeLastWindowState = nil;
     self.appearanceProbeOldFrameLogged = NO;
+    self.appearanceProbeBarPeakPresented = 0.0;
+    self.appearanceProbeBarReplayLogged = NO;
     self.appearanceProbeTask = nil;
 }
 
@@ -1500,6 +1545,35 @@ static void LCOSCollectGuestSceneViews(UIView *task, UIView **outSceneView, UIVi
 
     CFTimeInterval now = CACurrentMediaTime();
     CFTimeInterval anchor = self.appearanceProbeAnchor;
+    // v1.0.196 屏面旧帧判据：窗口签名与模型值都可能不变，只有导航条呈现层在
+    // 动画结束后从峰值跌回低值（整段旧帧重放）。只在模型稳定 ≥0.8 时统计峰值；
+    // 模型落回 <0.8（正常淡出）就把峰值清零，避免把下一次正常淡入误判成重放。
+    LCOSNavigationBar *bar = [core edgeBar];
+    CALayer *barPresentation = (CALayer *)[bar.layer presentationLayer];
+    CGFloat barModelAlpha = bar.alpha;
+    CGFloat barPresentedAlpha = barPresentation ? barPresentation.opacity : -1.0;
+    NSArray<NSString *> *barAnimationKeys = bar.layer.animationKeys;
+    NSString *barAnimationKey = barAnimationKeys.count ? barAnimationKeys.firstObject : @"-";
+    CAAnimation *barAnimation = barAnimationKeys.count ? [bar.layer animationForKey:barAnimationKey] : nil;
+    CGFloat barPresentedX = barPresentation ? barPresentation.transform.m41 : 0.0;
+    if (barModelAlpha >= 0.8 && barPresentedAlpha >= 0.0) {
+        if (barPresentedAlpha > self.appearanceProbeBarPeakPresented) {
+            self.appearanceProbeBarPeakPresented = barPresentedAlpha;
+        }
+        if (!self.appearanceProbeBarReplayLogged &&
+            self.appearanceProbeBarPeakPresented >= 0.5 &&
+            barPresentedAlpha < 0.5 &&
+            self.appearanceProbeBarPeakPresented - barPresentedAlpha > 0.25) {
+            self.appearanceProbeBarReplayLogged = YES;
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"LCOS Probe: screen old frame detected reason=bar-presentation-replay model=%.2f presented=%.2f peak=%.2f anim=%lu key=%@ begin=%.3f px=%.2f t=%.3f",
+                barModelAlpha, barPresentedAlpha, self.appearanceProbeBarPeakPresented,
+                (unsigned long)barAnimationKeys.count, barAnimationKey ?: @"-",
+                barAnimation ? barAnimation.beginTime : 0.0, barPresentedX, now]];
+        }
+    } else if (barModelAlpha < 0.8) {
+        self.appearanceProbeBarPeakPresented = 0.0;
+    }
     NSString *windowSignature = [NSString stringWithFormat:@"%@ %@ %@ %@ %@",
         hostState, overlayState, edgeWindowState, coverState, taskWindowState];
     BOOL windowJump = self.appearanceProbeLastWindowState != nil &&
@@ -1642,6 +1716,7 @@ static void LCOSCollectGuestSceneViews(UIView *task, UIView **outSceneView, UIVi
         [self removeAppearanceCurtain];
         // 回桌面时卡与出场缩放一起结束；下一次打开会重新置位。
         [LCOSVirtualWindowCoordinator shared].appearanceZoomActive = NO;
+        LCOSLaunchProbeEnd(@"return-home");
     }
     [self resetTransition];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: returned home, tasks hidden", self.name]];
@@ -1724,6 +1799,7 @@ static void LCOSCollectGuestSceneViews(UIView *task, UIView **outSceneView, UIVi
     // 占位卡只属于出场那一段，进后台一律撤掉；同时结束出场缩放对宿主几何的占用。
     [self removeAppearanceCurtain];
     [LCOSVirtualWindowCoordinator shared].appearanceZoomActive = NO;
+    LCOSLaunchProbeEnd(@"background-page");
     if (self.standardGuest) {
         [self resetTransition];
         return;

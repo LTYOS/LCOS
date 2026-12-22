@@ -5,6 +5,7 @@
 #import "LCOSCore+Private.h"
 #import "LCOSLogManager.h"
 #import "LCOSAppearanceBridge.h"
+#import "LCOSLaunchProbe.h"
 #import <objc/runtime.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/message.h>
@@ -302,10 +303,14 @@ static NSString *LCOSApplyFinalGuestSettings(id settings, CGRect frame, UIEdgeIn
 
 static void LCOSLogGuestSettingsBeat(NSString *source, CGRect frame, UIEdgeInsets insets,
                                      CGFloat radius, NSString *applied) {
+    CFTimeInterval beatNow = CACurrentMediaTime();
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"LCOS Window: guest settings beat source=%@ frame=%@ insets=%@ radius=%.1f applied=%@ t=%.3f",
         source ?: @"-", NSStringFromCGRect(frame), NSStringFromUIEdgeInsets(insets),
-        radius, applied ?: @"none", CACurrentMediaTime()]];
+        radius, applied ?: @"none", beatNow]];
+    // v1.0.196 启动事务探针：把每次客设置写入串进同一次启动时间轴（只在事务进行中记录）。
+    LCOSLaunchProbeBeat(@"guest-settings", [NSString stringWithFormat:
+        @"source=%@ frame=%@ applied=%@", source ?: @"-", NSStringFromCGRect(frame), applied ?: @"none"]);
 }
 
 static void LCOSDockViewDidMoveToSuperview(id self, SEL _cmd) {
