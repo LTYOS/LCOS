@@ -13,7 +13,10 @@
 //    3. 整页模糊（与桌面同一个 UICustomBlurEffect，半径 26，alpha 0 → 1）
 //    4. LCOSLaunchCurtain（冷启动黑卡/启动图，从图标放大到全屏）
 //
-//  只用于冷启动。热启动仍然走宿主的透明卡路径，不创建、不触碰这一层。
+//  只用于冷启动。热启动不再建透明卡，直接给 task.layer 挂同一组 CA 动画，
+//  不创建、不触碰这一层。
+//  v1.0.198：窗口只在自己隐藏时绑定一次 windowScene；可见窗口绝不重设 scene。
+//  launcher/cover 场景不同时，在隐藏态销毁重建。
 //
 
 #import <UIKit/UIKit.h>
@@ -48,12 +51,11 @@ NS_ASSUME_NONNULL_BEGIN
 /// 点击那一刻启动覆盖层自己的桌面收缩/模糊时间轴（幂等；与真实桌面同一条曲线）。
 - (void)startHandoffVisualsIfNeeded;
 
-/// v1.0.197 呈现门禁：与出场动画同起点、同时长的 CA 呈现标记（0→1，easeInOutCubic）。
-/// 在 startHandoffVisualsIfNeeded 里启动；没有合法锚点时不启动，progress 返回 -1 走旧逻辑。
-- (CGFloat)presentationMarkerProgress;
+/// 窗口所在场景是否已前台激活（起播/揭盖门禁用，不满足时挂起等场景通知重试）。
+@property (nonatomic, readonly) BOOL sceneForegroundActive;
 
 /// v1.0.196 止血：cover 落地后把内部画面（壁纸/页面快照、模糊层、卡底启动图）
-/// 切成静态纯黑。不改窗口层级、不撤 cover、不改时长、门禁与揭盖时序。
+/// 切成静态纯黑。不改窗口层级、不撤 cover、不改时长与揭盖时序。
 - (void)freezeToStaticBlack;
 
 /// 销毁并摘掉共享覆盖层（隐藏、断场景、清空子视图）。
