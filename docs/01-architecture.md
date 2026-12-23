@@ -39,11 +39,11 @@
 - `Core/LCOSCore`（+`Edge`/`Gesture`/`Lifecycle`/`Transition`/`Window`）：单例、窗口创建、桌面挂载、hitTest/sendEvent 门禁、手势注册、背景门禁心跳与客盾、导航条计算。
 - `Core/LCOSVirtualWindowCoordinator`：任务全屏几何、几何锁、安全区唯一来源、`appearanceZoomActive`/`appearanceLaunchPending`/`switcherActive`/host transform hold、客窗口 presenter hook [代码事实·v1.0.196]。
 - `Core/LCOSTaskRegistry`（+`Private`/`Records`）、`LCOSTaskRecord`、`LCOSAppModel`：运行任务、启动来源、最近使用、任务↔模型挂接。
-- `Core/LCOSAppearanceBridge`：首帧戳、settled 第二行、安全区、圆角下发与客进程观察。
+- `Core/LCOSAppearanceBridge`：首帧戳、settled 第二行、安全区、圆角下发与客进程观察；v1.0.197 起客进程在窗口 `didMoveToWindow`/`makeKeyAndVisible` 当拍同步应用目标圆角 [代码事实·v1.0.197]。
 - `Core/LCOSLaunchCoordinator`、`LCOSLaunchBridge`：点击起播卡、启动请求与跨进程交接。
-- `Core/LCOSLaunchProbe`（v1.0.196 新增）：`LCOSLaunchProbeBegin/Beat/Mark/End`，记录 `LCOS LaunchTx:` 事务时间轴并检测主线程停顿 [代码事实·v1.0.196]。
+- `Core/LCOSLaunchProbe`（v1.0.196 新增）：`LCOSLaunchProbeBegin/Beat/Mark/End`，记录 `LCOS LaunchTx:` 事务时间轴并检测主线程停顿；v1.0.197 起移除 `guest-settings` Beat 接入，减少启动期噪音 [代码事实·v1.0.196/197]。
 - `Core/LCOSDataStore`、`LCOSPassThroughWindow`：共享/用户数据文件与穿透窗口。
-- `UI/`：`LCOSLauncherView`（桌面页、26pt 高斯）、`LCOSLaunchCurtain`（起播卡，含 v1.0.196 `freezeBaseToStaticBlack`）、`LCOSLaunchCoverWindow`（含 v1.0.196 `freezeToStaticBlack`）、`LCOSLaunchTimeline`、`LCOSNavigationBar`、`LCOSEdgeZone`、`LCOSDock`、`LCOSAppIconView`、`LCOSFolder`、`LCOSGrid`、`LCOSLayout`、`LCOSDesktopMount`、`LCOSHostingViewLift`、`LCOSWallpaper`。
+- `UI/`：`LCOSLauncherView`（桌面页、26pt 高斯）、`LCOSLaunchCurtain`（起播卡，含 v1.0.196 `freezeBaseToStaticBlack`）、`LCOSLaunchCoverWindow`（含 v1.0.196 `freezeToStaticBlack` 与 v1.0.197 呈现标记层）、`LCOSLaunchTimeline`、`LCOSNavigationBar`、`LCOSEdgeZone`、`LCOSDock`、`LCOSAppIconView`、`LCOSFolder`、`LCOSGrid`、`LCOSLayout`、`LCOSDesktopMount`、`LCOSHostingViewLift`、`LCOSWallpaper`。
 - `Gestures/LCOSGestureHandler`：旧壳保留；手势实际注册已移到 `LCOSCore+Gesture.m`（注释放明只是兼容入口）[代码事实·v1.0.196]。
 - `Settings/`：`LCOSSettingsView`、`LCOSPersonalizationView`、`LCOSDeveloperSettingsView`、`LCOSLayoutSettingsView`、`LCOSSigningView`、`LCOSLogManager`、`LCOSUpdateManager`（+`Install`/`Network`/`Private`）。
 - `docs/`：v1.0.196 建库，只含本文件、02、03、05 与 INDEX。
@@ -80,7 +80,9 @@
 | 手势门槛 | 三指长按 1.0s 进设置；Dock 单指上滑 > 屏高 0.18；桌面三指下滑 > 屏高 0.18 | `[契约]`；`Core/LCOSCore+Gesture.m:120,149` 等 |
 | 触摸门禁心跳 | 宿主每 0.5s 发 Darwin 心跳；客进程 2s 收不到自动解除 | `[代码事实·v1.0.153]`；`Core/LCOSCore+Window.m` 约 294–380、607–640 行 |
 | 启动探针 | 心跳 8ms、watchdog 10ms、主线程停顿 >20ms 打点、事务上限 10s 自动 End | `[代码事实·v1.0.196]`；`Core/LCOSLaunchProbe.m` |
-| 屏面旧帧判据 | 条模型 alpha≥0.8，presented 峰值≥0.5、现值<0.5、回落>0.25 时打一次 | `[代码事实·v1.0.196]`；`Background/LCOSShellController.m` `sampleAppearanceFinishProbe` |
+| 呈现标记 | cover 上 1×1 透明层，opacity 与出场同锚点、同 0.34s easeInOutCubic（24 段 keyframe）；任务与卡按呈现进度钳位 | `[代码事实·v1.0.197]`；`UI/LCOSLaunchCoverWindow.m` |
+| 落地呈现门禁 | 模型到终点后：marker≥0.999 连续 2 tick 且导航条 presented≥0.80 才落地；0.6s 兜底强制落地；日志 `presentationLagMs`/`landingDelayMs` | `[代码事实·v1.0.197]`；`Background/LCOSShellController.m` |
+| 屏面旧帧判据 | 条模型 alpha≥0.8，presented 峰值≥0.5、现值<0.5、回落>0.25 时打一次 `reason=bar-presented-fell-back`，带 `marker` 与整屏 `lag` | `[代码事实·v1.0.196/197]`；`Background/LCOSShellController.m` `sampleAppearanceFinishProbe` |
 
 ## 7 数据、日志、设置、更新
 
