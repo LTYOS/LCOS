@@ -2,31 +2,31 @@
 
 ## 1 启动与起播链路
 
-1. **点击那一刻**：桌面把被点图标压暗并生成起播卡，`LCOSLaunchCoordinator` 记下点击卡与启动请求；卡和任务/桌面同挂宿主窗口 root 最上层 [契约；代码事实·v1.0.191/196；`UI/LCOSLaunchCurtain.m`、`Core/LCOSLaunchCoordinator.m`]。
-2. **任务入场**：`LCOSShellController presentTask:` 计算 `appearing`；从桌面打开一律播出场（不靠 `hidden`/`alpha` 判断，避免回桌面后再点同一应用没有缩放），随后 `activateTask:`、按来源与图标矩形决定是否 `iconZoom` [代码事实·v1.0.196；`Background/LCOSShellController.m:200-330`]。
-3. **几何与预落定**：`appearanceZoomActive` 先置位再激活；把任务全屏几何无动画归一，写客场景布局尺寸与安全区（`settleSceneSettingsForTaskView:`）；期间结构式全屏与 settings 写入被挡住。取桌面图标矩形（68.5pt）作为起点；取不到时退化为中心 0.92 放大 [契约·v1.0.185；代码事实·v1.0.196]。v1.0.197 起 `LCOSVirtualWindowCoordinator -LCOSFBSceneConfigureParameters` 用 capture 把宿主 settings block（多次 update 按序收集）与最终 apply 合并进同一个 `updateSettingsWithBlock:`，客进程第一次 settings 就是最终全屏值；`LCOSApplyFinalGuestSettings` 逐字段读回比较，只有变化才写 [代码事实·v1.0.197]。
-4. **摆起播态**：接管点击卡或挂新卡（`attachAppearanceCurtainForTask:`/`adoptAppearanceCurtain:`）；`poseAppearanceForTask:` 把卡摆到图标位置与当前行程；可见的卡与透明任务之间不露空白。冷启动卡不透明（纯黑/启动图），热启动卡透明（底下是活画面）[代码事实·v1.0.196；`LCOSLaunchCurtain.h`]。
-5. **首帧与时间轴**：客进程 reporter 写首帧戳与安全区；宿主只等首帧戳、安全区与几何，不再等第二行 settled（v1.0.194 删除）[代码事实·v1.0.194/196；`Core/LCOSAppearanceBridge.m`]。起播从点击时间轴 0 点起：总 0.34s、首帧空档 0.05s、easeInOutCubic；alpha 沿行程从 0 到最小卡片档（scale 0.25）变 1 [契约·v1.0.186；`UI/LCOSLaunchTimeline.m`]。
-6. **交接**：第一帧按呈现层反算行程并重设显示链接基准（v1.0.192），卡和外壳共用同一条轴；v1.0.195 起首拍 presenter 走 `appearanceLaunchPending`/`zooming=1`，不重建窗口化约束 [代码事实·v1.0.192/195]。
-7. **超时兜底**：首帧等待到 8s 清理卡并结束事务；出场缩放另有异常兜底（如 `fallback-4s`）[代码事实·v1.0.196；`pollAppearanceFirstFrameForTask:`、`appearanceTick:`]。
+1. **点击那一刻**：桌面把被点图标压暗并记下点击锚点与启动请求；冷启动由 `LCOSLaunchCoordinator` 建起播卡，卡与任务/桌面同挂宿主窗口 root 最上层；热启动不建卡，只在点击时记 anchor [契约；代码事实·v1.0.198；`UI/LCOSLaunchCurtain.m`、`Core/LCOSLaunchCoordinator.m`]。
+2. **任务入场**：`LCOSShellController presentTask:` 计算 `appearing`；从桌面打开一律播出场（不靠 `hidden`/`alpha` 判断，避免回桌面后再点同一应用没有缩放），随后 `activateTask:`、按来源与图标矩形决定是否 `iconZoom` [代码事实·v1.0.196/198；`Background/LCOSShellController.m`]。v1.0.198 起冷热启动的视觉起点统一由协调器记录；热启动不再创建或接管透明卡。
+3. **几何与预落定**：`appearanceZoomActive` 先置位再激活；把任务全屏几何无动画归一，写客场景布局尺寸与安全区（`settleSceneSettingsForTaskView:`）；期间结构式全屏与 settings 写入被挡住。取桌面图标矩形（68.5pt）作为起点；取不到时退化为中心 0.92 放大 [契约·v1.0.185；代码事实·v1.0.196]。`LCOSVirtualWindowCoordinator -LCOSFBSceneConfigureParameters` 把宿主 settings block（多次 update 按序收集）与最终 apply 合并进同一个 `updateSettingsWithBlock:`；`LCOSApplyFinalGuestSettings` 逐字段读回比较，只有变化才写 [代码事实·v1.0.197]。
+4. **起播态**：冷启动卡负责画面，task 模型恒全屏 identity、alpha=0、交互关；热启动 task 模型恒全屏 identity、alpha=1、交互关，由 task.layer 直接从图标位缩放到全屏。卡与 task.layer 只挂一组 `CAAnimationGroup`（0.34s easeInOutCubic、首帧空档 0.05s），模型直接设到终点；不再有显示链接逐帧写几何、交接回写或第二条时间轴 [契约·v1.0.186]；`[代码事实·v1.0.198]`。
+5. **首帧与揭盖**：客进程 reporter 写单行首帧戳与安全区；宿主只等有效首帧戳（晚于本次点击时刻）、安全区与几何，不等待第二行 [代码事实·v1.0.194/198；`Core/LCOSAppearanceBridge.m`、`Background/LCOSShellController.m -pollAppearanceFirstFrameForTask:deadline:polls:`]。冷启动落地不撤卡，先 `cover freezeToStaticBlack` 保持全屏静态黑；首帧/安全区/几何就绪后再 0.12s 淡出揭盖；未就绪时卡保持全屏静态。热启动动画完成即结束出场并恢复交互。
+6. **落地信号**：只认动画组 delegate `-animationDidStop:finished:` → `launchAnimationDidLand:...`；冷/热落地的正常 reason 均为 `animation-complete`。不使用 `completionBlock` 作落地信号；`finished=NO` 且未到终点时，协调器仅按 presentationLayer 把剩余时长换成新 CA 关键帧（beginTime=now），绝不逐帧写模型 [代码事实·v1.0.198；`Core/LCOSLaunchCoordinator.m`、`Background/LCOSShellController.m`]。
+7. **超时兜底**：冷启动 4s `fallback-4s` 异常收尾；首帧等待 2s 只告警、5s 无有效首帧标记 ready（仍等落地）、8s `timeout-8s` 清理；回桌面、进后台页、任务退出、切后台等入口先结束出场 [代码事实·v1.0.198；`LCOSShellController.m`]。
+8. **scene 约束**：cover 只在隐藏态绑定一次 scene；`prepareWithLauncher:` 绝不对可见窗口重设 scene；launcher/cover scene 不同时销毁旧 cover 重建（`prewarmForLauncher:` / `coverForLaunchWithLauncher:`）。起播、揭盖、导航条淡入前都确认目标 `UIWindowScene.activationState == ForegroundActive`；不满足则挂起并监听 `UISceneDidActivateNotification` 重试 [代码事实·v1.0.198；`UI/LCOSLaunchCoverWindow.m`、`Core/LCOSLaunchCoordinator.m`、`Background/LCOSShellController.m`、`Core/LCOSCore+Edge.m`]。
 
-## 2 揭盖与落地门禁
+## 2 揭盖与出场收尾
 
-- 揭盖只发生在 **出场缩放模型 ≥94% + 任务模型全屏 + 任务 presentationLayer 视觉全屏 + claim 呈现标记 ≥94%**（热启动透明卡/兜底卡无标记走旧三条件）同时满足时；门禁独立 0.40s 超时，每 16ms 重试、日志限频 50ms；超时后 `reveal anyway` 记为 `timeout` [代码事实·v1.0.195/197；`revealAppearanceContentForTask:`]。
-- v1.0.197 呈现门禁：任务与卡在 `appearanceTick:` 里被钳在 cover 呈现标记的 `presentationLayer.opacity` 进度上，模型时间不能抢跑；落地要求连续 2 tick marker≥0.999，且导航条在按自身淡入时间轴应呈现到 ≥0.80 后其呈现层 alpha 也 ≥0.80（仍在合法淡入、未到该档时不阻挡），模型到终点后 0.6s 兜底超时强制落地；落地日志输出 `presentationLagMs`、`landingDelayMs`、`barPresented`、`gate` [代码事实·v1.0.197；`Background/LCOSShellController.m`]。
-- v1.0.195 揭盖与落地前都会清掉任务及客场景宿主容器层上的 CA 动画，避免模型全屏但呈现层仍在缩放；不递归进客应用内部 [代码事实·v1.0.195]。
-- 揭盖前先打印 `appearance seam card/task d=` 并把卡按任务几何再对齐一次；改画面用 0.12s easeIn 淡出，淡出期间显示链接仍同步抄几何 [契约·v1.0.186；代码事实·v1.0.196]。
-- 落地 `finishAppearanceZoomWithReason:`：先于撤卡记录 `card/base/reason`；把任务几何无动画归一、清宿主遮罩/圆角/底色、`userInteractionEnabled=YES`。不透明冷启动卡保留到真画面接上；其他路径立即撤卡 [代码事实·v1.0.196]。
-- `appearanceZoomActive` 延后到 cover 真正销毁后再清（v1.0.195），淡出期间新出场换卡时不碰新锁；`stopAppearanceFinishProbe` 在落地/收尾清理探测状态 [代码事实·v1.0.195/196]。
-- 8s 首帧等待、进后台、任务退出、回桌面、切后台页、reveal 完成均有清理/结束路径；`removeAppearanceCurtain` 本身不写 End，由各入口写原因（`background`、`task-exit`、`timeout-8s`、`reveal-complete`、`return-home`、`background-page` 等）[代码事实·v1.0.196]。
+- 冷启动揭盖条件：`appearanceActive && appearanceCold`、动画组已落地、`appearanceContentReady` 为真；`revealAppearanceContentForTask:` 启动 0.12s 淡出，完成时 `removeAppearanceCurtain`、`resetAppearanceState`、清 `appearanceZoomActive`、结束探针事务。若目标 scene 非前台激活，挂起等 `UISceneDidActivateNotification` 再重试 [代码事实·v1.0.198；`Background/LCOSShellController.m`]。
+- 动画落地（冷启动）动作：`finishAppearanceZoomWithReason:@"animation-complete"` 在 CATransaction 内关隐式动画、归一 task 全屏 identity、task alpha=0/交互关；cover `freezeToStaticBlack`；不撤卡、不取消协调器。热启动落地：同一收尾路径归一 task 全屏 identity、alpha=1、交互开，取消协调器并清理出场状态 [代码事实·v1.0.198]。
+- 动画期间禁止其他代码写 `task.layer` 几何/position/opacity 或 `removeAllAnimations`；`prepareTaskStage` 仅在 `!appearanceActive` 时执行 `removeAllAnimations`；几何锁只读恒全屏模型 [代码事实·v1.0.198]。
+- 异常收尾：`fallback-4s`、`timeout-8s`、`return-home`、进后台、任务退出、后台页等先 `finishAppearanceZoomWithReason:`，撤卡、清 task 动画与交互、结束事务 [代码事实·v1.0.198]。
+- `appearanceZoomActive` 由出场状态机置位，冷启动落地后的揭盖完成/异常收尾时清除；淡出期间新出场换卡时不碰新锁 [代码事实·v1.0.195/198]。
 
-## 3 v1.0.196 全程事务探针与旧帧判据
+## 3 v1.0.198 探针与判据
 
-- **事务探针** `Core/LCOSLaunchProbe`：`presentTask:` 决定出场时 `Begin`；关键节点 `Mark`：`guest-first-frame-gate`、`reveal-pre`、`reveal-post`、`cover-static-black`、`landed`；收尾 `End` 带原因。日志前缀 `LCOS LaunchTx:`：`begin source=...`、`mark phase=...`、`end reason=... dur=...ms`；v1.0.197 起不再写 `guest-settings` Beat，若仍有 `beat kind=` 仅来自其它显式接入 [代码事实·v1.0.196/197；`Core/LCOSLaunchProbe.h/.m`、`LCOSShellController.m`]。
-- **主线程停顿看门狗**：主线程 8ms 心跳；子线程串行队列 10ms watchdog；心跳超过 20ms 未更新打 `LCOS LaunchTx: main stall begin`，恢复时 `main stall end ... dur=`；事务最长 10s 自动 `End(@"auto-timeout")`，新 `Begin` 以 `superseded` 结束旧事务 [代码事实·v1.0.196]。
-- **屏面旧帧判据**：落地后探针逐帧采样导航条 presentation 值。条模型 alpha≥0.8 时记录 presented 峰值；峰值≥0.5 后若当前 presented<0.5 且回落>0.25，打一次 `LCOS Probe: screen old frame detected reason=bar-presented-fell-back model=... presented=... peak=... anim=... key=... begin=... px=... marker=... lag=...ms`（v1.0.197 改名并补整屏呈现 lag）[代码事实·v1.0.196/197；`sampleAppearanceFinishProbe`]。旧 `window-jump` 判据保留，未删除。
-- **止血清**：落地后若仍有不透明冷启动卡且 `coverContainingCurtain:` 命中，cover 内部切静态纯黑（`freezeToStaticBlack`：清快照宿主、壁纸层黑底、pageHost 隐藏、blur 隐藏置零、卡底固定纯黑并释放启动图）；幂等，仍走原揭盖门禁与 0.12s 淡出，不撤 cover、不改层级/时长 [代码事实·v1.0.196；`UI/LCOSLaunchCoverWindow.m:265`、`UI/LCOSLaunchCurtain.m`]。
-- v1.0.196 只加探针/止血；v1.0.197 已落地呈现门禁与客进程首帧即最终几何（settings 去重），不再把几何当唯一根因；启动回退关键判据是呈现层时钟 [代码事实·v1.0.197]；[待真机验证]。
+- **全程事务探针** `Core/LCOSLaunchProbe`：`presentTask:` 决定出场时 `Begin`；关键节点 `Mark`：`reveal-pre`、`landed`、`content ready` 等；收尾 `End` 带原因。日志前缀 `LCOS LaunchTx:`：`begin source=...`、`mark phase=...`、`end reason=... dur=...ms`；事务最长 10s 自动 `End(@"auto-timeout")`，新 `Begin` 以 `superseded` 结束旧事务 [代码事实·v1.0.198]。
+- **双口径心跳**：主队列 8ms 心跳 + CADisplayLink 心跳；两者都断 >20ms 才记 `LCOS LaunchTx: main stall begin/end`（保留真 stall 判据）；仅主队列断而 display link 仍在，记 `heartbeat starved (display link alive)`，不当作主线程停顿 [代码事实·v1.0.198；`Core/LCOSLaunchProbe.m`]。
+- **出场只读探针** `sampleAppearanceFinishProbe`：每帧采样有动画层走 presentationLayer，无动画标 `(model)`；display link 间隔 >40ms 即使 state 不变也打一行；每 250ms 一条心跳；每行带 cover/host/overlay/edge/task 的 windowScene、activationState、hidden 信息；`content ready`/`landed` 日志只作信息，不再阻塞揭盖 [代码事实·v1.0.198；`Background/LCOSShellController.m`]。
+- **首帧戳时效**：宿主直读共享文件；首帧戳 `<= now+1s`、且不早于本次点击时刻（20ms 容差）才有效；拿不到点击时刻时退回 3s 新鲜度；2s 无有效首帧只告警，5s 才 fallback ready [代码事实·v1.0.198；`pollAppearanceFirstFrameForTask:deadline:polls:`]。
+- **止血清**：冷启动正常落地后，若仍有不透明卡且 `coverContainingCurtain:` 命中，cover 内部切静态纯黑（`freezeToStaticBlack`：清快照宿主、壁纸层黑底、pageHost 隐藏、blur 隐藏置零、卡底固定纯黑并释放启动图）；幂等，仍等首帧就绪后揭盖 [代码事实·v1.0.196/198；`UI/LCOSLaunchCoverWindow.m`、`UI/LCOSLaunchCurtain.m`]。
+- 真机效果 `[待真机验证]`；本版不再用模型时间戳与呈现层比较决定落地/揭盖，改由 CoreAnimation 组自身完成回调驱动。
 
 ## 4 回桌面
 
@@ -50,8 +50,8 @@
 - **模式**：`navigationMode` 分 Desktop、LiveContainer、MultitaskApp、StandardApp、Background。桌面、原生界面、多任务应用都有导航条；后台页与标准模式应用无导航条 [契约；代码事实·v1.0.196；`Core/LCOSCore+Edge.m:128-160`]。
 - **边缘层**：独立 `LCOSEdgeWindow`（`UIWindowLevelAlert-1`），内含 `LCOSEdgeContainerView` 与固定 `LCOSEdgeZone`；`-setEdgeChromeTransform:` 只作用于导航条容器，当前恒为 identity；模态页面出现时整层退出 [代码事实·v1.0.130/196]。
 - **触摸面**：右缘热区由 `LCOSEdgeZone` 直接接收触摸（不再依赖 overlay 的 `shouldReceiveTouch`）；宽度 `MAX(32, 屏宽*0.07)`，垂直范围 150+88=238（条高 150、上下各扩 44）；落在热区内的手指不穿透给应用，宁可靠边缘暂时收不到也不穿透 [契约；代码事实·v1.0.127/196]。
-- **导航条**：23×150，靠右 2pt 垂直居中；平时空闲 alpha 0，手指落在触摸面立即点亮；淡入 0.18s，hold 后 1.5s 调度淡出（0.3s）[契约；代码事实·v1.0.196；`LCOSCore+Edge.m` 约 667–707、502–531 行]。
-- **上屏门禁**：导航条只在 Edge 窗口真正合成到屏幕后淡入；未上屏时把 hold 记到 `LCOSEdgePendingFadeInHold`，上屏校验通过再起动画 [代码事实·v1.0.190/196]。
+- **导航条**：23×150，靠右 2pt 垂直居中；平时空闲 alpha 0，手指落在触摸面立即点亮；淡入 0.18s CA opacity，hold 后 1.5s 调度淡出（0.3s）[契约；代码事实·v1.0.198；`LCOSCore+Edge.m` `fadeInEdgeBarThenHold:`、`fadeEdgeBar`]。
+- **上屏与淡入**：导航条只在 Edge 窗口真正合成且目标 scene 前台激活后淡入；未就绪时把 hold 记到 `LCOSEdgePendingFadeInHold`、清掉 layer 动画并置 alpha=0，注册 `UISceneDidActivateNotification`，等 scene 激活与合成校验通过再补起。淡入为单条 CABasicAnimation layer opacity 0→0.85、0.18s easeOut，模型立刻为 0.85；不是出场呈现门禁 [代码事实·v1.0.198；`Core/LCOSCore+Edge.m -fadeInEdgeBarThenHold:`、`resumePendingEdgeFadeInIfReady`]。
 - **保活铺底**：32×150 纯黑 alpha 0.004；v1.0.137 起边缘窗口保活看绘制面积/内容，不看 alpha；铺底不接触摸，命中全给 `LCOSEdgeZone` [契约·v1.0.137；代码事实·v1.0.196]。
 - **导航条手势**：手指按条滑动即连续缩小应用，不设门槛；最终由同一次手势决定回桌面还是进后台；一次手势只给一个结果 [契约]、[代码事实·v1.0.196]。
 - **其它手势**：三指长按 1.0s 打开设置（只从 LCOS 自己的界面，`isGuestNavigation` 时直接返回）；LiveContainer Dock 单指上滑超过屏高 0.18 进桌面；桌面三指下滑超过屏高 0.18 回原生界面 [契约；`Core/LCOSCore+Gesture.m:20-30,115-150`]。
@@ -78,4 +78,4 @@
 - **启动/回桌面视觉**：卡固定 440×956、圆角 62，全程只等比缩放；卡内不放图标，alpha 跟行程；起播图标位→最小卡→全屏，回桌面严格反向并回弹；无第二次缩放/圆角跳变 [契约·v1.0.174/183/186]。冷启动可显示应用启动图，热启动不插占位卡 [契约]。
 - **后台视觉**：卡片不透明只缩放；1 号 80%、其余 100%，无阴影；背景只有 26pt 纯高斯、无压暗；卡片从当前卡直接移动到后台位，不用透明淡出 [契约]。
 - **时序铁律**：建卡、起播、发启动请求必须在同一次点击里完成，不押后到动画块；起播路径不得跑图标逐像素分析；坏掉最多没有动画，不能影响应用能否打开 [契约]。起播末尾需 `[CATransaction flush]` 把第 0 帧交给渲染服务器 [契约]。
-- **未验证声明**：v1.0.195 的揭盖门禁、v1.0.196 的探针/判据/止血与 v1.0.197 的门禁/几何/设置去重目前均为 `[代码事实]`，效果 `[待真机验证]`；没有主人真机回报不写 `[已真机验证]`。
+- **未验证声明**：v1.0.198 的单 CA 时间轴、冷热一致、首帧/几何校验、Edge 0.18s CA 淡入、双口径探针与 v1.0.197 的 settings 去重目前均为 `[代码事实]`，效果 `[待真机验证]`；没有主人真机回报不写 `[已真机验证]`。
