@@ -27,7 +27,14 @@
                 multitask:(BOOL)multitask virtualLaunch:(BOOL)virtualLaunch;
 + (void)prewarmLaunchImagesForLauncher:(LCOSLauncherView *)launcher;
 + (void)prewarmLaunchImages:(NSArray<LCOSAppModel *> *)apps index:(NSUInteger)index generation:(NSUInteger)generation;
++ (void)cancelKickoffSceneRetry;
 @end
+
+// 冷卡起播前 cover 所在场景必须已前台激活（v1.0.198）。未激活时挂起，
+// 由 UISceneDidActivateNotification 重试；取消/重开启动时清掉观察者。
+static BOOL LCOSKickoffSceneRetryPending = NO;
+static __weak LCOSLaunchCurtain *LCOSKickoffPendingCurtain = nil;
+static id LCOSKickoffSceneObserver = nil;
 
 @implementation LCOSLaunchCoordinator
 
@@ -444,104 +451,258 @@ static void LCOSLaunchStepClear(void) {
     [[NSFileManager defaultManager] removeItemAtPath:path error:NULL];
 }
 
-#pragma mark - 打开应用的占位卡
+#pragma mark - 打开应用的时间轴（冷卡 / 热 task 共用一组 CA 动画）
 
-// 点击那一刻起播的卡由 **CA 关键帧**驱动（不是显示链接）：
-//   1. 主线程在宿主开窗上被占住 170–260ms，显示链接那段一帧都不走；
-//   2. 卡的几何是固定的：客进程窗口比例 440×956、圆角恒为 62，整段只做**等比缩放**
-//      ——圆心 = 图标中心，从图标大小（≈0.156）缩到最小卡片（0.25）再放大到全屏。
-//      所以既不用插值宽高，也不用插值圆角，落地那一帧正好和客进程窗口重合。
-//   3. 整段一条曲线 0.34 秒（easeInOutCubic）：图标大小 → 最小卡片 → 全屏，
-//      alpha 挂在行程上（起点 0，到最小卡片正好 1）。CA 的 beginTime 推到提交后
-//      FirstFrameDelay（0.05 秒），第一个可见帧才是"从图标大小起跑"。和回桌面
-//      （LCOSShellController+Edge.m -finishTransitionHome:）就是同一条轴、方向相反。
-// 关键帧与卡底淡入都在 LCOSLaunchCurtain 里；这里只负责起播与交接。
-// 时长、最小卡片、淡入段都在 UI/LCOSLaunchTimeline.h：出场卡、卡底淡入、热启动画面、
-// 回桌面落地只认那一个真源。这里只留采样密度。
+// v1.0.198：从"有卡 + 显示链接逐帧接管"改成"一条时间轴对象 + 一组 CAAnimationGroup"。
+//   - 冷启动卡和热启动 task 用**同一组**关键帧：transform.scale + position + opacity，
+//     同一组 keyTimes、同一个 beginTime、同一个 duration，fillMode=both；
+//   - 模型直接写终点（全屏 identity / toCenter / alpha 1）；动画组自己从起点走到终点，
+//     没有逐帧写模型、没有交接、没有第二条时间轴；
+//   - 落地只由动画组的 -animationDidStop:finished: 触发（reason=animation-complete）；
+//   - finished=NO 且呈现还没到终点时，只允许按当前 presentationLayer 换一条剩余时长的
+//     CA 关键帧（beginTime=now），绝不逐帧写模型。
+// 时长、最小卡片、淡入段都在 UI/LCOSLaunchTimeline.h：冷卡、热 task、桌面页缩放、回桌面
+// 落地只认那一个真源。这里只留采样密度。
 static const NSInteger kLCOSCurtainSteps = 30;   // 11ms 一个采样，比 120Hz 还密
+static NSString *const LCOSLaunchTaskAnimationKey = @"lcos.launch.task.group";
 
-@interface LCOSLaunchCurtainDriver : NSObject
+/// 一组 CA 关键帧（三个 keyPath 共用同一组 keyTimes / duration / beginTime）。
+/// startAlpha < 0：opacity 走行程淡入曲线（冷卡与热 task 同一套）；否则从 startAlpha 淡到 1
+/// （finished=NO 的剩余动画续接用）。
+static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fromScale,
+                                                  CGPoint toCenter, CFTimeInterval duration,
+                                                  NSInteger steps, CFTimeInterval beginTime,
+                                                  CGFloat startAlpha, id delegate) {
+    if (steps < 2 || duration <= 0) return nil;
+    BOOL fadeByTravel = startAlpha < 0;
+    NSUInteger count = (NSUInteger)steps + 1;
+    NSMutableArray<NSNumber *> *times = [NSMutableArray arrayWithCapacity:count];
+    NSMutableArray<NSNumber *> *scales = [NSMutableArray arrayWithCapacity:count];
+    NSMutableArray<NSNumber *> *alphas = [NSMutableArray arrayWithCapacity:count];
+    NSMutableArray<NSValue *> *positions = [NSMutableArray arrayWithCapacity:count];
+    for (NSInteger i = 0; i <= steps; i++) {
+        CGFloat t = (CGFloat)i / (CGFloat)steps;
+        CFTimeInterval elapsed = t * duration;
+        CGFloat eased = LCOSLaunchTimelineEased(t);
+        CGFloat scale = fromScale + (1.0 - fromScale) * eased;
+        CGFloat alpha = fadeByTravel
+            ? LCOSLaunchTimelineCardAlphaForElapsed(elapsed, fromScale)
+            : startAlpha + (1.0 - startAlpha) * eased;
+        [times addObject:@(t)];
+        [scales addObject:@(scale)];
+        [alphas addObject:@(alpha)];
+        [positions addObject:[NSValue valueWithCGPoint:
+            CGPointMake(fromCenter.x + (toCenter.x - fromCenter.x) * eased,
+                        fromCenter.y + (toCenter.y - fromCenter.y) * eased)]];
+    }
+    CAKeyframeAnimation *(^keyframe)(NSString *, NSArray *) = ^CAKeyframeAnimation *(NSString *key, NSArray *values) {
+        CAKeyframeAnimation *animation = [CAKeyframeAnimation animationWithKeyPath:key];
+        animation.values = values;
+        animation.keyTimes = times;
+        animation.duration = duration;
+        animation.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear];
+        animation.fillMode = kCAFillModeBoth;
+        animation.removedOnCompletion = NO;
+        return animation;
+    };
+    CAAnimationGroup *group = [CAAnimationGroup animation];
+    group.animations = @[
+        keyframe(@"transform.scale", scales),
+        keyframe(@"position", positions),
+        keyframe(@"opacity", alphas),
+    ];
+    group.duration = duration;
+    group.beginTime = beginTime;
+    group.fillMode = kCAFillModeBoth;
+    group.removedOnCompletion = NO;
+    group.delegate = delegate;
+    return group;
+}
+
+@interface LCOSLaunchTimelineState : NSObject <CAAnimationDelegate>
+@property (nonatomic, assign) NSUInteger generation;
+@property (nonatomic, assign) BOOL active;
+@property (nonatomic, assign) BOOL cold;
+@property (nonatomic, assign) BOOL landed;
+@property (nonatomic, assign) BOOL continued;
 @property (nonatomic, strong, nullable) LCOSLaunchCurtain *curtain;
+@property (nonatomic, weak, nullable) UIView *task;
+@property (nonatomic, weak, nullable) id<LCOSLaunchLandingObserver> observer;
+@property (nonatomic, strong, nullable) CAAnimation *currentGroup;
+@property (nonatomic, assign) CFTimeInterval tapTime;
+@property (nonatomic, assign) CFTimeInterval beginTime;
+@property (nonatomic, assign) CFTimeInterval duration;
 @property (nonatomic, assign) CGPoint fromCenter;
-@property (nonatomic, assign) CGFloat fromScale;
 @property (nonatomic, assign) CGPoint toCenter;
-/// 起播时刻。0 = 卡建好了但还没起播（正常路径上起播和建卡在同一个 runloop，
-/// 只有建卡之后、起播之前就被壳接管过的那一帧会是 0）。交接时按它算进度。
-@property (nonatomic, assign) CFTimeInterval startedAt;
-+ (instancetype)sharedDriver;
-/// 建好卡、摆到图标位，但不动它：这一刻屏幕上应该还是桌面自己的图标。
-- (void)prepareWithCurtain:(LCOSLaunchCurtain *)curtain
-                fromCenter:(CGPoint)fromCenter
-                 fromScale:(CGFloat)fromScale
-                  toCenter:(CGPoint)toCenter;
-/// 真正起播（点击那一刻）。
-- (void)start;
-- (void)stop;
+@property (nonatomic, assign) CGFloat fromScale;
++ (instancetype)sharedState;
+- (void)beginTap;
+- (void)reset;
+- (void)startColdAnimation;
+- (void)startHotAnimation;
+- (void)installReplacementWithScale:(CGFloat)scale center:(CGPoint)center alpha:(CGFloat)alpha;
 @end
 
-@implementation LCOSLaunchCurtainDriver
+@implementation LCOSLaunchTimelineState
 
-+ (instancetype)sharedDriver {
-    static LCOSLaunchCurtainDriver *driver = nil;
++ (instancetype)sharedState {
+    static LCOSLaunchTimelineState *state = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        driver = [[LCOSLaunchCurtainDriver alloc] init];
+        state = [[LCOSLaunchTimelineState alloc] init];
+        state.duration = LCOSLaunchTimelineTotalDuration;
     });
-    return driver;
+    return state;
 }
 
-- (void)prepareWithCurtain:(LCOSLaunchCurtain *)curtain
-                fromCenter:(CGPoint)fromCenter
-                 fromScale:(CGFloat)fromScale
-                  toCenter:(CGPoint)toCenter {
-    [self stop];
-    self.curtain = curtain;
-    self.fromCenter = fromCenter;
-    self.fromScale = fromScale;
-    self.toCenter = toCenter;
+- (void)reset {
+    self.generation += 1;
+    self.active = NO;
+    self.cold = NO;
+    self.landed = NO;
+    self.continued = NO;
+    self.curtain = nil;
+    self.task = nil;
+    self.currentGroup = nil;
+    self.tapTime = 0;
+    self.beginTime = 0;
+    self.duration = LCOSLaunchTimelineTotalDuration;
+    self.fromCenter = CGPointZero;
+    self.toCenter = CGPointZero;
+    self.fromScale = 0;
 }
 
-- (void)start {
+- (void)beginTap {
+    [self reset];
+    self.active = YES;
+    self.tapTime = CACurrentMediaTime();
+    self.beginTime = self.tapTime + LCOSLaunchTimelineFirstFrameDelay;
+    self.duration = LCOSLaunchTimelineTotalDuration;
+}
+
+- (nullable UIView *)targetView {
+    return self.cold ? (UIView *)self.curtain : (UIView *)self.task;
+}
+
+- (void)startColdAnimation {
     LCOSLaunchCurtain *curtain = self.curtain;
     if (!curtain) return;
-    // 同一张卡只允许起播一次：连点两下时两个 70ms 块都会进来，第二次不能把关键帧重起。
-    if (self.startedAt > 0) return;
-    self.startedAt = CACurrentMediaTime();
-    [curtain startScaleAnimationFromCenter:self.fromCenter
-                                 fromScale:self.fromScale
-                                  toCenter:self.toCenter
-                                  duration:LCOSLaunchTimelineTotalDuration
-                                     steps:kLCOSCurtainSteps];
+    self.currentGroup = [curtain startLaunchAnimationFromCenter:self.fromCenter
+                                                      fromScale:self.fromScale
+                                                       toCenter:self.toCenter
+                                                       duration:self.duration
+                                                          steps:kLCOSCurtainSteps
+                                                      beginTime:self.beginTime
+                                                       delegate:self];
 }
 
-- (void)stop {
-    self.curtain = nil;
-    self.startedAt = 0;
+- (void)startHotAnimation {
+    UIView *task = self.task;
+    if (!task) return;
+    CAAnimationGroup *group = LCOSLaunchAnimationGroup(self.fromCenter, self.fromScale, self.toCenter,
+                                                       self.duration, kLCOSCurtainSteps, self.beginTime,
+                                                       -1.0, self);
+    if (!group) return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    // 模型恒全屏：动画组自带 beginTime/fillMode，任何时刻撤组都只会看到全屏终点。
+    task.layer.transform = CATransform3DIdentity;
+    task.layer.position = self.toCenter;
+    task.layer.opacity = 1.0f;
+    [CATransaction commit];
+    [task.layer addAnimation:group forKey:LCOSLaunchTaskAnimationKey];
+    self.currentGroup = group;
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Launch: task animation armed from=%@ scale=%.3f to=%@ begin=%.3f total=%.2fs t=%.3f",
+        NSStringFromCGPoint(self.fromCenter), self.fromScale, NSStringFromCGPoint(self.toCenter),
+        self.beginTime, self.duration, CACurrentMediaTime()]];
+}
+
+- (void)installReplacementWithScale:(CGFloat)scale center:(CGPoint)center alpha:(CGFloat)alpha {
+    UIView *target = [self targetView];
+    if (!target) return;
+    CGFloat span = 1.0 - self.fromScale;
+    CGFloat progress = span > 0.001 ? (scale - self.fromScale) / span : 1.0;
+    progress = MAX(0.0, MIN(1.0, progress));
+    CFTimeInterval remaining = MAX(0.06, self.duration * (1.0 - progress));
+    CFTimeInterval now = CACurrentMediaTime();
+    CAAnimationGroup *group = LCOSLaunchAnimationGroup(center, scale, self.toCenter,
+                                                       remaining, kLCOSCurtainSteps, now,
+                                                       alpha, self);
+    if (!group) return;
+    self.continued = YES;
+    self.currentGroup = group;
+    NSString *key = self.cold ? @"lcos.curtain.launch" : LCOSLaunchTaskAnimationKey;
+    [target.layer addAnimation:group forKey:key];
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Launch: animation continued finished=0 cold=%d from=%@ scale=%.3f alpha=%.2f remaining=%.0fms begin=%.3f t=%.3f",
+        self.cold ? 1 : 0, NSStringFromCGPoint(center), scale, alpha,
+        remaining * 1000.0, now, CACurrentMediaTime()]];
+}
+
+- (void)animationDidStart:(CAAnimation *)anim {
+    if (!self.active || anim != self.currentGroup) return;
+    UIView *target = [self targetView];
+    CALayer *presented = target.layer.presentationLayer ?: target.layer;
+    CFTimeInterval now = CACurrentMediaTime();
+    CFTimeInterval delay = self.tapTime > 0 ? (now - self.tapTime) * 1000.0 : -1.0;
+    CFTimeInterval fill = self.tapTime > 0 ? (self.beginTime - self.tapTime) * 1000.0 : -1.0;
+    NSString *key = self.cold ? @"lcos.curtain.launch" : LCOSLaunchTaskAnimationKey;
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Launch: %@ animation started at +%.0fms fill=%.0fms cold=%d continued=%d presented scale=%.3f alpha=%.2f key=%@ begin=%.3f duration=%.2fs t=%.3f",
+        self.cold ? @"card" : @"task", delay, fill, self.cold ? 1 : 0, self.continued ? 1 : 0,
+        presented ? presented.transform.m11 : -1.0,
+        presented ? presented.opacity : -1.0f, key, self.beginTime, self.duration, now]];
+}
+
+- (void)animationDidStop:(CAAnimation *)anim finished:(BOOL)finished {
+    if (!self.active || anim != self.currentGroup) return;
+    self.currentGroup = nil;
+    UIView *target = [self targetView];
+    CALayer *presented = target.layer.presentationLayer ?: target.layer;
+    CGFloat scale = presented ? presented.transform.m11 : 1.0;
+    CGPoint center = presented ? presented.position : self.toCenter;
+    CGFloat alpha = presented ? presented.opacity : 1.0;
+    CGFloat dx = center.x - self.toCenter.x;
+    CGFloat dy = center.y - self.toCenter.y;
+    BOOL atEnd = scale >= 0.995 && sqrt(dx * dx + dy * dy) <= 1.0 && alpha >= 0.995;
+    if (!finished && !atEnd) {
+        [self installReplacementWithScale:scale center:center alpha:alpha];
+        return;
+    }
+    self.landed = YES;
+    CFTimeInterval now = CACurrentMediaTime();
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Launch: landed reason=animation-complete finished=%d cold=%d scale=%.3f center=%@ alpha=%.2f t=%.3f",
+        finished ? 1 : 0, self.cold ? 1 : 0, scale, NSStringFromCGPoint(center), alpha, now]];
+    id<LCOSLaunchLandingObserver> observer = self.observer;
+    if (!observer) return;
+    void (^notify)(void) = ^{
+        [observer launchAnimationDidLand:finished finalScale:scale finalCenter:center finalAlpha:alpha];
+    };
+    if (NSThread.isMainThread) notify();
+    else dispatch_async(dispatch_get_main_queue(), notify);
 }
 
 @end
 
-@implementation LCOSLaunchCoordinator (Curtain)
+@implementation LCOSLaunchCoordinator (Timeline)
 
-#pragma mark 上一轮会话的崩溃审计
-
-+ (void)auditPreviousLaunch {
-    NSString *path = LCOSLaunchStepPath();
-    if (!path.length) return;
-    NSString *text = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:NULL];
-    if (!text.length) return;
-    NSArray<NSString *> *parts = [text componentsSeparatedByCharactersInSet:
-        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    NSInteger step = parts.count > 0 ? parts.firstObject.integerValue : 0;
-    [[NSFileManager defaultManager] removeItemAtPath:path error:NULL];
-    if (step <= 0) return;
-    LCOSLaunchVisualsDisabled = YES;
++ (void)noteLaunchTapForModel:(LCOSAppModel *)model
+                    iconFrame:(CGRect)iconFrame
+                   opaqueBase:(BOOL)opaqueBase {
+    if (LCOSLaunchVisualsDisabled) return;
+    LCOSLaunchTimelineState *timeline = [LCOSLaunchTimelineState sharedState];
+    // 上一次冷启动若留下卡（启动失败/超时前又点了一次），先撤干净；没有卡时不碰 cover。
+    if (timeline.curtain) [self cancelLaunchCurtain];
+    [timeline beginTap];
+    timeline.cold = NO;
+    // 这一次点击的桌面页收缩从零开始计：上一次的收尾不能吃掉这一次。
+    LCOSDesktopHandoffStarted = NO;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launch: previous session died in launch visuals at step=%ld; "
-        @"placeholder curtain disabled for this session (app still opens)", (long)step]];
+        @"LCOS Launch: timeline armed cold=0 icon=%@ opaque=%d begin=%.3f t=%.3f",
+        NSStringFromCGRect(iconFrame), opaqueBase ? 1 : 0, timeline.beginTime, timeline.tapTime]];
 }
-
-#pragma mark 建卡 / 起播
 
 + (void)prepareLaunchCurtainForModel:(LCOSAppModel *)model
                           iconFrame:(CGRect)iconFrame
@@ -553,8 +714,6 @@ static const NSInteger kLCOSCurtainSteps = 30;   // 11ms 一个采样，比 120H
     [self cancelLaunchCurtain];
     UIWindow *overlay = [LCOSCore sharedInstance].overlayWindow;
     if (!model || !overlay || CGRectIsEmpty(iconFrame)) return;
-    // 冷启动：卡必须挂在独立的开场覆盖层里，绝不落回宿主主窗口 root。
-    // 热启动仍是透明卡，继续走原来的宿主挂载路径。
     UIView *container = nil;
     LCOSLaunchCoverWindow *cover = nil;
     if (opaqueBase) {
@@ -592,7 +751,7 @@ static const NSInteger kLCOSCurtainSteps = 30;   // 11ms 一个采样，比 120H
     CGPoint fromCenter = iconCenter;
     UIWindow *targetWindow = container.window;
     if (sourceWindow && targetWindow && sourceWindow != targetWindow) {
-        // 桌面在宿主窗口，冷启动卡在独立覆盖层窗口：经屏幕坐标换算。
+        // 桌面在宿主窗口，冷启动卡在独立覆盖层窗口：经窗口坐标换算。
         CGPoint onScreen = [sourceWindow convertPoint:iconCenter toWindow:nil];
         CGPoint inTarget = [targetWindow convertPoint:onScreen fromWindow:nil];
         fromCenter = [container convertPoint:inTarget fromView:targetWindow];
@@ -607,33 +766,33 @@ static const NSInteger kLCOSCurtainSteps = 30;   // 11ms 一个采样，比 120H
     UIImage *baseImage = opaqueBase ? [model cachedLaunchImage] : nil;
     LCOSLaunchStepMark(1);
     LCOSLaunchCurtain *curtain = [LCOSLaunchCurtain curtainWithBaseImage:baseImage
-                                                              opaqueBase:opaqueBase];
+                                                            opaqueBase:opaqueBase];
     curtain.frame = hostRect;
-    // 卡底先归零：这一刻屏幕上还是桌面自己的图标，卡上屏时是透明的，不会先闪一块黑。
-    [curtain prepareForTapReveal];
-    // 起播（-kickoffLaunchVisuals）就在同一个 runloop 的下一句，
-    // 这一帧永远不会被提交。
-    curtain.alpha = 0.0;
     LCOSLaunchStepMark(2);
     [curtain layoutIfNeeded];
-    if (opaqueBase) {
-        [cover attachCurtain:curtain];
-    } else {
-        [curtain mountInContainer:container];
-    }
-    [[LCOSLaunchCurtainDriver sharedDriver] prepareWithCurtain:curtain
-                                                  fromCenter:fromCenter
-                                                   fromScale:fromScale
-                                                    toCenter:toCenter];
+    [curtain prepareAtCenter:fromCenter scale:fromScale];
+    if (opaqueBase) [cover attachCurtain:curtain];
+    else [curtain mountInContainer:container];
+    LCOSLaunchTimelineState *timeline = [LCOSLaunchTimelineState sharedState];
+    [timeline beginTap];
+    timeline.cold = YES;
+    timeline.curtain = curtain;
+    timeline.fromCenter = fromCenter;
+    timeline.fromScale = fromScale;
+    timeline.toCenter = toCenter;
+    // 新的点击开始，旧启动的落地接收者作废；shell 在 presentTask 里重新登记。
+    timeline.observer = nil;
+    LCOSDesktopHandoffStarted = NO;
     LCOSLaunchStepClear();
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launch: curtain prepared base=%@ from=%@ scale=%.3f cover=%d",
-        baseImage ? @"launch" : (opaqueBase ? @"black" : @"live"),
-        NSStringFromCGPoint(fromCenter), fromScale, cover ? 1 : 0]];
+        @"LCOS Launch: curtain prepared base=%@ from=%@ scale=%.3f cover=%d begin=%.3f t=%.3f",
+        baseImage ? @"launch" : @"black", NSStringFromCGPoint(fromCenter), fromScale,
+        cover ? 1 : 0, timeline.beginTime, CACurrentMediaTime()]];
     // 1.6 秒还没被 shell 接管（宿主始终没建出窗口）：自己撤掉，把桌面还回去。
     __weak LCOSLaunchCurtain *timeoutCurtain = curtain;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if (!timeoutCurtain || [LCOSLaunchCurtainDriver sharedDriver].curtain != timeoutCurtain) return;
+        LCOSLaunchTimelineState *state = [LCOSLaunchTimelineState sharedState];
+        if (!timeoutCurtain || state.curtain != timeoutCurtain || state.observer) return;
         [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: timeout curtain without a host window"];
         [LCOSLaunchCoordinator cancelLaunchCurtain];
         [[LCOSCore sharedInstance] setDesktopPageScale:1.0 animated:YES duration:0.20];
@@ -641,41 +800,69 @@ static const NSInteger kLCOSCurtainSteps = 30;   // 11ms 一个采样，比 120H
     });
 }
 
-// 点击那一刻就起播：卡出现在图标位、CA 关键帧开跑、卡底淡入、桌面页同时收缩失焦。
-// v1.0.176–178 是"点击那一刻建卡（alpha=0）→ 70ms 后按压反馈走完再起播"。真机上
-// 热启动整条链（点击 → 启动请求 → 宿主回调 → presentTask）在同一个 runloop 里跑完，
-// 那 70ms 块跑到时桌面早让给应用了，于是判"已让位"把卡撤掉——热启动一帧卡都没有。
-// 现在起播不再等任何人（卡里没有图标，第一帧就是透明的卡底，见
-// LCOSLaunchCurtain -prepareForTapReveal），也就不会再有"起播块被跳过"这条路。
++ (void)cancelKickoffSceneRetry {
+    LCOSKickoffSceneRetryPending = NO;
+    LCOSKickoffPendingCurtain = nil;
+    if (LCOSKickoffSceneObserver) {
+        [NSNotificationCenter.defaultCenter removeObserver:LCOSKickoffSceneObserver];
+        LCOSKickoffSceneObserver = nil;
+    }
+}
+
 + (BOOL)kickoffLaunchVisuals {
     CFTimeInterval kickoff = CACurrentMediaTime();
-    LCOSLaunchCurtainDriver *driver = [LCOSLaunchCurtainDriver sharedDriver];
-    LCOSLaunchCurtain *curtain = driver.curtain;
-    if (!curtain) {
-        // 安全模式下根本没建卡；其余情况是这一次点击压根没建卡（无 override 窗口等）。
+    LCOSLaunchTimelineState *timeline = [LCOSLaunchTimelineState sharedState];
+    LCOSLaunchCurtain *curtain = timeline.curtain;
+    if (!timeline.active || !timeline.cold || !curtain) {
         [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: kickoff without a curtain (no card for this launch)"];
         return NO;
     }
+    // 起播前确认目标 scene 已前台激活：后台/转场中不挂动画，等场景激活通知再补。
+    UIWindow *coverWindow = [LCOSLaunchCoverWindow currentCover];
+    UIWindowScene *targetScene = coverWindow.windowScene ?: curtain.window.windowScene;
+    if (targetScene && targetScene.activationState != UISceneActivationStateForegroundActive) {
+        if (!LCOSKickoffSceneRetryPending) {
+            LCOSKickoffSceneRetryPending = YES;
+            LCOSKickoffPendingCurtain = curtain;
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"LCOS Launch: kickoff pending scene activation state=%ld t=%.3f",
+                (long)targetScene.activationState, CACurrentMediaTime()]];
+            __weak LCOSLaunchCurtain *weakCurtain = curtain;
+            LCOSKickoffSceneObserver = [NSNotificationCenter.defaultCenter
+                addObserverForName:UISceneDidActivateNotification object:nil queue:NSOperationQueue.mainQueue
+                usingBlock:^(NSNotification *note) {
+                    UIWindowScene *activated = [note.object isKindOfClass:UIWindowScene.class] ? note.object : nil;
+                    if (!activated || activated.activationState != UISceneActivationStateForegroundActive) return;
+                    LCOSLaunchTimelineState *state = [LCOSLaunchTimelineState sharedState];
+                    if (!state.active || !state.cold || state.curtain != weakCurtain) {
+                        [LCOSLaunchCoordinator cancelKickoffSceneRetry];
+                        return;
+                    }
+                    UIWindow *cover = [LCOSLaunchCoverWindow currentCover];
+                    if (cover.windowScene && cover.windowScene.activationState != UISceneActivationStateForegroundActive) return;
+                    [LCOSLaunchCoordinator cancelKickoffSceneRetry];
+                    [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: kickoff resumed after scene activated"];
+                    [LCOSLaunchCoordinator kickoffLaunchVisuals];
+                }];
+        }
+        return YES;
+    }
+    [self cancelKickoffSceneRetry];
     LCOSLaunchStepMark(3);
-    curtain.alpha = 1.0;
-    [driver start];
+    timeline.landed = NO;
+    timeline.continued = NO;
+    [timeline startColdAnimation];
     LCOSLaunchStepClear();
     LCOSLaunchStepMark(4);
-    [curtain fadeBaseInAlongScaleCurve];
     [self beginDesktopHandoffVisuals];
     LCOSLaunchStepClear();
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launch: curtain up base=%@ start=%.3f/%.2f min=%.2f total=%.2fs fill=%.0fms t=%.3f",
+        @"LCOS Launch: curtain up base=%@ from=%.3f min=%.2f total=%.2fs fill=%.0fms begin=%.3f t=%.3f",
         curtain.opaqueBase ? @"opaque" : @"live",
-        driver.fromScale, LCOSLaunchTimelineStartAlpha,
-        LCOSLaunchTimelineMinCardScale, LCOSLaunchTimelineTotalDuration,
-        LCOSLaunchTimelineFirstFrameDelay * 1000.0, CACurrentMediaTime()]];
-    // 把这一帧真正提交给渲染服务器。
-    // 点击之后同一个 runloop 里紧接着就是 `[appModel launch]`，它会同步建窗口并占住
-    // 主线程 143–167ms；不在这里 flush，卡片的第一个可见帧就会是 93–97%
-    // （v1.0.180 真机日志：curtain adopted progress=0.935–0.968），屏幕四周留着一圈
-    // 桌面，用户看到的就是"画面边缘闪一下"。flush 之后渲染服务器拿着 CA 关键帧
-    // 自己往前走，被占住的只是主线程。
+        timeline.fromScale, LCOSLaunchTimelineMinCardScale, LCOSLaunchTimelineTotalDuration,
+        LCOSLaunchTimelineFirstFrameDelay * 1000.0, timeline.beginTime, CACurrentMediaTime()]];
+    // 把这一帧真正提交给渲染服务器：紧接着的 `[appModel launch]` 会同步建窗口并
+    // 占住主线程；不 flush，第一个可见帧就会从半路出现，屏幕四周留一圈桌面。
     [CATransaction flush];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"LCOS Launch: card committed at +%.0fms t=%.3f",
@@ -683,13 +870,14 @@ static const NSInteger kLCOSCurtainSteps = 30;   // 11ms 一个采样，比 120H
     return YES;
 }
 
-// 桌面页收缩（1.0 → 0.93）+ 整页失焦：打开应用这一侧**只由这里发出**，并且和"卡起播"
-// 同一帧、同一条 0.34 秒曲线。回桌面（LCOSShellController+Edge.m
-// -finishTransitionHome:）是反向的 0.28 秒一条曲线：实心缩到最小卡片、再缩到图标
-// 同时淡到 0，落在 184 的 0.94 倍图标上，真图标从 0.94 长回 1.0。
-// 以前这里是缩放 0.29 秒、模糊 0.10 秒：模糊先到位，
-// 真机上看到的就是"背景直接模糊、没有边缩放边模糊"。
-// 只有第一次调用生效：接管（热启动常见）和起播谁先到都行，后面那个不再重发。
++ (nullable LCOSLaunchCurtain *)currentLaunchCurtain {
+    LCOSLaunchTimelineState *timeline = [LCOSLaunchTimelineState sharedState];
+    return timeline.active && timeline.cold ? timeline.curtain : nil;
+}
+
+// 桌面页收缩（1.0 → 0.93）+ 整页失焦：打开应用这一侧**只由这里发出**，并且和动画组
+// 同一条 0.34 秒曲线。v1.0.198 起它和"有没有卡"解耦：冷启动由起播调用，热启动由点击
+// 回调（或 shell presentTask）调用，一次点击只发一次。
 + (void)beginDesktopHandoffVisuals {
     if (LCOSDesktopHandoffStarted) return;
     LCOSDesktopHandoffStarted = YES;
@@ -701,50 +889,77 @@ static const NSInteger kLCOSCurtainSteps = 30;   // 11ms 一个采样，比 120H
         LCOSDesktopPageScale, LCOSLaunchTimelineTotalDuration, CACurrentMediaTime()]];
 }
 
-// 把卡交给壳。这里只交**时间**：起播到现在交了多少（时间轴时间），绝对锚由壳直接读
-// 卡自己的 -animationBeginTime——两边于是有同一个 0 点。
-// 这里**不写几何、也不撤关键帧**：卡还在 CA 上按同一条轴走着，交接时就撤帧等于把它
-// 冻在交接值上等壳的第一帧。冷启动的第一帧被宿主建窗占住，差 60–70ms 是常态；
-// 壳再按自己的第一帧反推基准，模型就整体落后这段差，撤帧那一帧屏幕上就是
-// "卡片已经放大到全屏又缩回去"。撤帧 + 写同一格模型必须由壳在第一帧原子完成
-//（-[LCOSLaunchCurtain handOverFromAnimationWithScale:center:]）。
-// 历史：v1.0.174–178 用 presented 判据 + 摆回图标位重播（第二套时间轴，变形图标闪现）；
-// v1.0.184 从壳的第一帧重播 0.34 秒（热启动比冷启动慢一整段）；
-// v1.0.185–188 交出"起播到现在"，壳却拿第一帧当基准反推（冷启动落地回退 66ms）。
-+ (nullable LCOSLaunchCurtain *)takeLaunchCurtainWithElapsed:(nullable CFTimeInterval *)outElapsed {
-    LCOSLaunchCurtainDriver *driver = [LCOSLaunchCurtainDriver sharedDriver];
-    LCOSLaunchCurtain *curtain = driver.curtain;
-    if (!curtain) {
-        if (outElapsed) *outElapsed = 0;
-        return nil;
++ (void)startHotLaunchAnimationForTask:(UIView *)task
+                            fromCenter:(CGPoint)fromCenter
+                             fromScale:(CGFloat)fromScale
+                              toCenter:(CGPoint)toCenter {
+    if (LCOSLaunchVisualsDisabled || !task) return;
+    LCOSLaunchTimelineState *timeline = [LCOSLaunchTimelineState sharedState];
+    CFTimeInterval now = CACurrentMediaTime();
+    // 点击回调一定先到；万一没有 anchor（例如原生入口/兜底），就现场起一条。
+    if (!timeline.active || timeline.cold || timeline.beginTime <= 0 || now - timeline.tapTime > 0.8) {
+        [timeline beginTap];
+        timeline.cold = NO;
     }
-    BOOL started = driver.startedAt > 0;
-    CFTimeInterval sinceStart = started ? MAX(0.0, CACurrentMediaTime() - driver.startedAt) : 0;
-    // 时间轴时间 = 起播到现在 − FirstFrameDelay：卡的关键帧也要等这 0.05 秒才动，
-    // 中间那一段它一直顶着第 0 帧（图标大小、alpha 0）。
-    CFTimeInterval elapsed = MAX(0.0, sinceStart - LCOSLaunchTimelineFirstFrameDelay);
-    // 卡从此刻起归壳：驱动器只留着起播时间，不再有第二个人碰它。
-    curtain.alpha = 1.0;
-    [driver stop];
-    if (outElapsed) *outElapsed = elapsed;
-    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launch: curtain adopted started=%d elapsed=%.0fms sinceStart=%.0fms anchor=%.3f t=%.3f",
-        started ? 1 : 0, elapsed * 1000.0, sinceStart * 1000.0, curtain.animationBeginTime,
-        CACurrentMediaTime()]];
-    return curtain;
+    timeline.task = task;
+    timeline.landed = NO;
+    timeline.continued = NO;
+    timeline.fromCenter = fromCenter;
+    timeline.fromScale = fromScale;
+    timeline.toCenter = toCenter;
+    [timeline startHotAnimation];
+}
+
++ (void)setLandingObserver:(nullable id<LCOSLaunchLandingObserver>)observer {
+    LCOSLaunchTimelineState *timeline = [LCOSLaunchTimelineState sharedState];
+    timeline.observer = observer;
+    // 主线程被 [appModel launch] 或建窗占住时，冷卡动画可能先于 presentTask 走完：
+    // 落地已经发生但当时没有接收者，这里补一次通知，避免壳永远等不到落地。
+    if (observer && timeline.active && timeline.landed) {
+        [observer launchAnimationDidLand:YES
+                              finalScale:1.0
+                             finalCenter:timeline.toCenter
+                              finalAlpha:1.0];
+    }
 }
 
 + (void)cancelLaunchCurtain {
-    LCOSLaunchCurtainDriver *driver = [LCOSLaunchCurtainDriver sharedDriver];
-    LCOSLaunchCurtain *curtain = driver.curtain;
-    [driver stop];
+    [self cancelKickoffSceneRetry];
+    LCOSLaunchTimelineState *timeline = [LCOSLaunchTimelineState sharedState];
+    LCOSLaunchCurtain *curtain = timeline.curtain;
+    UIView *task = timeline.task;
+    if (task && timeline.currentGroup) {
+        [task.layer removeAnimationForKey:LCOSLaunchTaskAnimationKey];
+    }
     if (curtain) {
         [LCOSLaunchCoverWindow destroyCoverIfContainingCurtain:curtain];
         [curtain removeFromSuperview];
     }
+    [timeline reset];
+    timeline.observer = nil;
     // 这一次启动的桌面页收缩到此作废：下一次点击重新发一次。
     LCOSDesktopHandoffStarted = NO;
 }
+
+#pragma mark 上一轮会话的崩溃审计
+
++ (void)auditPreviousLaunch {
+    NSString *path = LCOSLaunchStepPath();
+    if (!path.length) return;
+    NSString *text = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:NULL];
+    if (!text.length) return;
+    NSArray<NSString *> *parts = [text componentsSeparatedByCharactersInSet:
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSInteger step = parts.count > 0 ? parts.firstObject.integerValue : 0;
+    [[NSFileManager defaultManager] removeItemAtPath:path error:NULL];
+    if (step <= 0) return;
+    LCOSLaunchVisualsDisabled = YES;
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Launch: previous session died in launch visuals at step=%ld; "
+        @"placeholder curtain disabled for this session (app still opens)", (long)step]];
+}
+
+#pragma mark 预热
 
 + (void)prewarmLaunchCoverWithLauncher:(LCOSLauncherView *)launcher {
     if (!launcher || !launcher.isViewLoaded) return;

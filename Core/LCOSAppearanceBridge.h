@@ -9,22 +9,15 @@ NS_ASSUME_NONNULL_BEGIN
 FOUNDATION_EXPORT NSString *LCOSAppearanceFirstFramePath(void);
 
 /// 客进程：应用变成活跃后挂一条显示链接，等"应用自己的根视图已经建出来、
-/// 且至少 3 帧 / 0.12 秒过去"之后，才把时刻写进共享文件——第 2 帧时窗口里
-/// 通常还是白屏或启动图，宿主照着起播就是闪白。只对虚拟窗口里的客应用调用
-/// （宿主侧不要调用）。每次应用活跃都会重新上报一次。
+/// 且至少 10 帧 / 0.22 秒过去"之后，才把时刻写进共享文件（0.60 秒未凑够帧数
+/// 也按现有帧上报，1.5 秒兜底）——第 2 帧时窗口里通常还是白屏或启动图，宿主
+/// 照着起播就是闪白。只对虚拟窗口里的客应用调用（宿主侧不要调用）。每次应用
+/// 活跃都会重新上报一次；写完首帧行即撤显示链接，不再追写 settled 第二行。
 FOUNDATION_EXPORT void LCOSGuestInstallFirstFrameReporter(void);
 
-/// 宿主：读客进程写下的首帧时刻（CACurrentMediaTime 同一个系统时钟）。
-/// 读不到、或文件里的时刻比现在早太多，返回 0。50ms 内复用上次结果。
-FOUNDATION_EXPORT CFTimeInterval LCOSHostAppearanceFirstFrameStamp(void);
-/// 不走 50ms 缓存、每次直读文件：等首帧那一刻用它，最多省 50ms。
+/// 宿主：每次直读客进程写下的首帧时刻（CACurrentMediaTime 同一个系统时钟）。
+/// 读不到、或文件里的时刻晚于当前时刻 +1 秒，返回 0；是否属于本次启动由调用方判定。
 FOUNDATION_EXPORT CFTimeInterval LCOSHostAppearanceFirstFrameStampFresh(void);
-
-/// 宿主：客进程在首帧之后又继续画了 6–8 帧 / 约 0.08–0.10 秒、且 key window
-/// 与根视图子视图数量稳定后写下的第二行内容 settled 戳（CACurrentMediaTime 同一时钟）。
-/// v1.0.194 起只作观察判据，不再挡揭卡（揭卡只看首帧行 + 安全区 + 任务几何）。
-/// 读不到（旧格式只有首帧一行）或时刻异常返回 0。
-FOUNDATION_EXPORT CFTimeInterval LCOSHostAppearanceContentSettledStampFresh(void);
 
 /// 宿主：首帧戳里同时写下的客进程安全区。返回 {-1,-1,-1,-1} 表示这次没写（旧格式）。
 /// 用途：客进程第一帧常常是在错的安全区上排出来的（日志里 {31,0,3} / {0,0,34}，

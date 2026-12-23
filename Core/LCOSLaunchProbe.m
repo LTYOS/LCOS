@@ -2,11 +2,12 @@
 //  LCOSLaunchProbe.m
 //  LCOS
 //
-//  启动事务探针 + 主线程停顿看门狗（v1.0.196）。
+//  启动事务探针 + 主线程停顿看门狗（v1.0.196，v1.0.198 双口径）。
 //
-//  为什么不用 `old frame detected reason=window-jump` 抓"屏面旧帧"：那个判据只看窗口
-//  hidden/alpha 签名，旧桌面帧整层重放时签名根本没变。这里改为按帧采样导航条
-//  presentationLayer 的时间序列（见 LCOSShellController 的 screen replay 判据）。
+//  判据分工：壳层出场探针的 `display link gap >40ms` 只说明展示帧间隔，归探针行；
+//  本文件的 `main stall` 只在主队列 8ms 心跳与 display link 心跳同时断 >20ms 时成立；
+//  只有主队列心跳断、display link 还活着时记 `heartbeat starved (display link alive)`，
+//  不把渲染服务器正常、只是主队列定时器被饿死的情况误报成主线程停摆。
 //
 
 #import "LCOSLaunchProbe.h"
@@ -25,18 +26,21 @@ static uint64_t LCOSLaunchProbeNowNs(void) {
 
 @interface LCOSLaunchProbeSession : NSObject {
     _Atomic uint64_t _heartbeatNs;
+    _Atomic uint64_t _displayBeatNs;
     _Atomic int _active;
     uint64_t _stallStartNs;
-    uint64_t _stallHeartbeatNs;
     BOOL _stallOpen;
+    BOOL _starvedLogged;
 }
 @property (nonatomic, assign) CFTimeInterval startTime;
 @property (nonatomic, strong, nullable) dispatch_source_t mainTimer;
 @property (nonatomic, strong, nullable) dispatch_source_t watchdogTimer;
+@property (nonatomic, strong, nullable) CADisplayLink *displayLink;
 @property (nonatomic, strong) dispatch_queue_t watchdogQueue;
 @property (nonatomic, strong) NSString *source;
 - (void)start;
 - (void)stop;
+- (void)tickDisplayLink:(CADisplayLink *)link;
 @end
 
 @implementation LCOSLaunchProbeSession
@@ -46,15 +50,22 @@ static uint64_t LCOSLaunchProbeNowNs(void) {
     if (self) {
         _watchdogQueue = dispatch_queue_create("com.lcos.launchprobe.watchdog", DISPATCH_QUEUE_SERIAL);
         _stallStartNs = 0;
-        _stallHeartbeatNs = 0;
         _stallOpen = NO;
+        _starvedLogged = NO;
     }
     return self;
 }
 
 - (void)start {
     atomic_store_explicit(&_active, 1, memory_order_relaxed);
-    atomic_store_explicit(&_heartbeatNs, LCOSLaunchProbeNowNs(), memory_order_relaxed);
+    uint64_t now = LCOSLaunchProbeNowNs();
+    atomic_store_explicit(&_heartbeatNs, now, memory_order_relaxed);
+    atomic_store_explicit(&_displayBeatNs, now, memory_order_relaxed);
+    // 第二口径：主线程 runloop 的 display link。它和主队列定时器同断才说明主线程
+    // 真的停摆；只有定时器被饿死时 display link 仍会每帧推进，记 starvation 而非 stall。
+    CADisplayLink *link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tickDisplayLink:)];
+    [link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+    self.displayLink = link;
 
     dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
     if (!timer) return;
@@ -73,8 +84,8 @@ static uint64_t LCOSLaunchProbeNowNs(void) {
         LCOSLaunchProbeSession *session = weakSelf;
         if (!session || !atomic_load_explicit(&session->_active, memory_order_relaxed)) return;
         session->_stallStartNs = atomic_load_explicit(&session->_heartbeatNs, memory_order_relaxed);
-        session->_stallHeartbeatNs = session->_stallStartNs;
         session->_stallOpen = NO;
+        session->_starvedLogged = NO;
         dispatch_source_t watchdog = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, session.watchdogQueue);
         if (!watchdog) return;
         dispatch_source_set_timer(watchdog, dispatch_time(DISPATCH_TIME_NOW, (int64_t)kLCOSLaunchProbeWatchdogIntervalNs),
@@ -85,21 +96,36 @@ static uint64_t LCOSLaunchProbeNowNs(void) {
             if (!live || !atomic_load_explicit(&live->_active, memory_order_relaxed)) return;
             uint64_t now = LCOSLaunchProbeNowNs();
             uint64_t beat = atomic_load_explicit(&live->_heartbeatNs, memory_order_relaxed);
+            uint64_t displayBeat = atomic_load_explicit(&live->_displayBeatNs, memory_order_relaxed);
+            uint64_t mainAge = now > beat ? now - beat : 0;
+            uint64_t displayAge = now > displayBeat ? now - displayBeat : 0;
+            BOOL mainStarved = mainAge > kLCOSLaunchProbeStallThresholdNs;
+            BOOL displayStarved = displayAge > kLCOSLaunchProbeStallThresholdNs;
             if (!live->_stallOpen) {
-                if (now > beat && now - beat > kLCOSLaunchProbeStallThresholdNs) {
+                if (mainStarved && displayStarved) {
                     live->_stallOpen = YES;
                     live->_stallStartNs = beat;
-                    live->_stallHeartbeatNs = beat;
+                    live->_starvedLogged = NO;
                     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                        @"LCOS LaunchTx: main stall begin t=%.3f start=%.3f age=%.1fms",
+                        @"LCOS LaunchTx: main stall begin t=%.3f start=%.3f age=%.1fms displayAge=%.1fms",
                         (double)now / NSEC_PER_SEC, (double)beat / NSEC_PER_SEC,
-                        (double)(now - beat) / NSEC_PER_MSEC]];
+                        (double)mainAge / NSEC_PER_MSEC, (double)displayAge / NSEC_PER_MSEC]];
+                } else if (mainStarved && !displayStarved) {
+                    if (!live->_starvedLogged) {
+                        live->_starvedLogged = YES;
+                        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                            @"LCOS LaunchTx: heartbeat starved (display link alive) t=%.3f age=%.1fms displayAge=%.1fms",
+                            (double)now / NSEC_PER_SEC, (double)mainAge / NSEC_PER_MSEC,
+                            (double)displayAge / NSEC_PER_MSEC]];
+                    }
+                } else if (!mainStarved) {
+                    live->_starvedLogged = NO;
                 }
-            } else if (beat != live->_stallHeartbeatNs) {
+            } else if (!mainStarved && !displayStarved) {
                 uint64_t end = beat;
                 uint64_t duration = end > live->_stallStartNs ? end - live->_stallStartNs : 0;
                 live->_stallOpen = NO;
-                live->_stallHeartbeatNs = beat;
+                live->_starvedLogged = NO;
                 [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
                     @"LCOS LaunchTx: main stall end t=%.3f start=%.3f dur=%.1fms",
                     (double)now / NSEC_PER_SEC, (double)live->_stallStartNs / NSEC_PER_SEC,
@@ -111,7 +137,14 @@ static uint64_t LCOSLaunchProbeNowNs(void) {
     });
 }
 
+- (void)tickDisplayLink:(CADisplayLink *)link {
+    if (!atomic_load_explicit(&_active, memory_order_relaxed)) return;
+    atomic_store_explicit(&_displayBeatNs, LCOSLaunchProbeNowNs(), memory_order_relaxed);
+}
+
 - (void)stopMainTimer {
+    [self.displayLink invalidate];
+    self.displayLink = nil;
     dispatch_source_t timer = self.mainTimer;
     self.mainTimer = nil;
     if (!timer) return;

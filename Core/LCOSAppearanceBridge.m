@@ -32,9 +32,8 @@ static UIWindow *LCOSGuestSceneKeyWindow(void) {
 // （drawViewHierarchy / snapshotViewAfterScreenUpdates 只会得到黑图），
 // 也无法从宿主侧知道它第一帧什么时候上屏。可验证的信号只有一个：客进程自己知道。
 // 客进程在应用变为活跃后挂一条显示链接，满足帧数/时长/根视图门禁后把首帧时刻写进
-// App Group 的共享文件，继续观察到根视图稳定后再追加一行内容 settled 戳（v1.0.194 起
-// 第二行只作观察，宿主揭卡只看首帧行）；宿主揭卡前轮询这个文件，首帧行到了才揭，
-// 从而不会把一张白色空窗口放大给用户看。
+// App Group 的共享文件，写完即撤显示链接（单行，不再追写 settled 第二行）；宿主揭卡前
+// 轮询这个文件，首帧行到了才揭，从而不会把一张白色空窗口放大给用户看。
 //
 // 为什么不用 Darwin 通知：这里只需要短轮询，读这个共享文件比跨进程回调更简单，
 // 也不用关心通知丢失或重复投递。
@@ -45,6 +44,8 @@ NSString *LCOSAppearanceFirstFramePath(void) {
 
 /// 几何漂移探针的代次：一次出场只允许一条探针，新的一次武装作废上一次的采样。
 static NSInteger LCOSGeometryProbeGeneration = 0;
+/// 客进程 tweak 装载时刻：上一轮启动留下的圆角文件戳早于它，不能拿来武装本次探针。
+static CFTimeInterval LCOSGuestProcessStartedAt = 0;
 
 #pragma mark - 客进程：首帧上报
 
@@ -52,12 +53,6 @@ static NSInteger LCOSGeometryProbeGeneration = 0;
 @property (nonatomic, strong) CADisplayLink *link;
 @property (nonatomic, assign) NSInteger frames;
 @property (nonatomic, assign) CFTimeInterval armedAt;
-@property (nonatomic, assign) BOOL reported;
-@property (nonatomic, assign) CFTimeInterval settleStartedAt;
-@property (nonatomic, assign) NSInteger settleFrames;
-@property (nonatomic, assign) NSInteger stableFrames;
-@property (nonatomic, weak) UIWindow *lastKeyWindow;
-@property (nonatomic, assign) NSUInteger lastRootSubviewCount;
 - (BOOL)rootViewIsReady;
 @end
 
@@ -70,24 +65,14 @@ static NSInteger LCOSGeometryProbeGeneration = 0;
         [self.link invalidate];
         self.link = nil;
     }
-    self.reported = NO;
     self.frames = 0;
     self.armedAt = CACurrentMediaTime();
-    self.settleStartedAt = 0;
-    self.settleFrames = 0;
-    self.stableFrames = 0;
-    self.lastKeyWindow = nil;
-    self.lastRootSubviewCount = 0;
     CADisplayLink *link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
     [link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
     self.link = link;
 }
 
 - (void)tick:(CADisplayLink *)link {
-    if (self.reported) {
-        [self tickSettle];
-        return;
-    }
     self.frames += 1;
     // 第 2 帧只代表"第一帧提交了"：冷启动的 UIKit / Flutter 应用那时还是白屏或
     // launch screen，宿主照着这个戳起播就是整屏闪白。要求至少 2 帧、活跃后 0.18 秒，
@@ -153,61 +138,7 @@ static NSInteger LCOSGeometryProbeGeneration = 0;
         self.link = nil;
         return;
     }
-    // 首帧报完不撤显示链接：再画 6–8 帧（≥0.08s），等 key window / 根视图子视图
-    // 数量稳定后写下第二行"内容 settled"戳。v1.0.194 起只作观察，宿主揭卡不再等它。
-    self.reported = YES;
-    self.settleStartedAt = CACurrentMediaTime();
-    self.settleFrames = 0;
-    self.stableFrames = 0;
-    self.lastKeyWindow = key;
-    self.lastRootSubviewCount = rootView ? rootView.subviews.count : 0;
-}
-
-- (void)tickSettle {
-    self.settleFrames += 1;
-    CFTimeInterval now = CACurrentMediaTime();
-    UIWindow *key = LCOSGuestSceneKeyWindow();
-    UIViewController *root = key.rootViewController;
-    UIView *rootView = (root && root.isViewLoaded) ? root.view : nil;
-    NSUInteger subviewCount = rootView ? rootView.subviews.count : 0;
-    BOOL stable = (key != nil && key == self.lastKeyWindow && subviewCount == self.lastRootSubviewCount);
-    if (stable) {
-        self.stableFrames += 1;
-    } else {
-        self.stableFrames = 0;
-        self.lastKeyWindow = key;
-        self.lastRootSubviewCount = subviewCount;
-    }
-    CFTimeInterval elapsed = now - self.settleStartedAt;
-    if (elapsed >= 2.5) {
-        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"LCOS Appearance: guest content settle timeout frames=%ld stable=%ld rootSubviews=%lu elapsed=%.3fs",
-            (long)self.settleFrames, (long)self.stableFrames,
-            (unsigned long)subviewCount, elapsed]];
-        [self.link invalidate];
-        self.link = nil;
-        return;
-    }
-    if (self.settleFrames < 6 || elapsed < 0.08 || self.stableFrames < 4) return;
-    NSString *path = LCOSAppearanceFirstFramePath();
-    NSString *existing = path.length
-        ? [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:NULL]
-        : nil;
-    if (!existing.length) {
-        [self.link invalidate];
-        self.link = nil;
-        return;
-    }
-    if (![existing hasSuffix:@"\n"]) existing = [existing stringByAppendingString:@"\n"];
-    NSString *settledLine = [NSString stringWithFormat:@"%.6f %lu\n", now, (unsigned long)subviewCount];
-    NSString *text = [existing stringByAppendingString:settledLine];
-    NSError *error = nil;
-    BOOL written = [text writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&error];
-    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Appearance: guest content settled %@ frames=%ld stable=%ld rootSubviews=%lu elapsed=%.3fs t=%.3f",
-        written ? @"reported" : @"write failed",
-        (long)self.settleFrames, (long)self.stableFrames,
-        (unsigned long)subviewCount, elapsed, now]];
+    // 首帧报完即撤显示链接：只写这一行，不再观察第二行内容 settled。
     [self.link invalidate];
     self.link = nil;
 }
@@ -245,21 +176,6 @@ CFTimeInterval LCOSHostAppearanceFirstFrameStampFresh(void) {
     return stamp;
 }
 
-CFTimeInterval LCOSHostAppearanceContentSettledStampFresh(void) {
-    NSString *path = LCOSAppearanceFirstFramePath();
-    if (!path.length) return 0;
-    NSString *text = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:NULL];
-    if (!text.length) return 0;
-    NSArray<NSString *> *lines = [text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet];
-    if (lines.count < 2) return 0;
-    NSString *settledLine = lines[1];
-    if (!settledLine.length) return 0;
-    CFTimeInterval stamp = settledLine.doubleValue;
-    CFTimeInterval now = CACurrentMediaTime();
-    if (stamp <= 0 || stamp > now + 1.0) return 0;
-    return stamp;
-}
-
 UIEdgeInsets LCOSHostAppearanceFirstFrameInsets(void) {
     NSString *path = LCOSAppearanceFirstFramePath();
     if (!path.length) return UIEdgeInsetsMake(-1, -1, -1, -1);
@@ -274,24 +190,6 @@ UIEdgeInsets LCOSHostAppearanceFirstFrameInsets(void) {
     if (values.count < 5) return UIEdgeInsetsMake(-1, -1, -1, -1);
     return UIEdgeInsetsMake(values[1].doubleValue, values[2].doubleValue,
                             values[3].doubleValue, values[4].doubleValue);
-}
-
-CFTimeInterval LCOSHostAppearanceFirstFrameStamp(void) {
-    static CFTimeInterval cachedStamp = 0;
-    static CFTimeInterval cachedAt = 0;
-    CFTimeInterval now = CACurrentMediaTime();
-    if (cachedAt > 0 && now - cachedAt < 0.05) return cachedStamp;
-    cachedAt = now;
-    cachedStamp = 0;
-    NSString *path = LCOSAppearanceFirstFramePath();
-    if (!path.length) return 0;
-    NSString *text = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:NULL];
-    if (!text.length) return 0;
-    CFTimeInterval stamp = text.doubleValue;
-    // 没写成功、或被别的进程写坏：当作没有。
-    if (stamp <= 0 || stamp > now + 1.0) return 0;
-    cachedStamp = stamp;
-    return stamp;
 }
 
 #pragma mark - 圆角通道（宿主 → 客进程）
@@ -338,6 +236,7 @@ void LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable guestIden
 @interface LCOSGuestCornerApplier : NSObject
 @property (nonatomic, assign) CGFloat targetRadius;
 @property (nonatomic, assign) BOOL hasTargetRadius;
+@property (nonatomic, assign) CFTimeInterval cornerStamp;
 + (instancetype)sharedApplier;
 - (void)applyFromDisk;
 - (void)applyRadius:(CGFloat)radius;
@@ -440,38 +339,61 @@ void LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable guestIden
 // v1.0.171 起宿主侧几何是锁死的，这条判据一旦出现就说明有别的路径在改客进程——
 // 也就是真机"画面重新排一下"的直接证据。
 - (void)armGeometryProbe {
+    // 圆角戳必须来自本进程启动之后（新一次宿主通知）；否则只是读到上一轮留下的文件，
+    // 拿旧首帧戳当基准会在正常安全区重排时误报 drift。
+    if (self.cornerStamp <= 0 || self.cornerStamp < LCOSGuestProcessStartedAt - 0.25) return;
     UIWindow *key = LCOSGuestSceneKeyWindow();
     if (!key) key = [self appWindows].firstObject;
     if (!key) return;
-    // 一次出场只允许一条探针：宿主每条圆角通知都会重挂一次，以前两条探针各报一遍，
-    // 日志里就是同一条 drift 在同一秒出现两次。新的一次武装会作废上一次的采样。
+    // 一次出场只允许一条探针：宿主每条圆角通知都会重挂一次，两条探针各报一遍就是
+    // 同一条 drift 重复。新的一次武装作废上一次的等待与采样。
     LCOSGeometryProbeGeneration += 1;
     NSInteger generation = LCOSGeometryProbeGeneration;
-    // 基准必须跟着上次报过的值走：以前五个采样点都比"初始值"，一次真变化会被
-    // 后面四个采样点重复报，日志里就是每次出场 4–8 条同一条 drift。
-    __block CGRect lastBounds = key.bounds;
-    __block UIEdgeInsets lastInsets = key.safeAreaInsets;
+    CFTimeInterval cornerStamp = self.cornerStamp;
+    // 基准必须取在客进程首帧戳写入之后：首帧前安全区还停在 {31,0,3}，随后按全屏
+    // 重排到 {62,0,34}，若从这里就取基准，0.05s 那次采样会把正常重排报成 drift。
+    // 先等新的首帧戳（晚于本次圆角写入）出现，再取基准并跑 5 个采样点。
     __weak typeof(self) weakSelf = self;
-    for (NSNumber *delay in @[@0.05, @0.20, @0.40, @0.80, @1.50]) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            if (generation != LCOSGeometryProbeGeneration) return;
-            LCOSGuestCornerApplier *strongSelf = weakSelf;
-            if (!strongSelf) return;
-            UIWindow *later = LCOSGuestSceneKeyWindow();
-            if (!later) later = [strongSelf appWindows].firstObject;
-            if (!later) return;
-            if (CGSizeEqualToSize(later.bounds.size, lastBounds.size) &&
-                UIEdgeInsetsEqualToEdgeInsets(later.safeAreaInsets, lastInsets)) return;
-            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                @"LCOS Appearance: guest geometry drift at %.2fs bounds=%@ insets=%@ (was %@ %@) t=%.3f",
-                delay.doubleValue, NSStringFromCGRect(later.bounds),
-                NSStringFromUIEdgeInsets(later.safeAreaInsets),
-                NSStringFromCGRect(lastBounds), NSStringFromUIEdgeInsets(lastInsets),
-                CACurrentMediaTime()]];
-            lastBounds = later.bounds;
-            lastInsets = later.safeAreaInsets;
-        });
-    }
+    __block void (^poll)(NSUInteger) = nil;
+    poll = ^(NSUInteger attempts) {
+        if (generation != LCOSGeometryProbeGeneration) return;
+        LCOSGuestCornerApplier *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        CFTimeInterval firstFrame = LCOSHostAppearanceFirstFrameStampFresh();
+        BOOL ready = firstFrame > 0 && (cornerStamp <= 0 || firstFrame > cornerStamp);
+        if (!ready) {
+            if (attempts >= 180) return; // 3 秒仍没有新首帧戳：不挂探针，免得基准落在旧安全区上
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.016 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{ poll(attempts + 1); });
+            return;
+        }
+        UIWindow *current = LCOSGuestSceneKeyWindow();
+        if (!current) current = [strongSelf appWindows].firstObject;
+        if (!current) return;
+        __block CGRect lastBounds = current.bounds;
+        __block UIEdgeInsets lastInsets = current.safeAreaInsets;
+        for (NSNumber *delay in @[@0.05, @0.20, @0.40, @0.80, @1.50]) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                if (generation != LCOSGeometryProbeGeneration) return;
+                LCOSGuestCornerApplier *innerSelf = weakSelf;
+                if (!innerSelf) return;
+                UIWindow *later = LCOSGuestSceneKeyWindow();
+                if (!later) later = [innerSelf appWindows].firstObject;
+                if (!later) return;
+                if (CGSizeEqualToSize(later.bounds.size, lastBounds.size) &&
+                    UIEdgeInsetsEqualToEdgeInsets(later.safeAreaInsets, lastInsets)) return;
+                [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                    @"LCOS Appearance: guest geometry drift at %.2fs bounds=%@ insets=%@ (was %@ %@) t=%.3f",
+                    delay.doubleValue, NSStringFromCGRect(later.bounds),
+                    NSStringFromUIEdgeInsets(later.safeAreaInsets),
+                    NSStringFromCGRect(lastBounds), NSStringFromUIEdgeInsets(lastInsets),
+                    CACurrentMediaTime()]];
+                lastBounds = later.bounds;
+                lastInsets = later.safeAreaInsets;
+            });
+        }
+    };
+    poll(0);
 }
 
 - (void)applyFromDisk {
@@ -510,6 +432,7 @@ void LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable guestIden
     // 一次出场 6–7 条，纯噪音（v1.0.173 的删除清单写了、代码里漏删）。
     if (!match) return;
     // 先落圆角再挂探针：通知到达当拍就把窗口圆角设好，探针负责记之后有没有几何漂移。
+    self.cornerStamp = stamp;
     [self applyRadius:radius];
     [self armGeometryProbe];
 }
@@ -564,6 +487,7 @@ static void LCOSGuestHookWindowMethod(Class cls, NSString *selectorName, IMP rep
 void LCOSGuestInstallCornerRadiusObserver(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
+        LCOSGuestProcessStartedAt = CACurrentMediaTime();
         // 窗口出现/上屏的第一时间就应用半径，不再依赖通知或 didBecomeActive 的时机。
         Class windowClass = [UIWindow class];
         LCOSGuestHookWindowMethod(windowClass, @"didMoveToWindow",

@@ -686,7 +686,7 @@ static void LCOSDockViewDidMoveToSuperview(id self, SEL _cmd) {
         // 只藏起来。以前这里还写了 transform 0.92 / cornerRadius 26 / masksToBounds=YES，
         // 而出场动画结束时没人撤这一组（只有 shell 拿不到客进程标识时才清遮罩），
         // 真机日志里每条收尾都是 mask=1——落地那一刻渲染服务器还在做离屏遮罩合成。
-        // 起播态由 shell 的 -poseAppearanceForTask: 一次性摆好，这里不要再写几何。
+        // 起播态由 shell 的出场状态机一次性摆好，这里不要再写几何。
         view.alpha = 0;
         __weak UIView *weakView = view;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
