@@ -421,13 +421,4 @@ static void LCOSPresenterReady(id self, SEL _cmd) {
     }
 }
 
-
-
-
-
-
-
-
-
-
 @end
