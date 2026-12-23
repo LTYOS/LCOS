@@ -191,7 +191,8 @@ static NSUInteger LCOSEdgeCompositeGeneration = 0;
     // 没有前台激活场景时保留边缘窗口现有场景，避免把在屏窗口搬到后台 scene。
     LCOSEdgeWindow *current = objc_getAssociatedObject(self, @selector(edgeWindow));
     if (current.windowScene) return current.windowScene;
-    for (UIWindow *window in windows) {
+    for (NSUInteger i = 0; i < 3; i++) {
+        UIWindow *window = windows[i];
         if (window.windowScene) return window.windowScene;
     }
     if (taskScene) return taskScene;
