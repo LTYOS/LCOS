@@ -94,24 +94,28 @@ static const CGFloat kLCOSDesktopBlurRadius = 26.0;
         [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"LCOSLauncherVisible"];
         [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"LCOSLaunchFromDesktop"];
         // 顺序固定为三道，全在同一次点击里：
-        //   ① 建卡（alpha=0，卡底藏起来、图标的按压暗度接过来）
-        //   ② 起播：卡上屏 + CA 关键帧 + 桌面页收缩/失焦（同一条 0.24 秒时间轴）
+        //   ① 冷启动：建卡摆到图标位，热启动：不建卡，只记时间轴 anchor（begin = 点击 + 0.05s）
+        //   ② 起播：冷卡上屏 + 唯一一组 CA 动画 + 桌面页收缩/失焦；热启动只发桌面页收缩/失焦
         //   ③ 发启动请求
         // ② 必须在 ③ 之前：热启动的 presentTask 是同步跑完的（点击 → 启动请求 → 宿主
-        // 回调都在同一个 runloop），等 launch 返回时壳已经把卡接走，起播就只能由壳
-        // 从 0 重播——v1.0.178 冷启动那下"变形图标直接闪现"就是它。
+        // 回调都在同一个 runloop），晚一点热启动的时间轴就没有同一格 anchor 了。
         // ③ 不允许被任何动画押后：v1.0.176 把 launch 放进 70ms 的块里，等于"动画路径
         // 一坏，应用就打不开"，真机上每次从桌面打开应用都把宿主带走。
-        // 按压反馈不再靠"押后起播"实现：v1.0.183 起卡里没有图标，按下去变暗的
-        // 就是桌面上这颗图标本人（UI/LCOSAppIconView），卡从透明底开始淡入。
         BOOL running = appModel.containerFolderName.length > 0 &&
             [[LCOSTaskRegistry shared] hasRunningTaskWithUUID:appModel.containerFolderName];
         if (launcher && launcher.view.window && appModel.containerFolderName.length > 0) {
             CGRect tapIcon = [launcher.grid iconFrameForAppModel:appModel inView:launcher.view.window];
-            [LCOSLaunchCoordinator prepareLaunchCurtainForModel:appModel
-                                                      iconFrame:tapIcon
-                                                     opaqueBase:!running];
-            [LCOSLaunchCoordinator kickoffLaunchVisuals];
+            if (running) {
+                [LCOSLaunchCoordinator noteLaunchTapForModel:appModel
+                                                   iconFrame:tapIcon
+                                                  opaqueBase:NO];
+                [LCOSLaunchCoordinator beginDesktopHandoffVisuals];
+            } else {
+                [LCOSLaunchCoordinator prepareLaunchCurtainForModel:appModel
+                                                          iconFrame:tapIcon
+                                                         opaqueBase:YES];
+                [LCOSLaunchCoordinator kickoffLaunchVisuals];
+            }
         }
         [appModel launch];
     };
