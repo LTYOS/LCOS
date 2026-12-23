@@ -8,6 +8,14 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+/// 起播动画组的 CAAnimationDelegate 落地回调（v1.0.198：落地只由这一个回调触发）。
+@protocol LCOSLaunchLandingObserver <NSObject>
+- (void)launchAnimationDidLand:(BOOL)finished
+                    finalScale:(CGFloat)scale
+                   finalCenter:(CGPoint)center
+                    finalAlpha:(CGFloat)alpha;
+@end
+
 @interface LCOSLaunchCoordinator : NSObject
 + (void)launchApp:(LCOSAppModel *)app;
 + (void)completeLaunchIfTaskReady:(UIView *)task;
@@ -21,29 +29,35 @@ NS_ASSUME_NONNULL_BEGIN
 /// 冷启动要等客进程起来，这段时间必须可量：点→dispatch→宿主回调→首帧→起播。
 + (double)millisecondsSinceLaunchRequest;
 
-/// 点击那一刻就把占位卡建好、摆到图标位，但**先不显示**（屏幕上还是桌面自己的图标）。
+/// 冷启动点击那一刻就把占位卡建好、摆到图标位，但**先不显示**（屏幕上还是桌面自己的图标）。
 /// 几何固定：客进程窗口比例 440×956、圆角恒为 62，从图标中心、宽 = 图标宽等比放大到
-/// 全屏；卡内只有一层底（v1.0.183 起不放图标），冷启动是纯黑底 + 启动图。
-/// 冷启动 opaqueBase=YES（黑卡，有启动图就换成启动图），热启动 opaqueBase=NO
-///（透明底，底下是活画面）。
-/// 宿主窗口建好后由 shell 用 -takeLaunchCurtainWithElapsed: 接管（只接时间）。
+/// 全屏；卡内只有一层底（v1.0.183 起不放图标），纯黑底 + 启动图。
+/// 卡上只挂一组 CAAnimationGroup，模型直接终点；落地只由组回调触发。
 + (void)prepareLaunchCurtainForModel:(LCOSAppModel *)model
                           iconFrame:(CGRect)iconFrame
                          opaqueBase:(BOOL)opaqueBase;
-/// 点击这一刻起播：卡上屏 + CA 关键帧 + 卡底淡入 + 桌面页收缩/整页失焦（同一条时间轴）。
+/// 热启动点击：不再建透明卡，只记这次点击的时间轴 anchor（beginTime = 点击 + 0.05s）。
+/// 等 shell 的 presentTask 把 task 挂出来后，用同一组 CA 动画把 task 从图标位送到全屏。
++ (void)noteLaunchTapForModel:(LCOSAppModel *)model
+                    iconFrame:(CGRect)iconFrame
+                   opaqueBase:(BOOL)opaqueBase;
+/// 点击这一刻起播：卡上屏 + 唯一一组 CA 动画 + 桌面页收缩/整页失焦（同一条时间轴）。
 /// 只有"看得见的部分"在这里——启动请求在点击那一刻就发出去了，这一段失败最多没有动画。
 + (BOOL)kickoffLaunchVisuals;
-/// 桌面页收缩（1.0 → 0.93）+ 整页失焦，一次启动只发一次：起播与接管谁先到谁发。
-/// 正常路径由 -kickoffLaunchVisuals 在点击那一帧发出；没建出卡（例如第一次
-/// 启动、还没有容器 UUID）时由 shell 在起播前补发。
+/// 这一轮冷启动的卡（没有或已撤时 nil）；shell 用它识别"这次是冷启动有卡"。
++ (nullable LCOSLaunchCurtain *)currentLaunchCurtain;
+/// 桌面页收缩（1.0 → 0.93）+ 整页失焦，一次启动只发一次。
 + (void)beginDesktopHandoffVisuals;
-/// 接管：返回卡 + 从点击起播到现在的时间轴时间（已扣 FirstFrameDelay）。
-/// 只交时间，**不撤关键帧、不写几何**：卡还在 CA 上按同一条轴走着，撤销与第一次写
-/// 模型由 shell 在第一帧里用 -[LCOSLaunchCurtain handOverFromAnimationWithScale:center:]
-/// 原子完成；绝对锚由 shell 读卡自己的 animationBeginTime。
-/// 没有卡时返回 nil、时间 0。
-+ (nullable LCOSLaunchCurtain *)takeLaunchCurtainWithElapsed:(nullable CFTimeInterval *)outElapsed;
-/// 立刻撤掉（启动失败、被新一次启动顶掉、超时）。
+/// 热启动：给 task.layer 挂与冷卡同一组 CA 动画（scale + position + opacity），
+/// 模型恒全屏 identity / alpha 1；动画期间不改模型、不撤动画。
+/// 没有本轮点击 anchor 时现起一条（now + FirstFrameDelay）。
++ (void)startHotLaunchAnimationForTask:(UIView *)task
+                            fromCenter:(CGPoint)fromCenter
+                             fromScale:(CGFloat)fromScale
+                              toCenter:(CGPoint)toCenter;
+/// 落地回调的接收者（shell 每次 presentTask 设置）；时间轴对象弱持有。
++ (void)setLandingObserver:(nullable id<LCOSLaunchLandingObserver>)observer;
+/// 立刻撤掉（启动失败、被新一次启动顶掉、超时、进后台）。
 + (void)cancelLaunchCurtain;
 
 /// 桌面空闲时预热冷启动覆盖层（拍快照前的空窗口）与各应用启动图缓存。
