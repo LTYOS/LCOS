@@ -65,7 +65,6 @@ typedef NS_ENUM(NSInteger, LCOSHostDockVisibility) {
 /// 已经钉过安全区的客进程场景（弱表）。覆盖只作用于这里登记过的 FBScene：
 /// 其它正在后台的客进程仍按宿主自己的窗口化规则写，不会被误钉成全屏安全区。
 @property (nonatomic, strong) NSHashTable *pinnedGuestScenes;
-@property (nonatomic, assign) CFTimeInterval lastGeometryCorrectionLog;
 /// v1.0.192 Dock 视图级抑制：不再反射 MultitaskDockManager 的 Swift hostingController
 /// ivar（实机上取不到，导致长期 nil 假成功）。改为在已连接场景窗口的直接子视图里
 /// 按几何/类名识别宿主 Dock（紧凑、贴左右边缘的 SwiftUI UIHostingView），缓存并
@@ -254,36 +253,80 @@ static id LCOSGuestCornerRadiusConfiguration(CGFloat radius) {
     return [[cls alloc] initWithTopLeft:radius bottomLeft:radius bottomRight:radius topRight:radius];
 }
 
+// 读回现有 settings 字段的辅助函数：缺 getter 时返回不会与目标值相等的哨兵，
+// 由调用方决定是否写 setter，避免把同一组值反复推给客进程。
+static CGRect LCOSGuestSettingsFrameValue(id settings) {
+    SEL getter = NSSelectorFromString(@"frame");
+    if (![settings respondsToSelector:getter]) return CGRectNull;
+    return ((CGRect (*)(id, SEL))objc_msgSend)(settings, getter);
+}
+
+static UIEdgeInsets LCOSGuestSettingsInsetsValue(id settings, NSString *getterName) {
+    SEL getter = NSSelectorFromString(getterName);
+    if (![settings respondsToSelector:getter]) {
+        return UIEdgeInsetsMake(CGFLOAT_MAX, CGFLOAT_MAX, CGFLOAT_MAX, CGFLOAT_MAX);
+    }
+    return ((UIEdgeInsets (*)(id, SEL))objc_msgSend)(settings, getter);
+}
+
+static BOOL LCOSGuestSettingsCornerMatches(id settings, CGFloat radius) {
+    SEL getter = NSSelectorFromString(@"cornerRadiusConfiguration");
+    if (![settings respondsToSelector:getter]) return NO;
+    id config = ((id (*)(id, SEL))objc_msgSend)(settings, getter);
+    if (!config) return NO;
+    SEL methods[4] = {
+        NSSelectorFromString(@"topLeft"), NSSelectorFromString(@"bottomLeft"),
+        NSSelectorFromString(@"bottomRight"), NSSelectorFromString(@"topRight")
+    };
+    for (NSUInteger i = 0; i < 4; i++) {
+        if (![config respondsToSelector:methods[i]]) return NO;
+        double value = ((double (*)(id, SEL))objc_msgSend)(config, methods[i]);
+        if (fabs(value - radius) > 0.01) return NO;
+    }
+    return YES;
+}
+
+static BOOL LCOSGuestSettingsStatusBarMatches(id settings) {
+    SEL getter = NSSelectorFromString(@"statusBarDisabled");
+    if (![settings respondsToSelector:getter]) return NO;
+    return ((BOOL (*)(id, SEL))objc_msgSend)(settings, getter) ? YES : NO;
+}
+
 // 四个入口写进客进程 scene settings 的最终值必须完全一致：frame 440×956、
-// insets {62,0,34,0}、圆角 62、状态栏关闭。所有字段逐个 respondsToSelector，
-// 任何一版 iOS 缺某个 setter 都只是少写一个字段，不会抛异常打断首拍。
-// 返回实际写进去的字段清单，跟着判据日志一起打印——"想写"和"真写进去"要分得开。
+// insets {62,0,34,0}、圆角 62、状态栏关闭。每个字段都先读回当前值，只有真的不同才写，
+// 返回实际写进去的字段清单——启动期间 FBScene 的 update 会被高频调用，
+// 值没变就既不写也不记日志，避免把同一次设置重复推给客进程。
 static NSString *LCOSApplyFinalGuestSettings(id settings, CGRect frame, UIEdgeInsets insets, CGFloat radius) {
     if (!settings) return @"none";
     NSMutableArray<NSString *> *applied = [NSMutableArray array];
     @try {
         SEL setFrame = NSSelectorFromString(@"setFrame:");
-        if ([settings respondsToSelector:setFrame]) {
+        if ([settings respondsToSelector:setFrame] &&
+            !CGRectEqualToRect(LCOSGuestSettingsFrameValue(settings), frame)) {
             ((void (*)(id, SEL, CGRect))objc_msgSend)(settings, setFrame, frame);
             [applied addObject:@"frame"];
         }
         SEL setPeriphery = NSSelectorFromString(@"setPeripheryInsets:");
-        if ([settings respondsToSelector:setPeriphery]) {
+        if ([settings respondsToSelector:setPeriphery] &&
+            !UIEdgeInsetsEqualToEdgeInsets(LCOSGuestSettingsInsetsValue(settings, @"peripheryInsets"), insets)) {
             ((void (*)(id, SEL, UIEdgeInsets))objc_msgSend)(settings, setPeriphery, insets);
             [applied addObject:@"periphery"];
         }
         SEL setSafeArea = NSSelectorFromString(@"setSafeAreaInsetsPortrait:");
-        if ([settings respondsToSelector:setSafeArea]) {
+        if ([settings respondsToSelector:setSafeArea] &&
+            !UIEdgeInsetsEqualToEdgeInsets(LCOSGuestSettingsInsetsValue(settings, @"safeAreaInsetsPortrait"), insets)) {
             ((void (*)(id, SEL, UIEdgeInsets))objc_msgSend)(settings, setSafeArea, insets);
             [applied addObject:@"safeAreaPortrait"];
         }
         SEL setEdge = NSSelectorFromString(@"setSafeAreaEdgeInsets:");
-        if ([settings respondsToSelector:setEdge]) {
+        if ([settings respondsToSelector:setEdge] &&
+            !UIEdgeInsetsEqualToEdgeInsets(LCOSGuestSettingsInsetsValue(settings, @"safeAreaEdgeInsets"), insets)) {
             ((void (*)(id, SEL, UIEdgeInsets))objc_msgSend)(settings, setEdge, insets);
             [applied addObject:@"safeAreaEdge"];
         }
         SEL setCorner = NSSelectorFromString(@"setCornerRadiusConfiguration:");
-        if ([settings respondsToSelector:setCorner]) {
+        if ([settings respondsToSelector:setCorner] &&
+            !LCOSGuestSettingsCornerMatches(settings, radius)) {
             id config = LCOSGuestCornerRadiusConfiguration(radius);
             if (config) {
                 ((void (*)(id, SEL, id))objc_msgSend)(settings, setCorner, config);
@@ -291,7 +334,8 @@ static NSString *LCOSApplyFinalGuestSettings(id settings, CGRect frame, UIEdgeIn
             }
         }
         SEL setStatusBar = NSSelectorFromString(@"setStatusBarDisabled:");
-        if ([settings respondsToSelector:setStatusBar]) {
+        if ([settings respondsToSelector:setStatusBar] &&
+            !LCOSGuestSettingsStatusBarMatches(settings)) {
             ((void (*)(id, SEL, BOOL))objc_msgSend)(settings, setStatusBar, YES);
             [applied addObject:@"statusBar"];
         }
@@ -303,14 +347,13 @@ static NSString *LCOSApplyFinalGuestSettings(id settings, CGRect frame, UIEdgeIn
 
 static void LCOSLogGuestSettingsBeat(NSString *source, CGRect frame, UIEdgeInsets insets,
                                      CGFloat radius, NSString *applied) {
+    // 只有字段真的被改写才记一条；启动期间每次 FBScene update 都打一条会把日志淹掉。
+    if (!applied.length || [applied isEqualToString:@"none"]) return;
     CFTimeInterval beatNow = CACurrentMediaTime();
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"LCOS Window: guest settings beat source=%@ frame=%@ insets=%@ radius=%.1f applied=%@ t=%.3f",
         source ?: @"-", NSStringFromCGRect(frame), NSStringFromUIEdgeInsets(insets),
         radius, applied ?: @"none", beatNow]];
-    // v1.0.196 启动事务探针：把每次客设置写入串进同一次启动时间轴（只在事务进行中记录）。
-    LCOSLaunchProbeBeat(@"guest-settings", [NSString stringWithFormat:
-        @"source=%@ frame=%@ applied=%@", source ?: @"-", NSStringFromCGRect(frame), applied ?: @"none"]);
 }
 
 static void LCOSDockViewDidMoveToSuperview(id self, SEL _cmd) {
@@ -1820,15 +1863,6 @@ static void LCOSAppSceneUpdateSettings(id self, SEL _cmd, id block) {
             LCOSLogGuestSettingsBeat(@"appscene-update", frame, insets, radius, applied);
         };
         if (orig_appSceneUpdateSettings) orig_appSceneUpdateSettings(self, _cmd, merged);
-        if (locked) {
-            CFTimeInterval now = CACurrentMediaTime();
-            if (now - coordinator.lastGeometryCorrectionLog > 2.0) {
-                coordinator.lastGeometryCorrectionLog = now;
-                [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                    @"LCOS Window: geometry merged into host scene update frame=%@ insets=%@ t=%.3f",
-                    NSStringFromCGRect(frame), NSStringFromUIEdgeInsets(insets), now]];
-            }
-        }
         return;
     }
     if (orig_appSceneUpdateSettings) orig_appSceneUpdateSettings(self, _cmd, block);
@@ -1872,16 +1906,8 @@ static void LCOSAppSceneUpdateSettings(id self, SEL _cmd, id block) {
     CGRect frame = frameValue.CGRectValue;
     UIEdgeInsets insets = insetsValue.UIEdgeInsetsValue;
     // 值没变就别再推一次 update：宿主在 0.30/0.60 秒各有一次 chrome 复查，每次都写一遍
-    // settings，客进程就得为一次"什么都没变"的更新跑一遍。值相同直接跳过，只记一条判据。
-    if ([self sceneSettingsAlreadyMatch:scene frame:frame insets:insets]) {
-        static CFTimeInterval lastNoopLog = 0;
-        CFTimeInterval now = CACurrentMediaTime();
-        if (now - lastNoopLog > 5.0) {
-            lastNoopLog = now;
-            [[LCOSLogManager sharedManager] forceLog:@"LCOS Window: geometry settled noop"];
-        }
-        return;
-    }
+    // settings，客进程就得为一次"什么都没变"的更新跑一遍。值相同直接跳过，也不再记日志。
+    if ([self sceneSettingsAlreadyMatch:scene frame:frame insets:insets]) return;
     SEL update = NSSelectorFromString(@"updateSettingsWithBlock:");
     CGFloat radius = LCOSDisplayCornerRadius();
     void (^apply)(id) = ^(id settings) {
@@ -1919,8 +1945,9 @@ static void LCOSAppSceneUpdateSettings(id self, SEL _cmd, id block) {
 
 // -setUpAppPresenter 内部走 -[FBScene configureParameters:]，宿主自己的
 // updateSceneSettings 在 block 里写入首次 settings（frame 可能还是默认值，圆角取自
-// AppSceneVC.view.layer 的 0，statusBarDisabled 取自 isNativeWindow）。在它之后追加
-// 一次 updateSettingsWithBlock:，让客进程收到的第一次配置就已经是最终全屏值。
+// AppSceneVC.view.layer 的 0，statusBarDisabled 取自 isNativeWindow）。用 capture
+// 把宿主 block 与最终值合并进同一个 updateSettingsWithBlock:，让客进程收到的第一次
+// 配置就已经是最终全屏值，且不会先落地一次宿主中间值。
 - (void)installSceneConfigureHookIfPossible {
     if (LCOSSceneConfigureHookInstalled) return;
     Class sceneClass = NSClassFromString(@"FBScene");
@@ -1941,6 +1968,46 @@ static void LCOSAppSceneUpdateSettings(id self, SEL _cmd, id block) {
     [[LCOSLogManager sharedManager] forceLog:@"LCOS Window: guest scene configure hook installed"];
 }
 
+// configureParameters: 的 block 由宿主填写，内部通常先调
+// [parameters updateSettingsWithBlock:updateSceneSettings]，再调
+// updateClientSettingsWithBlock:。若直接让宿主先写进真实 parameters，再追加一次
+// updateSettingsWithBlock: 覆盖，参数对象会吃两次 settings 更新（第一次是宿主中间值）。
+// 用一个只接收两个 update 入口的 capture 对象接住宿主 block：把宿主 settings block
+// 与最终值合并进同一个 updateSettingsWithBlock:，第一次写进 parameters 的就是最终值；
+// client settings 原样转发。其它 selector 转发给真实 parameters，不改变宿主语义。
+@interface LCOSSceneParametersCapture : NSObject
+@property (nonatomic, strong) id target;
+@property (nonatomic, strong) NSMutableArray *settingsBlocks;
+@property (nonatomic, strong) NSMutableArray *clientBlocks;
+@end
+
+@implementation LCOSSceneParametersCapture
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _settingsBlocks = [NSMutableArray array];
+        _clientBlocks = [NSMutableArray array];
+    }
+    return self;
+}
+// 宿主一个 configure block 内可能多次调用 update；按序全部收下，稍后原样回放，
+// 不能只留最后一个（前面 block 改的字段会丢）。
+- (void)updateSettingsWithBlock:(void (^)(id))block {
+    if (block) [self.settingsBlocks addObject:[block copy]];
+}
+- (void)updateClientSettingsWithBlock:(void (^)(id))block {
+    if (block) [self.clientBlocks addObject:[block copy]];
+}
+- (BOOL)respondsToSelector:(SEL)selector {
+    if (selector == @selector(updateSettingsWithBlock:) ||
+        selector == @selector(updateClientSettingsWithBlock:)) return YES;
+    return [super respondsToSelector:selector] || [self.target respondsToSelector:selector];
+}
+- (id)forwardingTargetForSelector:(SEL)selector {
+    return self.target;
+}
+@end
+
 static void LCOSFBSceneConfigureParameters(id self, SEL _cmd, id block) {
     if (!orig_fbsceneConfigureParameters) return;
     LCOSVirtualWindowCoordinator *coordinator = [LCOSVirtualWindowCoordinator shared];
@@ -1960,16 +2027,35 @@ static void LCOSFBSceneConfigureParameters(id self, SEL _cmd, id block) {
     UIEdgeInsets insets = [coordinator expectedFullscreenInsets];
     CGFloat radius = LCOSDisplayCornerRadius();
     void (^wrapped)(id) = ^(id parameters) {
-        if (block) ((void (^)(id))block)(parameters);
-        SEL update = NSSelectorFromString(@"updateSettingsWithBlock:");
-        if (![parameters respondsToSelector:update]) return;
+        if (!parameters) return;
+        NSString *source = LCOSSetUpAppPresenterInProgress ? @"setUpAppPresenter" : @"configureParameters";
+        LCOSSceneParametersCapture *capture = [[LCOSSceneParametersCapture alloc] init];
+        capture.target = parameters;
+        @try {
+            if (block) ((void (^)(id))block)(capture);
+        } @catch (NSException *exception) {
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"LCOS Window: guest configure host block threw %@", exception.name]];
+        }
         void (^apply)(id) = ^(id settings) {
+            for (id item in capture.settingsBlocks) {
+                ((void (^)(id))item)(settings);
+            }
             NSString *applied = LCOSApplyFinalGuestSettings(settings, frame, insets, radius);
-            LCOSLogGuestSettingsBeat(LCOSSetUpAppPresenterInProgress ? @"setUpAppPresenter" : @"configureParameters",
-                                     frame, insets, radius, applied);
+            LCOSLogGuestSettingsBeat(source, frame, insets, radius, applied);
         };
         @try {
-            ((void (*)(id, SEL, id))objc_msgSend)(parameters, update, apply);
+            SEL update = NSSelectorFromString(@"updateSettingsWithBlock:");
+            if ([parameters respondsToSelector:update]) {
+                // 宿主 block 没写 settings 时也照旧落最终值。
+                ((void (*)(id, SEL, id))objc_msgSend)(parameters, update, apply);
+            }
+            SEL clientUpdate = NSSelectorFromString(@"updateClientSettingsWithBlock:");
+            if ([parameters respondsToSelector:clientUpdate]) {
+                for (id item in capture.clientBlocks) {
+                    ((void (*)(id, SEL, id))objc_msgSend)(parameters, clientUpdate, item);
+                }
+            }
         } @catch (NSException *exception) {
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
                 @"LCOS Window: guest configure settings apply threw %@", exception.name]];
