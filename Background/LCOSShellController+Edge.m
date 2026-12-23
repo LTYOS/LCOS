@@ -144,7 +144,6 @@ static void LCOSInstallHomeAlphaFade(UIView *task, CGFloat startFraction, CFTime
         self.edgeGestureActive = YES;
         self.edgeRejected = NO;
         self.travel = 0;
-        self.lastTaskIsBackground = NO;
         // 一次手势只归一个起点：从应用起手就是应用手势，从后台起手才是后台手势。
         // 中途进后台不会改写它，抬手的尾巴也就不会再把刚打开的后台关掉。
         self.edgeStartedInBackground = self.isBackgroundVisible;
@@ -162,7 +161,6 @@ static void LCOSInstallHomeAlphaFade(UIView *task, CGFloat startFraction, CFTime
             // 这里不跟手缩放：后台本身已经是卡片态，只做一次干净切换。
             self.edgeRejected = NO;
             self.travel = 0;
-            self.startX = point.x;
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: background edge armed", self.name]];
             return;
         }
@@ -177,7 +175,6 @@ static void LCOSInstallHomeAlphaFade(UIView *task, CGFloat startFraction, CFTime
         self.launchingBackground = NO;
         self.dwellReached = NO;
         self.openingSwitcher = NO;
-        self.startX = point.x;
         // 桌面且没有后台任务：不打开后台，但桌面页照样跟着滑动缩小（不出模糊），松手回 100%。
         if (self.isDesktopFrontmost && ![self.tasks hasRunningTasksFromLCOS:self.fromLCOS]) {
             self.emptyDesktopSwipe = YES;
@@ -353,7 +350,6 @@ static void LCOSInstallHomeAlphaFade(UIView *task, CGFloat startFraction, CFTime
     if (self.isBackgroundVisible || self.launchingBackground) return;
     // 跟手全程都让看门狗让路，否则它每 50ms 把我们刚缩好的视图掰回 1.0。
     [[LCOSVirtualWindowCoordinator shared] noteInteractiveTransition];
-    self.lastTaskIsBackground = self.dwellTimer != nil || self.dwellReached;
     // 跟手缩放：进度只由位移决定。以前 dwell 一到就整段 return，视图会先弹回
     // 1.0 再进后台，看起来像"按了没反应，然后突然跳一下"。
     CGFloat progress = [self interactiveProgress];
