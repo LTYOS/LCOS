@@ -2,9 +2,12 @@
 //  LCOSLaunchProbe.h
 //  LCOS
 //
-//  启动事务探针（v1.0.196）：把一次打开应用从 presentTask 起播到 cover 销毁的
-//  关键拍点串到同一条事务里，并带一个子线程看门狗记录主线程 >20ms 的停顿区间。
-//  只写日志、不改行为；所有 API 都在主线程调用，日志经 LCOSLogManager 线程安全写入。
+//  启动事务探针（v1.0.196，v1.0.198 双口径）：把一次打开应用从 presentTask 起播到
+//  cover 销毁的关键拍点串到同一条事务里，并带一个子线程看门狗记录主线程停顿：
+//  主队列 8ms 心跳与 display link 心跳同时断 >20ms 才记 `main stall`，只有主队列
+//  心跳断记 `heartbeat starved (display link alive)`。壳层探针的 `display link gap >40ms`
+//  归出场探针，不混入这里的 `main stall`。只写日志、不改行为；所有 API 都在主线程
+//  调用，日志经 LCOSLogManager 线程安全写入。
 //
 
 #import <Foundation/Foundation.h>
