@@ -28,4 +28,5 @@
 - **v1.0.193** 冷启动独立开场覆盖层；桌面快照重播收缩/失焦；首帧和 content settled 双戳、94% 揭盖。
 - **v1.0.194** 删除 settled 第二戳与 33ms 等待。
 - **v1.0.195** 揭盖条件增加对 task presentationLayer 是否全屏的检查、揭盖前清宿主动画、`appearanceZoomActive` 延后到 cover 销毁；首拍 presenter 走 `appearanceLaunchPending`/zooming=1。代码：已合入 main（PR #147，merge `c8e5e30c7f7a`）；CI：`Build LCOS.dylib` success；真机：[待真机验证]。
-- **v1.0.196** 全程事务探针 `LCOSLaunchProbe`（`LCOS LaunchTx:` 时间轴 + 主线程停顿）；导航条呈现回退旧帧判据 `bar-presentation-replay`；保留独立 cover 窗口，落地后只把内部画面切成静态纯黑止血（不改时长/门禁/揭盖时序，不撤 cover、不换宿主黑 hold）；建 `docs/` 知识库。代码：随本版 PR 提交；CI：随 PR 运行；真机：[待真机验证]。
+- **v1.0.196** 全程事务探针 `LCOSLaunchProbe`（`LCOS LaunchTx:` 时间轴 + 主线程停顿）；导航条呈现回退旧帧判据（v1.0.197 改名 `bar-presented-fell-back`）；保留独立 cover 窗口，落地后只把内部画面切成静态纯黑止血（不改时长/门禁/揭盖时序，不撤 cover、不换宿主黑 hold）；建 `docs/` 知识库。代码：已合入 main（PR #148，merge `a0d7af8c713d`，2026-12-23）；CI：`Build LCOS.dylib` success；真机：[待真机验证]。
+- **v1.0.197** 冷启动回退修法：cover 1×1 透明呈现标记层 + 落地呈现门禁（marker≥0.999 连续 2 tick，且导航条到应呈现≥0.80 后其呈现层也≥0.80，0.6s 兜底），标记 94% 只放行揭盖检查、真正揭盖仍需任务 presentationLayer 全屏；`LCOSApplyFinalGuestSettings` 逐字段读回设置去重、`LCOSFBSceneConfigureParameters` 把首次 settings 合并为最终全屏值；客进程圆角改为窗口上屏当拍同步应用、hook `didMoveToWindow`/`makeKeyAndVisible`；日志收敛（旧帧判据改名 `bar-presented-fell-back`、去掉 guest-settings Beat、dormant 只打一次）。不改时长/层级/cover 契约；代码：随本版 PR 合入；CI：随 PR；真机：[待真机验证]。

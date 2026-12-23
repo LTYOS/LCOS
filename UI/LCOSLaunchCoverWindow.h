@@ -48,6 +48,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// 点击那一刻启动覆盖层自己的桌面收缩/模糊时间轴（幂等；与真实桌面同一条曲线）。
 - (void)startHandoffVisualsIfNeeded;
 
+/// v1.0.197 呈现门禁：与出场动画同起点、同时长的 CA 呈现标记（0→1，easeInOutCubic）。
+/// 在 startHandoffVisualsIfNeeded 里启动；没有合法锚点时不启动，progress 返回 -1 走旧逻辑。
+- (CGFloat)presentationMarkerProgress;
+
 /// v1.0.196 止血：cover 落地后把内部画面（壁纸/页面快照、模糊层、卡底启动图）
 /// 切成静态纯黑。不改窗口层级、不撤 cover、不改时长、门禁与揭盖时序。
 - (void)freezeToStaticBlack;

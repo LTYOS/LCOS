@@ -3,6 +3,7 @@
 #import "LCOSLogManager.h"
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
+#import <objc/runtime.h>
 #import <unistd.h>
 
 // 客进程里 `UIApplication.keyWindow` 不可靠：应用启动、键盘弹出、系统弹窗期间它
@@ -335,10 +336,13 @@ void LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable guestIden
 }
 
 @interface LCOSGuestCornerApplier : NSObject
-@property (nonatomic, assign) CGFloat currentRadius;
+@property (nonatomic, assign) CGFloat targetRadius;
+@property (nonatomic, assign) BOOL hasTargetRadius;
 + (instancetype)sharedApplier;
 - (void)applyFromDisk;
 - (void)applyRadius:(CGFloat)radius;
+- (void)applyEarlyIfPossible;
+- (void)armGeometryProbe;
 @end
 
 @implementation LCOSGuestCornerApplier
@@ -368,33 +372,49 @@ void LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable guestIden
 - (void)applyRadius:(CGFloat)radius {
     CFTimeInterval start = CACurrentMediaTime();
     CGFloat value = MAX(0.0, radius);
-    // 同一个值不重复写：改 UIWindow 的 masksToBounds / cornerRadius 会让那个应用
-    // 把整窗重新渲染一遍，重复写等于白白多一次全窗渲染。
-    if (fabs(self.currentRadius - value) < 0.5) return;
-    self.currentRadius = value;
+    self.targetRadius = value;
+    self.hasTargetRadius = YES;
     BOOL rounded = value > 0.5;
-    // 圆角从 v1.0.171 起是"常驻"的：LCOS 管着这个应用期间一直是 62，不会再自己清回 0。
-    // 以前这里挂 1.5 秒自愈，每次出场 1.5 秒后必清一次——那是第二次整窗重渲染，
-    // 而且正好发生在用户已经看着应用的时候（真机的"画面会跳一下"）。
-    // 现在只有宿主明确写 0 才清（任务真退出 / 退回 LiveContainer 原生界面两条路）。
+    NSArray<UIWindow *> *windows = [self appWindows];
+    // 窗口还没创建时只记住目标值，绝不把它标成"已应用"：否则第一个 window 出现后
+    // 会因为值相同而永远跳过，首帧就按未圆角的全屏窗口渲染。
+    if (!windows.count) return;
+    // 逐窗判断是否需要写：同一个值不重复改 masksToBounds / cornerRadius，避免整窗重渲染；
+    // 新出现的 window（键盘、弹窗、场景重建）没被改过时会在这里补上。
     NSUInteger count = 0;
-    for (UIWindow *window in [self appWindows]) {
-        window.layer.cornerRadius = value;
-        window.layer.cornerCurve = kCACornerCurveContinuous;
-        window.layer.masksToBounds = rounded;
+    for (UIWindow *window in windows) {
+        BOOL changed = NO;
+        CALayer *layer = window.layer;
+        BOOL layerRound = fabs(layer.cornerRadius - value) < 0.5 &&
+            layer.masksToBounds == rounded &&
+            [layer.cornerCurve isEqualToString:kCACornerCurveContinuous];
+        if (!layerRound) {
+            layer.cornerRadius = value;
+            layer.cornerCurve = kCACornerCurveContinuous;
+            layer.masksToBounds = rounded;
+            changed = YES;
+        }
         UIView *root = window.rootViewController.view;
         if (root) {
-            root.layer.cornerRadius = value;
-            root.layer.cornerCurve = kCACornerCurveContinuous;
-            root.layer.masksToBounds = rounded;
+            CALayer *rootLayer = root.layer;
+            BOOL rootRound = fabs(rootLayer.cornerRadius - value) < 0.5 &&
+                rootLayer.masksToBounds == rounded &&
+                [rootLayer.cornerCurve isEqualToString:kCACornerCurveContinuous];
+            if (!rootRound) {
+                rootLayer.cornerRadius = value;
+                rootLayer.cornerCurve = kCACornerCurveContinuous;
+                rootLayer.masksToBounds = rounded;
+                changed = YES;
+            }
         }
-        count += 1;
+        if (changed) count += 1;
     }
+    if (!count) return;
     // 判据：这条日志同时记下窗口尺寸与安全区。起播时记一次，之后 0.1/0.2/0.4/0.8 秒
     // 各看一次——尺寸或安全区变了就说明宿主在缩放中途改过 scene settings
     // （应用上下边被重新调整、内容跟着重排的来源）。窗口一律取场景自己的 key window。
     UIWindow *key = LCOSGuestSceneKeyWindow();
-    if (!key) key = [self appWindows].firstObject;
+    if (!key) key = windows.firstObject;
     CGRect bounds = key ? key.bounds : CGRectZero;
     UIEdgeInsets insets = key ? key.safeAreaInsets : UIEdgeInsetsZero;
     CFTimeInterval end = CACurrentMediaTime();
@@ -402,7 +422,17 @@ void LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable guestIden
         @"LCOS Appearance: guest window corner radius=%.1f windows=%lu bounds=%@ insets=%@ start=%.3f elapsed=%.2fms t=%.3f",
         value, (unsigned long)count, NSStringFromCGRect(bounds), NSStringFromUIEdgeInsets(insets),
         start, (end - start) * 1000.0, end]];
-    // 值没变时 applyRadius: 会在上面提前返回，探针由 -armGeometryProbe 单独负责。
+}
+
+// 窗口准备显示的当拍同步应用缓存的目标半径；文件还没读过才去读盘。
+// 不等 UIApplicationDidBecomeActive，也不等主队列异步块：那样首帧已经按未圆角提交了。
+- (void)applyEarlyIfPossible {
+    if (!self.hasTargetRadius) {
+        [self applyFromDisk];
+        return;
+    }
+    [self applyRadius:self.targetRadius];
+    [self armGeometryProbe];
 }
 
 // 几何漂移探针：每次收到宿主通知都跑一次（不管半径值变没变），
@@ -500,24 +530,60 @@ static void LCOSGuestCornerNotificationCallback(CFNotificationCenterRef center, 
     }
 }
 
+static void (*orig_guestWindowDidMoveToWindow)(id, SEL);
+static void (*orig_guestWindowMakeKeyAndVisible)(id, SEL);
+
+static void LCOSGuestWindowDidMoveToWindow(id self, SEL _cmd) {
+    if (orig_guestWindowDidMoveToWindow) orig_guestWindowDidMoveToWindow(self, _cmd);
+    if ([self isKindOfClass:UIWindow.class]) {
+        [[LCOSGuestCornerApplier sharedApplier] applyEarlyIfPossible];
+    }
+}
+
+static void LCOSGuestWindowMakeKeyAndVisible(id self, SEL _cmd) {
+    // 先设圆角再让窗口上屏：首帧提交时窗口 layer 已经是 62 / masksToBounds。
+    if ([self isKindOfClass:UIWindow.class]) {
+        [[LCOSGuestCornerApplier sharedApplier] applyEarlyIfPossible];
+    }
+    if (orig_guestWindowMakeKeyAndVisible) orig_guestWindowMakeKeyAndVisible(self, _cmd);
+}
+
+static void LCOSGuestHookWindowMethod(Class cls, NSString *selectorName, IMP replacement, void **original) {
+    SEL selector = NSSelectorFromString(selectorName);
+    Method method = class_getInstanceMethod(cls, selector);
+    if (!method) return;
+    if (original && !*original) *original = (void *)method_getImplementation(method);
+    // -didMoveToWindow 继承自 UIView：先试 class_addMethod 只给 UIWindow 加一层，
+    // 不把 UIView 的全局实现换掉；-makeKeyAndVisible 是 UIWindow 自己的方法，直接替换。
+    if (!class_addMethod(cls, selector, replacement, method_getTypeEncoding(method))) {
+        Method own = class_getInstanceMethod(cls, selector);
+        if (own) method_setImplementation(own, replacement);
+    }
+}
+
 void LCOSGuestInstallCornerRadiusObserver(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
+        // 窗口出现/上屏的第一时间就应用半径，不再依赖通知或 didBecomeActive 的时机。
+        Class windowClass = [UIWindow class];
+        LCOSGuestHookWindowMethod(windowClass, @"didMoveToWindow",
+                                  (IMP)LCOSGuestWindowDidMoveToWindow,
+                                  (void **)&orig_guestWindowDidMoveToWindow);
+        LCOSGuestHookWindowMethod(windowClass, @"makeKeyAndVisible",
+                                  (IMP)LCOSGuestWindowMakeKeyAndVisible,
+                                  (void **)&orig_guestWindowMakeKeyAndVisible);
         CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
             NULL, LCOSGuestCornerNotificationCallback,
             (__bridge CFStringRef)LCOSAppearanceCornerNotification, NULL,
             CFNotificationSuspensionBehaviorDeliverImmediately);
-        // tweak 可能在宿主已经写完半径之后才加载：先读一次当前值。
-        dispatch_async(dispatch_get_main_queue(), ^{
+        // tweak 可能在宿主已经写完半径之后才加载：在主线程同步读一次当前值；此时窗口
+        // 还没创建也会记住目标半径，等 didMoveToWindow / makeKeyAndVisible 进入即应用。
+        if ([NSThread isMainThread]) {
             [[LCOSGuestCornerApplier sharedApplier] applyFromDisk];
-        });
-        // 冷启动：宿主写半径时本进程通常还没变成活跃，通知会被"目标是本应用 / 正在前台"
-        // 这条判据挡掉。活跃之后再补读一次（文件里有 3 秒时间戳，过期的值不会应用）。
-        [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification
-                                                        object:nil
-                                                         queue:NSOperationQueue.mainQueue
-                                                    usingBlock:^(NSNotification *note) {
-            [[LCOSGuestCornerApplier sharedApplier] applyFromDisk];
-        }];
+        } else {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [[LCOSGuestCornerApplier sharedApplier] applyFromDisk];
+            });
+        }
     });
 }

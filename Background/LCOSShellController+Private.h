@@ -116,7 +116,9 @@
 @property (nonatomic, assign) BOOL appearanceLiveLogged;
 /// 揭卡前几何不对时 re-assert 过一次没有（只修一次，修不动也照常揭卡）。
 @property (nonatomic, assign) BOOL appearanceGeometryRetried;
-/// 首帧已经到了、但缩放还没走完：先记下来，等落地那一帧再换画面。
+/// 首帧已经到了、但呈现标记还没到 94%：先记下来，到 94% 后由 appearanceTick
+/// 重放揭盖检查（真正揭盖仍要求 task presentationLayer 全屏）。
+/// v1.0.197 起真正被 poll 写入；旧代码只清不置，属于死状态。
 @property (nonatomic, assign) BOOL appearancePendingReveal;
 /// 热启动卡内画面透明度的计时起点（第一次 appearanceTick 时刻）：不跟着点击前
 /// 已流逝的时间跑，避免卡还没上屏 alpha 就已经到 1。
@@ -125,10 +127,18 @@
 @property (nonatomic, assign) BOOL appearanceFirstFrameWarned;
 /// 开始等首帧的时刻（2s 告警 / 5s 无首帧兜底 / 8s 绝对清理的基准）。
 @property (nonatomic, assign) CFTimeInterval appearanceAwaitStartedAt;
+/// v1.0.197 呈现门禁状态：落地前逐帧读 cover 呈现标记的 presentationLayer.opacity，
+/// 模型进度不能超过实际呈现进度；呈现追平并连续两帧确认后才落地。
+@property (nonatomic, assign) CFTimeInterval appearancePresentationGateStart;
+@property (nonatomic, assign) NSUInteger appearancePresentationFullTicks;
+@property (nonatomic, assign) BOOL appearancePresentationGateHoldLogged;
+@property (nonatomic, assign) CFTimeInterval appearancePresentationLagAtModelEnd;
+@property (nonatomic, assign) BOOL appearancePresentationGateTimedOut;
 /// 揭卡呈现门禁的重试截止时刻（0 = 没在重试）：不只看模型几何，还要看任务
 /// presentationLayer 的视觉几何真的到了全屏（模型全屏但屏幕还在缩放时，早揭卡
-/// 就会露出缩放中的画面）。16ms 后再问一次；过了这个时刻就不再等——黑卡绝不能
-/// 留在屏幕上。独立计时，不复用落地时已清零的 appearanceStartTime。
+/// 就会露出缩放中的画面）。16ms 后再问一次；presentation 标记仍在跑到 94% 之前
+/// 不启动 0.40s 倒计时、不超时揭卡，等呈现追平或落地门禁 0.6s 兜底后再走旧逻辑。
+/// 独立计时，不复用落地时已清零的 appearanceStartTime。
 @property (nonatomic, assign) CFTimeInterval appearanceRevealPresentationUntil;
 /// 门禁延后日志的限频时间戳（每 50ms 最多一条，避免 16ms 重试刷屏）。
 @property (nonatomic, assign) CFTimeInterval appearanceRevealPresentationLogAt;
@@ -152,6 +162,12 @@
 - (void)startAppearanceFinishProbeForTask:(UIView *)task anchor:(CFTimeInterval)anchor;
 - (void)sampleAppearanceFinishProbe;
 - (void)stopAppearanceFinishProbe;
+/// 呈现门禁辅助：cover 呈现标记进度（-1 = 没有合法锚点/兜底卡，走旧逻辑）。
+- (CGFloat)appearanceCurtainPresentationProgress;
+/// 导航条 presentationLayer 的当前 opacity（-1 = 还没有呈现层）。
+- (CGFloat)appearanceBarPresentedAlpha;
+/// 导航条按自己的淡入时间轴是否已经该呈现到 ≥0.80（还在合法淡入中就不阻挡落地）。
+- (BOOL)appearanceBarPresentationCaughtAt:(CFTimeInterval)now;
 - (void)scheduleNativeGeometryLockForTask:(UIView *)task;
 /// 这一次 presentTask 的宿主激活已经在别处做过（注册表的 presentTaskIfReady）。
 @property (nonatomic, assign) BOOL presentedAfterActivation;

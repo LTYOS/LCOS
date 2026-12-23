@@ -22,10 +22,16 @@ static const CGFloat kLCOSCoverBlurRadius = 26.0;
 @property (nonatomic, assign) BOOL handoffVisualsStarted;
 /// v1.0.196：落地后已经切过静态纯黑（幂等）。
 @property (nonatomic, assign) BOOL staticBlack;
+/// v1.0.197 呈现标记：独立透明小层，只让渲染服务器按同一条曲线推进它的 opacity，
+/// ShellController 读 presentationLayer.opacity 判断画面是否真的呈现到全屏。
+@property (nonatomic, strong) CALayer *presentationMarkerLayer;
+@property (nonatomic, assign) BOOL presentationMarkerStarted;
 + (UIWindowScene *)launchSceneForLauncher:(nullable LCOSLauncherView *)launcher;
 - (instancetype)initWithScene:(UIWindowScene *)scene;
 - (void)configureCoverLayers;
 - (void)clearSnapshotHosts;
+- (void)startPresentationMarkerIfPossible;
+- (void)resetPresentationMarker;
 @end
 
 @implementation LCOSLaunchCoverWindow
@@ -142,6 +148,17 @@ static const CGFloat kLCOSCoverBlurRadius = 26.0;
     [rootView addSubview:blur];
     self.blurView = blur;
 
+    // v1.0.197：1×1 透明层只负责把出场时间轴交给渲染服务器；不改变任何可见画面。
+    CALayer *markerLayer = [CALayer layer];
+    markerLayer.name = @"lcos.cover.presentation-marker";
+    markerLayer.frame = CGRectMake(0, 0, 1, 1);
+    markerLayer.backgroundColor = UIColor.clearColor.CGColor;
+    markerLayer.opacity = 0.0f;
+    markerLayer.masksToBounds = YES;
+    markerLayer.zPosition = 1.0f;
+    [rootView.layer addSublayer:markerLayer];
+    self.presentationMarkerLayer = markerLayer;
+
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"LCOS Launch: cover layers wallpaper+page+blur custom=%d radius=%.0f bounds=%@ level=%.0f",
         custom ? 1 : 0, custom ? kLCOSCoverBlurRadius : -1.0,
@@ -176,6 +193,7 @@ static const CGFloat kLCOSCoverBlurRadius = 26.0;
     [self clearSnapshotHosts];
     self.handoffVisualsStarted = NO;
     self.staticBlack = NO;
+    [self resetPresentationMarker];
     self.alpha = 1.0;
     self.pageHost.hidden = NO;
     self.blurView.hidden = NO;
@@ -257,9 +275,63 @@ static const CGFloat kLCOSCoverBlurRadius = 26.0;
         pageHost.transform = CGAffineTransformMakeScale(LCOSDesktopPageScale, LCOSDesktopPageScale);
         blurView.alpha = 1.0;
     } completion:nil];
+    [self startPresentationMarkerIfPossible];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"LCOS Launch: cover handoff scale=%.2f blur=1 duration=%.2fs t=%.3f",
         LCOSDesktopPageScale, LCOSLaunchTimelineTotalDuration, CACurrentMediaTime()]];
+}
+
+// 和卡起播同一个锚点、同一条 0.34 秒 easeInOutCubic 曲线。只有真正接了点击卡
+// （animationBeginTime 已由 LCOSLaunchCurtainDriver 设定）才启动；兜底重建的 cover 不启动。
+- (void)startPresentationMarkerIfPossible {
+    if (!self.presentationMarkerLayer || self.presentationMarkerStarted) return;
+    LCOSLaunchCurtain *curtain = self.coverCurtain;
+    if (!curtain || !curtain.opaqueBase) return;
+    CFTimeInterval begin = curtain.animationBeginTime;
+    if (begin <= 0.0) return;
+    self.presentationMarkerStarted = YES;
+    const NSUInteger steps = 24;
+    NSMutableArray<NSNumber *> *values = [NSMutableArray arrayWithCapacity:steps + 1];
+    NSMutableArray<NSNumber *> *keyTimes = [NSMutableArray arrayWithCapacity:steps + 1];
+    for (NSUInteger i = 0; i <= steps; i++) {
+        CGFloat t = (CGFloat)i / (CGFloat)steps;
+        [values addObject:@(LCOSLaunchTimelineEased(t))];
+        [keyTimes addObject:@(t)];
+    }
+    CAKeyframeAnimation *animation = [CAKeyframeAnimation animationWithKeyPath:@"opacity"];
+    animation.values = values;
+    animation.keyTimes = keyTimes;
+    animation.duration = LCOSLaunchTimelineTotalDuration;
+    animation.beginTime = begin;
+    animation.fillMode = kCAFillModeBoth;
+    animation.removedOnCompletion = NO;
+    animation.calculationMode = kCAAnimationLinear;
+    animation.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.presentationMarkerLayer.opacity = 1.0f;
+    [self.presentationMarkerLayer addAnimation:animation forKey:@"lcos.cover.presentation"];
+    [CATransaction commit];
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Launch: cover presentation marker armed begin=%.3f duration=%.2f t=%.3f",
+        begin, LCOSLaunchTimelineTotalDuration, CACurrentMediaTime()]];
+}
+
+- (void)resetPresentationMarker {
+    if (!self.presentationMarkerLayer) return;
+    [self.presentationMarkerLayer removeAllAnimations];
+    self.presentationMarkerLayer.opacity = 0.0f;
+    self.presentationMarkerStarted = NO;
+}
+
+- (CGFloat)presentationMarkerProgress {
+    if (!self.presentationMarkerStarted || !self.presentationMarkerLayer) return -1.0;
+    CALayer *presentation = (CALayer *)self.presentationMarkerLayer.presentationLayer;
+    if (!presentation) return -1.0;
+    CGFloat progress = presentation.opacity;
+    if (progress < 0.0) progress = 0.0;
+    if (progress > 1.0) progress = 1.0;
+    return progress;
 }
 
 - (void)freezeToStaticBlack {
@@ -293,6 +365,7 @@ static const CGFloat kLCOSCoverBlurRadius = 26.0;
     self.prepared = NO;
     self.handoffVisualsStarted = NO;
     self.staticBlack = NO;
+    [self resetPresentationMarker];
     self.windowScene = nil;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"LCOS Launch: cover destroyed t=%.3f", CACurrentMediaTime()]];

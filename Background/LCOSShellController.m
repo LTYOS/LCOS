@@ -648,19 +648,31 @@ static void LCOSCollectGuestSceneViews(UIView *task, UIView **outSceneView, UIVi
     BOOL gateMorph = [self appearanceMorphSettledForTask:task];
     BOOL gateFullscreen = [self appearanceTaskGeometryIsFullscreen:task];
     BOOL gatePresent = [self appearanceTaskPresentationIsFullscreen:task];
-    if (!gateMorph || !gateFullscreen || !gatePresent) {
-        if (self.appearanceRevealPresentationUntil <= 0) {
-            self.appearanceRevealPresentationUntil = gateNow + 0.40;
+    CGFloat marker = [self appearanceCurtainPresentationProgress];
+    // v1.0.197：呈现标记仍由落地显示链接驱动、还没到 94% 时，不启动 0.40s 超时，
+    // 避免屏幕还在缩放就靠超时揭盖；等标记到 94% 或落地门禁 0.6s 兜底停链后自然解除。
+    BOOL gateMarker = YES;
+    if (marker >= 0.0 && self.appearanceLink != nil) gateMarker = (marker >= 0.94);
+    if (!gateMorph || !gateFullscreen || !gatePresent || !gateMarker) {
+        BOOL timedOut = YES;
+        if (!gateMarker) {
+            self.appearanceRevealPresentationUntil = 0;
+            timedOut = NO;
+        } else {
+            if (self.appearanceRevealPresentationUntil <= 0) {
+                self.appearanceRevealPresentationUntil = gateNow + 0.40;
+            }
+            timedOut = (gateNow >= self.appearanceRevealPresentationUntil);
         }
-        if (gateNow < self.appearanceRevealPresentationUntil) {
+        if (!timedOut) {
             if (self.appearanceRevealPresentationLogAt <= 0 ||
                 gateNow - self.appearanceRevealPresentationLogAt >= 0.050) {
                 self.appearanceRevealPresentationLogAt = gateNow;
                 CFTimeInterval gateStamp = LCOSHostAppearanceFirstFrameStampFresh();
                 [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                    @"%@: task presentation gate deferred morph=%d fullscreen=%d present=%d frame=%@ bounds=%@ stampAge=%.0fms, retry",
+                    @"%@: task presentation gate deferred morph=%d fullscreen=%d present=%d marker=%.3f frame=%@ bounds=%@ stampAge=%.0fms, retry",
                     self.name, gateMorph ? 1 : 0, gateFullscreen ? 1 : 0, gatePresent ? 1 : 0,
-                    NSStringFromCGRect(task.frame), NSStringFromCGRect(task.bounds),
+                    marker, NSStringFromCGRect(task.frame), NSStringFromCGRect(task.bounds),
                     gateStamp > 0 ? (gateNow - gateStamp) * 1000.0 : -1.0]];
             }
             if (!self.appearanceRevealRetryPending) {
@@ -677,16 +689,16 @@ static void LCOSCollectGuestSceneViews(UIView *task, UIView **outSceneView, UIVi
             return;
         }
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"%@: task presentation gate timeout morph=%d fullscreen=%d present=%d frame=%@ bounds=%@, reveal anyway",
+            @"%@: task presentation gate timeout morph=%d fullscreen=%d present=%d marker=%.3f frame=%@ bounds=%@, reveal anyway",
             self.name, gateMorph ? 1 : 0, gateFullscreen ? 1 : 0, gatePresent ? 1 : 0,
-            NSStringFromCGRect(task.frame), NSStringFromCGRect(task.bounds)]];
+            marker, NSStringFromCGRect(task.frame), NSStringFromCGRect(task.bounds)]];
     }
     self.appearanceRevealPresentationUntil = 0;
     self.appearanceRevealPresentationLogAt = 0;
     self.appearanceRevealRetryPending = NO;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"%@: task presentation gate post result=%@ %@", self.name,
-        (!gateMorph || !gateFullscreen || !gatePresent) ? @"timeout" : @"pass",
+        (!gateMorph || !gateFullscreen || !gatePresent || !gateMarker) ? @"timeout" : @"pass",
         [self appearanceTaskPresentationProbeForTask:task]]];
     CFTimeInterval revealNow = CACurrentMediaTime();
     CFTimeInterval gateStamp = LCOSHostAppearanceFirstFrameStampFresh();
@@ -766,6 +778,11 @@ static void LCOSCollectGuestSceneViews(UIView *task, UIView **outSceneView, UIVi
     self.appearanceFirstFrameWarned = NO;
     self.appearanceAwaitStartedAt = 0;
     self.appearanceLiveAlphaStartTime = 0;
+    self.appearancePresentationGateStart = 0;
+    self.appearancePresentationFullTicks = 0;
+    self.appearancePresentationGateHoldLogged = NO;
+    self.appearancePresentationLagAtModelEnd = 0;
+    self.appearancePresentationGateTimedOut = NO;
     LCOSLaunchCurtain *curtain = self.appearanceCurtainView;
     self.appearanceCurtainView = nil;
     self.appearanceCurtainTask = nil;
@@ -774,6 +791,60 @@ static void LCOSCollectGuestSceneViews(UIView *task, UIView **outSceneView, UIVi
     [self stopAppearanceFinishProbe];
     [curtain removeFromSuperview];
     if (curtain) [LCOSLaunchCoverWindow destroyCoverIfContainingCurtain:curtain];
+}
+
+// v1.0.197：cover 上与出场动画同起点同时长的呈现标记。返回 -1 表示没有合法锚点
+// （热启动透明卡 / 兜底重建卡），调用方沿用模型进度旧逻辑。
+- (CGFloat)appearanceCurtainPresentationProgress {
+    LCOSLaunchCurtain *curtain = self.appearanceCurtainView;
+    if (!curtain || !curtain.opaqueBase) return -1.0;
+    LCOSLaunchCoverWindow *cover = [LCOSLaunchCoverWindow coverContainingCurtain:curtain];
+    if (!cover) return -1.0;
+    return [cover presentationMarkerProgress];
+}
+
+- (CGFloat)appearanceBarPresentedAlpha {
+    LCOSNavigationBar *bar = [[LCOSCore sharedInstance] edgeBar];
+    if (!bar) return -1.0;
+    CALayer *presentation = (CALayer *)[bar.layer presentationLayer];
+    return presentation ? presentation.opacity : bar.layer.opacity;
+}
+
+// 只在导航条按自己的 0.18s 淡入时间轴"该呈现到 ≥0.80"之后才要求它的 presentation
+// alpha 也到 0.80：合法淡入中或还没开始淡入的条不阻挡落地，避免把正常的条淡入
+// 拖成整段延迟。模型/预期已到 0.80 而呈现仍低，才是渲染服务器卡住同一个证据。
+- (BOOL)appearanceBarPresentationCaughtAt:(CFTimeInterval)now {
+    LCOSNavigationBar *bar = [[LCOSCore sharedInstance] edgeBar];
+    if (!bar || bar.hidden) return YES;
+    CGFloat model = bar.alpha;
+    if (model < 0.80) return YES;
+    CGFloat expected = model;
+    for (NSString *key in bar.layer.animationKeys) {
+        CAAnimation *animation = [bar.layer animationForKey:key];
+        if (![animation isKindOfClass:[CAPropertyAnimation class]]) continue;
+        if (![((CAPropertyAnimation *)animation).keyPath isEqualToString:@"opacity"]) continue;
+        CFTimeInterval begin = animation.beginTime;
+        CFTimeInterval duration = animation.duration > 0.001 ? animation.duration : 0.001;
+        if (begin > 0.0) {
+            if (now <= begin) {
+                expected = 0.0;
+            } else {
+                CGFloat t = (CGFloat)((now - begin) / duration);
+                if (t >= 1.0) expected = model;
+                else if (t <= 0.0) expected = 0.0;
+                else {
+                    // UIView easeOut 的近似；只用于判断"是否该呈现到 0.80"。
+                    CGFloat inv = 1.0 - t;
+                    expected = model * (1.0 - inv * inv);
+                }
+            }
+        }
+        break;
+    }
+    if (expected < 0.80) return YES;
+    CGFloat presented = [self appearanceBarPresentedAlpha];
+    if (presented < 0.0) return YES;
+    return presented >= 0.80;
 }
 
 - (BOOL)appearanceMorphSettledForTask:(UIView *)task {
@@ -1007,6 +1078,19 @@ static void LCOSCollectGuestSceneViews(UIView *task, UIView **outSceneView, UIVi
     }
     // 占位卡这条路：起播早就发生了，这里只决定"什么时候露真画面"。
     if (self.appearanceCurtainView) {
+        CGFloat marker = [self appearanceCurtainPresentationProgress];
+        if (ready && marker >= 0.0 && marker < 0.94 && self.appearanceLink != nil) {
+            // 真画面已就绪但呈现标记还没到 94%：记下来，由 appearanceTick 到 94%
+            // 后重放揭盖检查（真正揭盖仍要求 task presentationLayer 全屏）；
+            // 不到 94% 不提前露画面。8s 超时/落地兜底停链后走旧逻辑。
+            if (!self.appearancePendingReveal) {
+                self.appearancePendingReveal = YES;
+                [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                    @"%@: appearance content ready pending presentation=%.3f",
+                    self.name, marker]];
+            }
+            return;
+        }
         [self revealAppearanceContentForTask:task];
         return;
     }
@@ -1067,6 +1151,12 @@ static void LCOSCollectGuestSceneViews(UIView *task, UIView **outSceneView, UIVi
     self.appearanceWorstGap = 0;
     self.appearanceSlowFrames = 0;
     self.appearanceLastEased = 0;
+    self.appearancePendingReveal = NO;
+    self.appearancePresentationGateStart = 0;
+    self.appearancePresentationFullTicks = 0;
+    self.appearancePresentationGateHoldLogged = NO;
+    self.appearancePresentationLagAtModelEnd = 0;
+    self.appearancePresentationGateTimedOut = NO;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"%@: appearance start origin=%@ originScale=%.3f currentScale=%.3f card=%d contentReady=%d fast=%d maxFPS=%ld sinceStart=%.0fms t=%.3f anchor=%.3f", self.name,
         NSStringFromCGPoint(self.appearanceFromCenter), self.appearanceFromScale,
@@ -1236,6 +1326,27 @@ static void LCOSCollectGuestSceneViews(UIView *task, UIView **outSceneView, UIVi
             }
         }
     }
+    // v1.0.197 呈现门禁：模型进度可以走到 100%，但只要渲染服务器上的呈现标记还
+    // 落后（卡顿/重建中的旧帧），任务和卡都跟着**实际呈现**的那一格走，不抢跑到全屏。
+    // 呈现进度由 cover 上同时长透明标记的 presentationLayer.opacity 提供；热启动
+    // 透明卡/兜底卡没有标记（-1），保留模型进度旧逻辑。
+    CGFloat rawE = e;
+    CGFloat presentationProgress = [self appearanceCurtainPresentationProgress];
+    BOOL presentationGateActive = (presentationProgress >= 0.0);
+    if (presentationGateActive && presentationProgress < e) {
+        e = presentationProgress;
+        if (e >= 0.999) e = 1.0;
+        self.appearanceLastEased = e;
+        if (e >= 0.999) {
+            scale = 1.0;
+            center = self.appearanceToCenter;
+        } else {
+            scale = self.appearanceFromScale + (1.0 - self.appearanceFromScale) * e;
+            center = CGPointMake(
+                self.appearanceFromCenter.x + (self.appearanceToCenter.x - self.appearanceFromCenter.x) * e,
+                self.appearanceFromCenter.y + (self.appearanceToCenter.y - self.appearanceFromCenter.y) * e);
+        }
+    }
     task.transform = CGAffineTransformMakeScale(scale, scale);
     task.center = center;
     if (curtain && !handedOverNow) {
@@ -1243,7 +1354,8 @@ static void LCOSCollectGuestSceneViews(UIView *task, UIView **outSceneView, UIVi
         CGPoint cardCenter = LCOSConvertPointBetweenViews(task.superview, task.center, cardHost);
         [curtain applyScale:scale center:cardCenter];
     }
-    // 首帧早就到了、当时被 94% 门槛挡下来的那次：到这一档当场换画面。
+    // 首帧早就到了、当时被 94% 门槛挡下来的那次：到这一档后重放揭盖检查，
+    // 是否真正揭盖仍由 revealAppearanceContentForTask: 的 task 呈现全屏门禁决定。
     if (self.appearancePendingReveal && [self appearanceMorphSettledForTask:task]) {
         self.appearancePendingReveal = NO;
         [self revealAppearanceContentForTask:task];
@@ -1284,7 +1396,62 @@ static void LCOSCollectGuestSceneViews(UIView *task, UIView **outSceneView, UIVi
     // 窗口图层，可见半径 = 62 × scale，落地那一帧正好 62；卡是同一比例同一圆角，
     // 所以两张画面全程重合。
     self.appearanceTickCount += 1;
-    if (e >= 0.999) [self finishAppearanceZoomWithReason:@"complete"];
+    if (!presentationGateActive) {
+        if (e >= 0.999) [self finishAppearanceZoomWithReason:@"complete"];
+        return;
+    }
+    // 模型还没到终点：继续按呈现进度走，不落地。
+    if (rawE < 0.999) return;
+    if (self.appearancePresentationGateStart <= 0) {
+        self.appearancePresentationGateStart = now;
+        // 模型刚到终点时呈现落后了多少（秒）：健康时接近 0；卡顿时就是被门禁
+        // 等回来的那一截。记录一次，落地日志用 presentationLagMs 输出。
+        CFTimeInterval modelElapsed = LCOSLaunchTimelineElapsedForProgress(MIN(1.0, rawE));
+        CFTimeInterval presentedElapsed = LCOSLaunchTimelineElapsedForProgress(MAX(0.0, MIN(1.0, presentationProgress)));
+        if (self.appearanceFastFallback) {
+            CGFloat ratio = kFastDuration / LCOSLaunchTimelineTotalDuration;
+            modelElapsed *= ratio;
+            presentedElapsed *= ratio;
+        }
+        self.appearancePresentationLagAtModelEnd = MAX(0.0, modelElapsed - presentedElapsed);
+    }
+    BOOL markerFull = presentationProgress >= 0.999;
+    BOOL barCaught = [self appearanceBarPresentationCaughtAt:now];
+    if (markerFull && barCaught) {
+        self.appearancePresentationFullTicks += 1;
+    } else {
+        self.appearancePresentationFullTicks = 0;
+        if (!self.appearancePresentationGateHoldLogged) {
+            self.appearancePresentationGateHoldLogged = YES;
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"%@: appearance presentation gate hold marker=%.3f barBlocked=%d barPresented=%.2f lag=%.0fms",
+                self.name, presentationProgress, barCaught ? 0 : 1,
+                [self appearanceBarPresentedAlpha],
+                self.appearancePresentationLagAtModelEnd * 1000.0]];
+        }
+    }
+    // 连续两帧确认呈现真的到了全屏（而非单帧毛刺），才落地。
+    if (self.appearancePresentationFullTicks >= 2) {
+        [self finishAppearanceZoomWithReason:@"complete"];
+        return;
+    }
+    // 0.6 秒兜底：渲染服务器极端情况下不推进呈现标记，也必须落地走旧逻辑，
+    // 不能让黑卡无限停在屏幕上。超时前先把卡摆回全屏，切静态黑时不会缩着。
+    if (self.appearancePresentationGateStart > 0 &&
+        now - self.appearancePresentationGateStart >= 0.60) {
+        self.appearancePresentationGateTimedOut = YES;
+        if (curtain) {
+            UIView *cardHost = curtain.superview ?: self.overlay;
+            CGPoint cardCenter = LCOSConvertPointBetweenViews(task.superview, self.appearanceToCenter, cardHost);
+            [curtain applyScale:1.0 center:cardCenter];
+        }
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"%@: appearance presentation gate timeout marker=%.3f barPresented=%.2f lag=%.0fms waited=%.0fms, fallback",
+            self.name, presentationProgress, [self appearanceBarPresentedAlpha],
+            self.appearancePresentationLagAtModelEnd * 1000.0,
+            (now - self.appearancePresentationGateStart) * 1000.0]];
+        [self finishAppearanceZoomWithReason:@"complete"];
+    }
 }
 
 - (void)stopAppearanceZoom {
@@ -1314,6 +1481,10 @@ static void LCOSCollectGuestSceneViews(UIView *task, UIView **outSceneView, UIVi
     CFTimeInterval anchor = self.appearanceAnchor;
     CFTimeInterval tapElapsed = self.appearanceTapElapsed;
     NSUInteger frames = self.appearanceTickCount;
+    // v1.0.197 呈现门禁判据：在下面清零之前先保存，落地日志统一输出。
+    CFTimeInterval gateStartForLog = self.appearancePresentationGateStart;
+    CFTimeInterval gateLagSecondsForLog = self.appearancePresentationLagAtModelEnd;
+    BOOL gateTimedOutForLog = self.appearancePresentationGateTimedOut;
     [self stopAppearanceZoom];
     self.appearanceTask = nil;
     self.appearanceStartTime = 0;
@@ -1329,6 +1500,11 @@ static void LCOSCollectGuestSceneViews(UIView *task, UIView **outSceneView, UIVi
     self.appearanceLiveLogged = NO;
     self.appearanceGeometryRetried = NO;
     self.appearanceRevealPresentationUntil = 0;
+    self.appearancePresentationGateStart = 0;
+    self.appearancePresentationFullTicks = 0;
+    self.appearancePresentationGateHoldLogged = NO;
+    self.appearancePresentationLagAtModelEnd = 0;
+    self.appearancePresentationGateTimedOut = NO;
     self.appearanceRevealPresentationLogAt = 0;
     self.appearanceRevealRetryPending = NO;
     self.appearanceLiveAlphaStartTime = 0;
@@ -1368,15 +1544,21 @@ static void LCOSCollectGuestSceneViews(UIView *task, UIView **outSceneView, UIVi
     CFTimeInterval finishedAt = CACurrentMediaTime();
     CFTimeInterval elapsed = started > 0 ? (finishedAt - started) : 0.0;
     CFTimeInterval tickSpan = MAX(0.001, elapsed - tapElapsed);
+    CFTimeInterval gateLagMs = gateStartForLog > 0 ? gateLagSecondsForLog * 1000.0 : 0.0;
+    CFTimeInterval gateDelayMs = gateStartForLog > 0
+        ? MAX(0.0, finishedAt - gateStartForLog) * 1000.0 : 0.0;
+    NSString *gateResult = gateTimedOutForLog ? @"timeout"
+        : (gateStartForLog > 0 ? @"pass" : @"none");
+    CGFloat landingBarPresented = [self appearanceBarPresentedAlpha];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"%@: task appearance animated scale=%.3f frame=%@ frames=%lu elapsed=%.3fs adopted=%.0fms card=%d base=%d reason=%@ fps=%.1f worst=%.3fs slow=%lu t=%.3f anchor=%.3f", self.name,
+        @"%@: task appearance animated scale=%.3f frame=%@ frames=%lu elapsed=%.3fs adopted=%.0fms card=%d base=%d reason=%@ fps=%.1f worst=%.3fs slow=%lu t=%.3f anchor=%.3f presentationLagMs=%.0f landingDelayMs=%.0f barPresented=%.2f gate=%@", self.name,
         task.transform.a, NSStringFromCGRect(task.frame), (unsigned long)frames,
         elapsed, tapElapsed * 1000.0,
         finishHadCard ? 1 : 0, finishCardOpaque ? 1 : 0,
         self.appearanceFinishReason ?: @"unspecified",
         (started > 0 && frames > 0) ? (double)frames / tickSpan : 0.0,
         self.appearanceWorstGap, (unsigned long)self.appearanceSlowFrames,
-        finishedAt, anchor]];
+        finishedAt, anchor, gateLagMs, gateDelayMs, landingBarPresented, gateResult]];
     self.appearanceFinishReason = nil;
     // v1.0.196 止血：落地后把 cover 内部（壁纸/页面快照、模糊层、卡底启动图）切成
     // 静态纯黑，仍走原来的揭盖门禁与 0.12s 淡出；不改层级、不撤 cover、不改时长。
@@ -1545,9 +1727,14 @@ static void LCOSCollectGuestSceneViews(UIView *task, UIView **outSceneView, UIVi
 
     CFTimeInterval now = CACurrentMediaTime();
     CFTimeInterval anchor = self.appearanceProbeAnchor;
-    // v1.0.196 屏面旧帧判据：窗口签名与模型值都可能不变，只有导航条呈现层在
-    // 动画结束后从峰值跌回低值（整段旧帧重放）。只在模型稳定 ≥0.8 时统计峰值；
-    // 模型落回 <0.8（正常淡出）就把峰值清零，避免把下一次正常淡入误判成重放。
+    // v1.0.197：旧判据改名 bar-presented-fell-back。窗口签名与模型值都可能不变，
+    // 只有导航条呈现层在动画结束后从峰值跌回低值；单看条不能断言"整屏旧帧"，
+    // 日志里同时带出 cover 呈现标记与整屏呈现 lag，由两项一起判断。
+    CGFloat coverMarker = cover ? [cover presentationMarkerProgress] : -1.0;
+    CFTimeInterval coverLagMs = coverMarker >= 0.0
+        ? (LCOSLaunchTimelineTotalDuration -
+           LCOSLaunchTimelineElapsedForProgress(MIN(1.0, coverMarker))) * 1000.0
+        : -1.0;
     LCOSNavigationBar *bar = [core edgeBar];
     CALayer *barPresentation = (CALayer *)[bar.layer presentationLayer];
     CGFloat barModelAlpha = bar.alpha;
@@ -1566,10 +1753,11 @@ static void LCOSCollectGuestSceneViews(UIView *task, UIView **outSceneView, UIVi
             self.appearanceProbeBarPeakPresented - barPresentedAlpha > 0.25) {
             self.appearanceProbeBarReplayLogged = YES;
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                @"LCOS Probe: screen old frame detected reason=bar-presentation-replay model=%.2f presented=%.2f peak=%.2f anim=%lu key=%@ begin=%.3f px=%.2f t=%.3f",
+                @"LCOS Probe: screen old frame detected reason=bar-presented-fell-back model=%.2f presented=%.2f peak=%.2f anim=%lu key=%@ begin=%.3f px=%.2f marker=%.3f lag=%.0fms t=%.3f",
                 barModelAlpha, barPresentedAlpha, self.appearanceProbeBarPeakPresented,
                 (unsigned long)barAnimationKeys.count, barAnimationKey ?: @"-",
-                barAnimation ? barAnimation.beginTime : 0.0, barPresentedX, now]];
+                barAnimation ? barAnimation.beginTime : 0.0, barPresentedX,
+                coverMarker, coverLagMs, now]];
         }
     } else if (barModelAlpha < 0.8) {
         self.appearanceProbeBarPeakPresented = 0.0;

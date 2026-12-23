@@ -371,7 +371,11 @@ void LCOSBootStepFinish(void) {
             // process, whose task registry actually holds the task. Building a
             // second, empty interaction layer here would swallow those gestures.
             if (!LCOSHasStandardGuestSession()) {
-                [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOSCore: virtual-window guest dormant; host owns navigation t=%.3f", CACurrentMediaTime()]];
+                static BOOL guestDormantLogged = NO;
+                if (!guestDormantLogged) {
+                    guestDormantLogged = YES;
+                    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOSCore: virtual-window guest dormant; host owns navigation t=%.3f", CACurrentMediaTime()]];
+                }
                 // 宿主出场缩放要知道"这个应用的第一帧什么时候上屏"，只有客进程自己知道。
                 LCOSGuestInstallFirstFrameReporter();
                 // 出场圆角也只能由客进程裁：宿主遮罩裁不到跨进程画面。
