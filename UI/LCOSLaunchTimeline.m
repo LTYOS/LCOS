@@ -47,23 +47,6 @@ CGFloat LCOSLaunchTimelineScaleForElapsed(CFTimeInterval elapsed, CGFloat fromSc
                                               fromScale);
 }
 
-CFTimeInterval LCOSLaunchTimelineElapsedForProgress(CGFloat progress) {
-    CGFloat e = MAX(0.0, MIN(1.0, progress));
-    CGFloat t;
-    if (e <= 0.0) {
-        t = 0.0;
-    } else if (e >= 1.0) {
-        t = 1.0;
-    } else if (e < 0.5) {
-        // e = 4t³
-        t = cbrt(e / 4.0);
-    } else {
-        // e = 1 - (2 - 2t)³ / 2 = 1 - 4(1 - t)³
-        t = 1.0 - cbrt(2.0 * (1.0 - e)) / 2.0;
-    }
-    return t * LCOSLaunchTimelineTotalDuration;
-}
-
 CGFloat LCOSLaunchTimelineProgressForElapsed(CFTimeInterval elapsed, CGFloat fromScale) {
     if (elapsed <= 0.0) return 0.0;
     if (elapsed >= LCOSLaunchTimelineTotalDuration) return 1.0;
