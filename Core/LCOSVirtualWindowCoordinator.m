@@ -369,6 +369,46 @@ static void LCOSDockViewDidMoveToSuperview(id self, SEL _cmd) {
     if (self == dockView) [coordinator suppressHostDockViewIfNeededWithTag:@"superview-change"];
 }
 
+// configureParameters: 的 block 由宿主填写，内部通常先调
+// [parameters updateSettingsWithBlock:updateSceneSettings]，再调
+// updateClientSettingsWithBlock:。若直接让宿主先写进真实 parameters，再追加一次
+// updateSettingsWithBlock: 覆盖，参数对象会吃两次 settings 更新（第一次是宿主中间值）。
+// 用一个只接收两个 update 入口的 capture 对象接住宿主 block：把宿主 settings block
+// 与最终值合并进同一个 updateSettingsWithBlock:，第一次写进 parameters 的就是最终值；
+// client settings 原样转发。其它 selector 转发给真实 parameters，不改变宿主语义。
+@interface LCOSSceneParametersCapture : NSObject
+@property (nonatomic, strong) id target;
+@property (nonatomic, strong) NSMutableArray *settingsBlocks;
+@property (nonatomic, strong) NSMutableArray *clientBlocks;
+@end
+
+@implementation LCOSSceneParametersCapture
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _settingsBlocks = [NSMutableArray array];
+        _clientBlocks = [NSMutableArray array];
+    }
+    return self;
+}
+// 宿主一个 configure block 内可能多次调用 update；按序全部收下，稍后原样回放，
+// 不能只留最后一个（前面 block 改的字段会丢）。
+- (void)updateSettingsWithBlock:(void (^)(id))block {
+    if (block) [self.settingsBlocks addObject:[block copy]];
+}
+- (void)updateClientSettingsWithBlock:(void (^)(id))block {
+    if (block) [self.clientBlocks addObject:[block copy]];
+}
+- (BOOL)respondsToSelector:(SEL)selector {
+    if (selector == @selector(updateSettingsWithBlock:) ||
+        selector == @selector(updateClientSettingsWithBlock:)) return YES;
+    return [super respondsToSelector:selector] || [self.target respondsToSelector:selector];
+}
+- (id)forwardingTargetForSelector:(SEL)selector {
+    return self.target;
+}
+@end
+
 @implementation LCOSVirtualWindowCoordinator
 
 + (instancetype)shared {
@@ -1967,46 +2007,6 @@ static void LCOSAppSceneUpdateSettings(id self, SEL _cmd, id block) {
     LCOSSceneConfigureHookInstalled = YES;
     [[LCOSLogManager sharedManager] forceLog:@"LCOS Window: guest scene configure hook installed"];
 }
-
-// configureParameters: 的 block 由宿主填写，内部通常先调
-// [parameters updateSettingsWithBlock:updateSceneSettings]，再调
-// updateClientSettingsWithBlock:。若直接让宿主先写进真实 parameters，再追加一次
-// updateSettingsWithBlock: 覆盖，参数对象会吃两次 settings 更新（第一次是宿主中间值）。
-// 用一个只接收两个 update 入口的 capture 对象接住宿主 block：把宿主 settings block
-// 与最终值合并进同一个 updateSettingsWithBlock:，第一次写进 parameters 的就是最终值；
-// client settings 原样转发。其它 selector 转发给真实 parameters，不改变宿主语义。
-@interface LCOSSceneParametersCapture : NSObject
-@property (nonatomic, strong) id target;
-@property (nonatomic, strong) NSMutableArray *settingsBlocks;
-@property (nonatomic, strong) NSMutableArray *clientBlocks;
-@end
-
-@implementation LCOSSceneParametersCapture
-- (instancetype)init {
-    self = [super init];
-    if (self) {
-        _settingsBlocks = [NSMutableArray array];
-        _clientBlocks = [NSMutableArray array];
-    }
-    return self;
-}
-// 宿主一个 configure block 内可能多次调用 update；按序全部收下，稍后原样回放，
-// 不能只留最后一个（前面 block 改的字段会丢）。
-- (void)updateSettingsWithBlock:(void (^)(id))block {
-    if (block) [self.settingsBlocks addObject:[block copy]];
-}
-- (void)updateClientSettingsWithBlock:(void (^)(id))block {
-    if (block) [self.clientBlocks addObject:[block copy]];
-}
-- (BOOL)respondsToSelector:(SEL)selector {
-    if (selector == @selector(updateSettingsWithBlock:) ||
-        selector == @selector(updateClientSettingsWithBlock:)) return YES;
-    return [super respondsToSelector:selector] || [self.target respondsToSelector:selector];
-}
-- (id)forwardingTargetForSelector:(SEL)selector {
-    return self.target;
-}
-@end
 
 static void LCOSFBSceneConfigureParameters(id self, SEL _cmd, id block) {
     if (!orig_fbsceneConfigureParameters) return;
