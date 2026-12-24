@@ -25,6 +25,9 @@
 //  热启动的 task 层共用同一组关键帧），壳层不再用显示链接逐帧写模型、不再有
 //  交接/接管帧；时间基准就是点击那一刻，动画组起播时把 beginTime 统一加上
 //  FirstFrameDelay。
+//  v1.0.199 起动画组与关键帧 removedOnCompletion=YES，撤销前先失效回调 token；
+//  不再有 finished=NO 的续接帧。手势在出场中途接管时，按两段手势曲线反解当前
+//  presentation 的进度 p0，从 S0 继续拖动。
 //
 //  回桌面是同一条轴反过来（总 0.28 秒，见 LCOSShellController+Edge.m）：
 //  alpha 1 一路缩到最小卡片，再缩到图标大小、同时 alpha 1 → 0。

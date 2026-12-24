@@ -5,7 +5,7 @@
 //  卡片本体。几何见头文件：固定比例 440×956、固定圆角 62、只做等比缩放。
 //  v1.0.198 起这里只有三组东西：
 //   1. 唯一一组 CAAnimationGroup（transform.scale + position + opacity），同一组
-//      keyTimes、同一个 beginTime、同一个 duration；fillMode=both、removedOnCompletion=NO。
+//      keyTimes、同一个 beginTime、同一个 duration；fillMode=both、removedOnCompletion=YES。
 //      主线程被宿主建窗占住时渲染服务器照走，模型直接是终点，没有逐帧接管/交接；
 //   2. 卡底：**纯黑**（v1.0.180 起不再用图标主色）；应用有启动图时，启动图直接
 //      写进黑底把它覆盖（启动图在桌面空闲时预热缓存，点击后不再同步渲染）。整张卡
@@ -199,7 +199,7 @@ static __weak LCOSLaunchCurtain *LCOSMountedCurtain = nil;
         animation.duration = duration;
         animation.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear];
         animation.fillMode = kCAFillModeBoth;
-        animation.removedOnCompletion = NO;
+        animation.removedOnCompletion = YES;
         return animation;
     };
     CAAnimationGroup *group = [CAAnimationGroup animation];
@@ -211,13 +211,13 @@ static __weak LCOSLaunchCurtain *LCOSMountedCurtain = nil;
     group.duration = duration;
     group.beginTime = beginTime > 0 ? beginTime : CACurrentMediaTime() + LCOSLaunchTimelineFirstFrameDelay;
     group.fillMode = kCAFillModeBoth;
-    group.removedOnCompletion = NO;
+    group.removedOnCompletion = YES;
     group.delegate = delegate;
     self.animationBeginTime = group.beginTime;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    // 模型直接写成终点：动画组自带 beginTime/fillMode，空档里顶第 0 帧，
-    // 完成后停在终点；任何时刻撤组都只会看到全屏终点。
+    // 模型直接写成终点：动画组自带 beginTime/fillMode，空档里顶第 0 帧；
+    // removedOnCompletion=YES，自然结束或被撤组后都只会看到全屏终点。
     self.layer.transform = CATransform3DIdentity;
     self.layer.position = toCenter;
     self.layer.opacity = 1.0f;

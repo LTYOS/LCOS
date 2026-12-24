@@ -17,6 +17,7 @@
 #import "LCOSLauncherView.h"
 #import "LCOSVirtualWindowCoordinator.h"
 #import "LCOSLaunchTimeline.h"
+#import "LCOSLaunchProbe.h"
 #import <QuartzCore/QuartzCore.h>
 #import <math.h>
 
@@ -84,6 +85,30 @@ static void LCOSInstallHomeAlphaFade(UIView *task, CGFloat startFraction, CFTime
 }
 
 
+// 手势缩放/进度互转（v1.0.199）：与 updateInteractiveProgress 共用同一条两段曲线。
+// p∈[0,1]：全屏(1) → 卡片位(LCOSSwitcherCardScale)；p∈[1,1.5]：卡片位 → 最小卡(0.25)。
+static CGFloat LCOSGestureScaleForProgress(CGFloat progress, CGFloat cardScale) {
+    if (progress <= 1.0) return 1.0 - (1.0 - cardScale) * MAX(0.0, progress);
+    return MAX(LCOSLaunchTimelineMinCardScale,
+               cardScale + (LCOSLaunchTimelineMinCardScale - cardScale) * MIN(1.0, (progress - 1.0) / 0.5));
+}
+
+// 热出场中途被手势接管时，presentation 只给得到当前缩放 S0；这里反解它在两段曲线上
+// 对应的进度 p0，之后拖动从 p0 继续，接管那一帧不会跳回"全屏进度 0"。
+static CGFloat LCOSGestureProgressForScale(CGFloat scale, CGFloat cardScale) {
+    if (scale >= cardScale) {
+        CGFloat span = 1.0 - cardScale;
+        if (span < 0.001) return 0.0;
+        return MAX(0.0, MIN(1.0, (1.0 - scale) / span));
+    }
+    if (scale > LCOSLaunchTimelineMinCardScale) {
+        CGFloat span = cardScale - LCOSLaunchTimelineMinCardScale;
+        if (span < 0.001) return 1.0;
+        return 1.0 + ((cardScale - scale) / span) * 0.5;
+    }
+    return 1.5;
+}
+
 @implementation LCOSShellController (Edge)
 
 // 真正开始一次转场：点按路径不会走到这里。
@@ -108,15 +133,43 @@ static void LCOSInstallHomeAlphaFade(UIView *task, CGFloat startFraction, CFTime
         return;
     }
     self.transitionActive = YES;
+    // v1.0.199：出场还在跑就起手边缘手势，先按冷/热与是否揭盖移交 appearance：
+    //  - 冷未揭盖：任务 alpha=0、卡还在屏上。只记 pending，不写任务/桌面/窗口/几何，
+    //    不起手势缩放；仍按住期间揭盖或兜底露出都按正常出场继续，抬手再判。
+    //  - 冷已揭盖（0.12s 淡出中）：只结束 appearance 逻辑，不写任务几何/alpha，也不撤
+    //    正在淡出的卡（由淡出 completion 按 appearanceCurtainView == curtain 自清理）。
+    //  - 热出场：采样 presentation 写回模型当拖动起点、失效回调 token、撤协调器时间轴。
+    if (taskOnStage && self.appearanceActive) {
+        if (self.appearanceCold) {
+            if (!self.appearanceCurtainRevealed) {
+                self.coldLaunchSwipePending = YES;
+                self.transitionActive = YES;
+                [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                    @"%@: cold launch swipe pending arm (unrevealed card) travel=%.0f t=%.3f",
+                    self.name, self.travel, CACurrentMediaTime()]];
+                return;
+            }
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"%@: cold launch swipe handoff (revealed fade) task=%@ t=%.3f",
+                self.name, NSStringFromClass(self.activeTask.class), CACurrentMediaTime()]];
+            [LCOSLaunchCoordinator invalidateLaunchAnimationWithReason:@"gesture-handoff"];
+            [self stopAppearanceFinishProbe];
+            [LCOSVirtualWindowCoordinator shared].appearanceZoomActive = NO;
+            LCOSLaunchProbeEnd(@"gesture-handoff");
+            [self resetAppearanceState];
+        } else {
+            [self handoffHotAppearanceForGesture];
+        }
+    }
     [self prepareTaskStage];
     if (self.hasActiveTask && !self.taskState) {
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: edge begin rejected (no verified task stage)", self.name]];
         [self resetTransition];
         return;
     }
-    // 起手就关掉应用所在窗口的交互：dwell 到点把后台拉起来时，那根手指还在按着，
-    // 它的后续事件仍然属于应用窗口。呈现后台前会先恢复成 YES，再由触摸幕统一接管，
-    // 所以后台收尾记录到的原值不会是被关掉的状态。
+    // 起手就关掉应用所在窗口的交互：手势期间后续触摸事件由 overlay 的识别器接管。
+    // 呈现后台前会先恢复成 YES，再由触摸幕统一接管，所以后台收尾记录到的原值
+    // 不会是被关掉的状态。
     UIWindow *taskWindow = self.activeTask.window;
     if (taskWindow) {
         self.edgeBlockedTaskWindow = taskWindow;
@@ -136,6 +189,57 @@ static void LCOSInstallHomeAlphaFade(UIView *task, CGFloat startFraction, CFTime
     // 接下来这 0.26 秒是我们自己在改任务 transform：让原生回弹看门狗让路。
     [[LCOSVirtualWindowCoordinator shared] noteInteractiveTransition];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: navigation began", self.name]];
+}
+
+// 热出场途中起手边缘手势（v1.0.199）：动画组此刻的 presentation 只给得到中间态，
+// 先把 S0/C0/A0 采样写回模型作为拖动起点，再失效回调 token、撤协调器时间轴（含任务层
+// 动画组）；之后 armEdgeTransition 会照常 prepareTaskStage（记录规范全屏 taskState）。
+- (void)handoffHotAppearanceForGesture {
+    UIView *task = self.appearanceTask ?: self.activeTask;
+    if (!task) return;
+    CALayer *presented = (CALayer *)[task.layer presentationLayer];
+    CGFloat s0 = task.transform.a;
+    CGPoint c0 = task.center;
+    CGFloat a0 = task.alpha;
+    if (presented) {
+        CGFloat m11 = presented.transform.m11;
+        if (isfinite(m11) && m11 > 0.02) s0 = m11;
+        CGPoint pos = presented.position;
+        if (isfinite(pos.x) && isfinite(pos.y)) c0 = pos;
+        CGFloat opacity = presented.opacity;
+        if (isfinite(opacity)) a0 = opacity;
+    }
+    if (!isfinite(s0) || s0 <= 0.02) s0 = 1.0;
+    if (s0 > 1.0) s0 = 1.0;
+    if (!isfinite(c0.x) || !isfinite(c0.y)) c0 = task.center;
+    if (!isfinite(a0)) a0 = 1.0;
+    a0 = MAX(0.0, MIN(1.0, a0));
+    CGFloat p0 = LCOSGestureProgressForScale(s0, LCOSSwitcherCardScale);
+    self.gestureBaseScale = s0;
+    self.gestureBaseProgress = p0;
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"%@: hot appearance handoff to gesture S0=%.4f C0={%.1f,%.1f} A0=%.2f p0=%.3f task=%@ t=%.3f",
+        self.name, s0, c0.x, c0.y, a0, p0,
+        NSStringFromClass(task.class), CACurrentMediaTime()]];
+    // 先失效回调：下面撤动画组时 CA 发出的 finished=NO 只会被 token 丢弃，不会续接/落地。
+    [LCOSLaunchCoordinator invalidateLaunchAnimationWithReason:@"gesture-handoff"];
+    [self stopAppearanceFinishProbe];
+    // 同一 disableActions 事务：模型写回采样值，并撤掉协调器装在任务层上的动画组
+    // （含 curtain 时间轴与 observer）。组已 removedOnCompletion=YES，先撤组再写模型
+    // 会瞬间跳回全屏终点，所以模型必须和撤组同一事务提交。
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    [UIView performWithoutAnimation:^{
+        task.transform = CGAffineTransformMakeScale(s0, s0);
+        task.center = c0;
+        task.alpha = a0;
+    }];
+    [LCOSLaunchCoordinator cancelLaunchCurtain];
+    [CATransaction commit];
+    [CATransaction flush];
+    [LCOSVirtualWindowCoordinator shared].appearanceZoomActive = NO;
+    LCOSLaunchProbeEnd(@"gesture-handoff");
+    [self resetAppearanceState];
 }
 
 - (void)handleEdge:(UIPanGestureRecognizer *)gesture {
@@ -173,7 +277,6 @@ static void LCOSInstallHomeAlphaFade(UIView *task, CGFloat startFraction, CFTime
             self.edgeGestureActive = YES;
         }
         self.launchingBackground = NO;
-        self.dwellReached = NO;
         self.openingSwitcher = NO;
         // 桌面且没有后台任务：不打开后台，但桌面页照样跟着滑动缩小（不出模糊），松手回 100%。
         if (self.isDesktopFrontmost && ![self.tasks hasRunningTasksFromLCOS:self.fromLCOS]) {
@@ -212,10 +315,17 @@ static void LCOSInstallHomeAlphaFade(UIView *task, CGFloat startFraction, CFTime
             [self armEdgeTransition];
             if (!self.transitionActive) return;
         }
+        if (self.coldLaunchSwipePending) {
+            // 冷启动未揭盖的起手：只记位移，不碰任务/卡/桌面/窗口，也不起 updateInteractiveProgress。
+            BOOL rejected = translation.x >= -1 || fabs(translation.y) > fabs(translation.x) * 2.0;
+            self.travel = rejected ? 0 : MAX(0, -translation.x);
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"%@: cold launch swipe pending travel=%.1f state=changed t=%.3f",
+                self.name, self.travel, CACurrentMediaTime()]];
+            return;
+        }
         if (translation.x >= -1 || fabs(translation.y) > fabs(translation.x) * 2.0) {
             self.travel = 0;
-            [self cancelDwell];
-            self.dwellReached = NO;
             return;
         }
         self.travel = MAX(0, -translation.x);
@@ -239,7 +349,6 @@ static void LCOSInstallHomeAlphaFade(UIView *task, CGFloat startFraction, CFTime
         gesture.state == UIGestureRecognizerStateCancelled ||
         gesture.state == UIGestureRecognizerStateFailed) {
         self.edgeGestureActive = NO;
-        [self cancelDwell];
         if (self.emptyDesktopSwipe) {
             self.emptyDesktopSwipe = NO;
             [[LCOSCore sharedInstance] setDesktopPageScale:1.0 animated:YES duration:0.20];
@@ -264,12 +373,41 @@ static void LCOSInstallHomeAlphaFade(UIView *task, CGFloat startFraction, CFTime
             return;
         }
         if (consumed) {
-            // 这次手势在 Changed 里已经进了后台（dwell 到点），抬手只收尾。
+            // 这次手势在 Changed 里已经进了后台，抬手只收尾。
             // 以前这里会掉进下面的分支：背景页已经可见，于是把整段位移当成
             // "后台右滑回桌面"，刚打开的后台被同一根手指关掉。
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
                 @"%@: edge gesture consumed (background presented mid-gesture)", self.name]];
             [self resetTransition];
+            return;
+        }
+        if (self.coldLaunchSwipePending) {
+            // 冷启动未揭盖时起手的手势单独收尾（v1.0.199）：
+            //  - 仍冷未揭盖且判回桌面 → returnHome（内部 abort 不露任务、不播 shrink）；
+            //  - 已揭盖/落地/兜底露出且判回桌面 → returnHome（无 taskState 也隐藏任务）；
+            //  - 其余只 resetTransition，启动按原路径继续。
+            // 绝不走 finishTransitionHome:NO：那会把 alpha=0 的任务弹成全屏或写坏几何。
+            BOOL stillPending = self.appearanceActive && self.appearanceCold && !self.appearanceCurtainRevealed;
+            BOOL revealed = self.appearanceCurtainRevealed;
+            BOOL active = self.appearanceActive;
+            BOOL ended = gesture.state == UIGestureRecognizerStateEnded;
+            CGFloat velocity = [gesture velocityInView:self.overlay].x;
+            CGFloat distance = MAX(48.0, self.overlay.bounds.size.width * 0.24);
+            CGFloat progress = self.travel / distance;
+            CGFloat cardScale = LCOSSwitcherCardScale;
+            CGFloat appliedScale = LCOSGestureScaleForProgress(progress, cardScale);
+            CGFloat band = (1.0 - cardScale) * 0.5;
+            BOOL fast = self.travel > 24 && velocity < -120;
+            BOOL home = ended && !self.launchingBackground && (fast || appliedScale < cardScale - band);
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"%@: cold launch swipe ended state=%ld stillPending=%d revealed=%d active=%d travel=%.0f home=%d velocity=%.0f t=%.3f",
+                self.name, (long)gesture.state, stillPending ? 1 : 0, revealed ? 1 : 0,
+                active ? 1 : 0, self.travel, home ? 1 : 0, velocity, CACurrentMediaTime()]];
+            if (home) {
+                [self returnHome];
+            } else {
+                [self resetTransition];
+            }
             return;
         }
         if (!self.transitionActive) {
@@ -295,23 +433,16 @@ static void LCOSInstallHomeAlphaFade(UIView *task, CGFloat startFraction, CFTime
             }
             return;
         }
-        self.dwellReached = NO;
         CGFloat velocity = [gesture velocityInView:self.overlay].x;
         BOOL ended = gesture.state == UIGestureRecognizerStateEnded;
-        // 松手结果只看缩放到哪一档（p＝0 全屏，1＝卡片位）：
-        //   p < 0.2           → 回应用（几乎没缩，约 26pt）
-        //   0.2 ≤ p ≤ 1.5     → 进后台，抬手立即进
-        //   p > 1.5           → 回桌面（已经缩过卡片位一大截）
-        // 快速左滑仍然直接回桌面，和以前一致。
-        CGFloat progress = [self interactiveProgress];
-        // 松手只看"应用当前缩放到多大"（与 updateInteractiveProgress 同一条曲线）：
-        // 卡片位 = LCOSSwitcherCardScale。收到卡片的一半以内 → 回应用；
+        // 松手结果只看缩放到哪一档（p＝0 全屏，1＝卡片位，1.5＝最小卡）：
         // 卡片位上下各半个档 → 进后台；缩过卡片位再半个档 → 回桌面。
+        // v1.0.199：进度从手势基线（热出场接管为 p0，正常起手为 0）续算，appliedScale
+        // 与 updateInteractiveProgress 用同一条曲线，并且不超过接管瞬间的 S0。
+        CGFloat progress = self.gestureBaseProgress + [self interactiveProgress];
         CGFloat cardScale = LCOSSwitcherCardScale;
-        CGFloat appliedScale = (progress <= 1.0)
-            ? 1.0 - (1.0 - cardScale) * progress
-            : MAX(LCOSLaunchTimelineMinCardScale,
-                  cardScale + (LCOSLaunchTimelineMinCardScale - cardScale) * MIN(1.0, (progress - 1.0) / 0.5));
+        CGFloat appliedScale = LCOSGestureScaleForProgress(progress, cardScale);
+        if (appliedScale > self.gestureBaseScale) appliedScale = self.gestureBaseScale;
         CGFloat band = (1.0 - cardScale) * 0.5;
         BOOL backToApp = appliedScale > 1.0 - band;
         BOOL backHomeScale = appliedScale < cardScale - band;
@@ -350,19 +481,13 @@ static void LCOSInstallHomeAlphaFade(UIView *task, CGFloat startFraction, CFTime
     if (self.isBackgroundVisible || self.launchingBackground) return;
     // 跟手全程都让看门狗让路，否则它每 50ms 把我们刚缩好的视图掰回 1.0。
     [[LCOSVirtualWindowCoordinator shared] noteInteractiveTransition];
-    // 跟手缩放：进度只由位移决定。以前 dwell 一到就整段 return，视图会先弹回
-    // 1.0 再进后台，看起来像"按了没反应，然后突然跳一下"。
-    CGFloat progress = [self interactiveProgress];
-    // p=1 正好缩到卡片位；继续往下拖到 p=1.5 缩到最小卡片（0.25）。
-    // 下限就是起播那张卡的起点：两个方向在同一个尺寸上交接。
+    // 跟手缩放：进度 = 手势基线 + 位移。热出场中途接管时基线为反解出来的 p0，
+    // 正常起手为 0；p=1 正好缩到卡片位，继续往下拖到 p=1.5 缩到最小卡片（0.25）。
+    CGFloat progress = self.gestureBaseProgress + [self interactiveProgress];
     CGFloat cardScale = LCOSSwitcherCardScale;
-    CGFloat scale = 1.0;
-    if (progress <= 1.0) {
-        scale = 1.0 - (1.0 - cardScale) * progress;
-    } else {
-        scale = MAX(LCOSLaunchTimelineMinCardScale,
-                    cardScale + (LCOSLaunchTimelineMinCardScale - cardScale) * MIN(1.0, (progress - 1.0) / 0.5));
-    }
+    CGFloat scale = LCOSGestureScaleForProgress(progress, cardScale);
+    // 热出场中途接管：拖动只许继续缩小，不能比接管那一帧的 S0 更大。
+    if (scale > self.gestureBaseScale) scale = self.gestureBaseScale;
     self.activeTask.transform = CGAffineTransformMakeScale(scale, scale);
     self.activeTask.alpha = 1;
     // 圆角只有客进程窗口一个 owner（常驻 62，屏幕上看到的是 62 × 当前缩放）。
@@ -377,10 +502,17 @@ static void LCOSInstallHomeAlphaFade(UIView *task, CGFloat startFraction, CFTime
         // 任务层下面，应用一铺满就看不见了——以前那层"按住材质、等应用铺满再淡出"
         // 的尾巴（0.12 秒淡出 + 0.16 秒后清理）连同材质一起删掉。
         CGAffineTransform original = self.taskState ? [self.taskState[@"transform"] CGAffineTransformValue] : CGAffineTransformIdentity;
+        CGPoint originalCenter = self.taskState ? [self.taskState[@"center"] CGPointValue] : self.activeTask.center;
         CGFloat originalAlpha = self.taskState ? [self.taskState[@"alpha"] doubleValue] : 1;
         CGFloat originalRadius = self.taskState ? [self.taskState[@"radius"] doubleValue] : 0;
+        // v1.0.199：取消回应用同时写 transform/center/alpha/圆角；center 回 taskState 里
+        // 记录的规范全屏中心（prepareTaskStage 不再记接管瞬间的 S0/C0/A0）。
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"%@: edge cancel return to app center={%.1f,%.1f} transform=%.3f alpha=%.2f t=%.3f",
+            self.name, originalCenter.x, originalCenter.y, original.a, originalAlpha, CACurrentMediaTime()]];
         [UIView animateWithDuration:0.20 animations:^{
             self.activeTask.transform = original;
+            self.activeTask.center = originalCenter;
             self.activeTask.alpha = originalAlpha;
             self.activeTask.layer.cornerRadius = originalRadius;
             self.navigationBar.transform = CGAffineTransformIdentity;

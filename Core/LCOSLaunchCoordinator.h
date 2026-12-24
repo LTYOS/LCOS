@@ -59,6 +59,9 @@ NS_ASSUME_NONNULL_BEGIN
 + (void)setLandingObserver:(nullable id<LCOSLaunchLandingObserver>)observer;
 /// 立刻撤掉（启动失败、被新一次启动顶掉、超时、进后台）。
 + (void)cancelLaunchCurtain;
+/// 只失效当前安装的回调 token（不撤动画/不清时间轴）：壳层接管或异常收尾时先调它，
+/// 之后旧动画组迟到的回调（含 finished=NO）只会被记录并丢弃（v1.0.199）。
++ (void)invalidateLaunchAnimationWithReason:(NSString *)reason;
 
 /// 桌面空闲时预热冷启动覆盖层（拍快照前的空窗口）与各应用启动图缓存。
 /// 点击后不再同步渲染启动图；调用多次安全。
