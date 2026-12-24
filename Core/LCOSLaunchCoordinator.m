@@ -458,23 +458,25 @@ static void LCOSLaunchStepClear(void) {
 //     同一组 keyTimes、同一个 beginTime、同一个 duration，fillMode=both；
 //   - 模型直接写终点（全屏 identity / toCenter / alpha 1）；动画组自己从起点走到终点，
 //     没有逐帧写模型、没有交接、没有第二条时间轴；
-//   - 落地只由动画组的 -animationDidStop:finished: 触发（reason=animation-complete）；
-//   - finished=NO 且呈现还没到终点时，只允许按当前 presentationLayer 换一条剩余时长的
-//     CA 关键帧（beginTime=now），绝不逐帧写模型。
+//   - 落地只由动画组的 -animationDidStop:finished: 触发（reason=animation-complete）。
+// v1.0.199：撤组即干净收尾。
+//   - 动画组和三个关键帧都是 removedOnCompletion=YES：自然结束或被撤掉后图层只剩模型终点，
+//     不再有 finished=NO 的残留动画被"续接"（v1.0.198 首次真机失败的根因）；
+//   - 回调只认安装时发的 LCOSLaunchAnimationToken（身份 + generation + cold），旧组/旧 token
+//     的 start/stop 一律丢弃并记日志；主动撤销前先失效 token；
+//   - 只有 finished=YES 才算落地；finished=NO 只记日志丢弃，未落地由壳层 4s 兜底露出。
 // 时长、最小卡片、淡入段都在 UI/LCOSLaunchTimeline.h：冷卡、热 task、桌面页缩放、回桌面
 // 落地只认那一个真源。这里只留采样密度。
 static const NSInteger kLCOSCurtainSteps = 30;   // 11ms 一个采样，比 120Hz 还密
 static NSString *const LCOSLaunchTaskAnimationKey = @"lcos.launch.task.group";
 
 /// 一组 CA 关键帧（三个 keyPath 共用同一组 keyTimes / duration / beginTime）。
-/// startAlpha < 0：opacity 走行程淡入曲线（冷卡与热 task 同一套）；否则从 startAlpha 淡到 1
-/// （finished=NO 的剩余动画续接用）。
+/// opacity 走行程淡入曲线（冷卡与热 task 同一套）；removedOnCompletion=YES 让撤组后只剩模型终点。
 static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fromScale,
                                                   CGPoint toCenter, CFTimeInterval duration,
                                                   NSInteger steps, CFTimeInterval beginTime,
-                                                  CGFloat startAlpha, id delegate) {
+                                                  id delegate) {
     if (steps < 2 || duration <= 0) return nil;
-    BOOL fadeByTravel = startAlpha < 0;
     NSUInteger count = (NSUInteger)steps + 1;
     NSMutableArray<NSNumber *> *times = [NSMutableArray arrayWithCapacity:count];
     NSMutableArray<NSNumber *> *scales = [NSMutableArray arrayWithCapacity:count];
@@ -485,9 +487,7 @@ static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fr
         CFTimeInterval elapsed = t * duration;
         CGFloat eased = LCOSLaunchTimelineEased(t);
         CGFloat scale = fromScale + (1.0 - fromScale) * eased;
-        CGFloat alpha = fadeByTravel
-            ? LCOSLaunchTimelineCardAlphaForElapsed(elapsed, fromScale)
-            : startAlpha + (1.0 - startAlpha) * eased;
+        CGFloat alpha = LCOSLaunchTimelineCardAlphaForElapsed(elapsed, fromScale);
         [times addObject:@(t)];
         [scales addObject:@(scale)];
         [alphas addObject:@(alpha)];
@@ -502,7 +502,7 @@ static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fr
         animation.duration = duration;
         animation.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear];
         animation.fillMode = kCAFillModeBoth;
-        animation.removedOnCompletion = NO;
+        animation.removedOnCompletion = YES;
         return animation;
     };
     CAAnimationGroup *group = [CAAnimationGroup animation];
@@ -514,21 +514,21 @@ static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fr
     group.duration = duration;
     group.beginTime = beginTime;
     group.fillMode = kCAFillModeBoth;
-    group.removedOnCompletion = NO;
+    group.removedOnCompletion = YES;
     group.delegate = delegate;
     return group;
 }
 
-@interface LCOSLaunchTimelineState : NSObject <CAAnimationDelegate>
+@interface LCOSLaunchTimelineState : NSObject
 @property (nonatomic, assign) NSUInteger generation;
 @property (nonatomic, assign) BOOL active;
 @property (nonatomic, assign) BOOL cold;
 @property (nonatomic, assign) BOOL landed;
-@property (nonatomic, assign) BOOL continued;
 @property (nonatomic, strong, nullable) LCOSLaunchCurtain *curtain;
 @property (nonatomic, weak, nullable) UIView *task;
 @property (nonatomic, weak, nullable) id<LCOSLaunchLandingObserver> observer;
-@property (nonatomic, strong, nullable) CAAnimation *currentGroup;
+@property (nonatomic, strong, nullable) id currentToken;
+@property (nonatomic, assign) NSUInteger animationTokenGeneration;
 @property (nonatomic, assign) CFTimeInterval tapTime;
 @property (nonatomic, assign) CFTimeInterval beginTime;
 @property (nonatomic, assign) CFTimeInterval duration;
@@ -540,7 +540,20 @@ static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fr
 - (void)reset;
 - (void)startColdAnimation;
 - (void)startHotAnimation;
-- (void)installReplacementWithScale:(CGFloat)scale center:(CGPoint)center alpha:(CGFloat)alpha;
+- (id)installToken;
+- (void)invalidateTokenWithReason:(NSString *)reason;
+- (void)token:(id)token didStartAnimation:(CAAnimation *)anim;
+- (void)token:(id)token didStopAnimation:(CAAnimation *)anim finished:(BOOL)finished;
+@end
+
+/// 一次动画组安装的收据（CAAnimationGroup 的 delegate 只认它）。
+/// 回调先核对 token 身份、generation 和 timeline.active；任何主动撤销都会先失效 token，
+/// 旧组迟到的 animationDidStart:/animationDidStop:finished: 只会被记录并丢弃，
+/// 不会触发"续接"，也不会误报落地。
+@interface LCOSLaunchAnimationToken : NSObject <CAAnimationDelegate>
+@property (nonatomic, weak, nullable) LCOSLaunchTimelineState *timeline;
+@property (nonatomic, assign) NSUInteger generation;
+@property (nonatomic, assign) BOOL cold;
 @end
 
 @implementation LCOSLaunchTimelineState
@@ -556,14 +569,13 @@ static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fr
 }
 
 - (void)reset {
+    [self invalidateTokenWithReason:@"reset"];
     self.generation += 1;
     self.active = NO;
     self.cold = NO;
     self.landed = NO;
-    self.continued = NO;
     self.curtain = nil;
     self.task = nil;
-    self.currentGroup = nil;
     self.tapTime = 0;
     self.beginTime = 0;
     self.duration = LCOSLaunchTimelineTotalDuration;
@@ -584,104 +596,170 @@ static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fr
     return self.cold ? (UIView *)self.curtain : (UIView *)self.task;
 }
 
+- (LCOSLaunchAnimationToken *)installToken {
+    if (self.currentToken) {
+        LCOSLaunchAnimationToken *old = (LCOSLaunchAnimationToken *)self.currentToken;
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Launch: animation token invalidated reason=replaced gen=%lu cold=%d t=%.3f",
+            (unsigned long)old.generation, old.cold ? 1 : 0, CACurrentMediaTime()]];
+        old.timeline = nil;
+        self.currentToken = nil;
+    }
+    self.animationTokenGeneration += 1;
+    LCOSLaunchAnimationToken *token = [[LCOSLaunchAnimationToken alloc] init];
+    token.timeline = self;
+    token.generation = self.animationTokenGeneration;
+    token.cold = self.cold;
+    self.currentToken = token;
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Launch: animation token installed gen=%lu cold=%d t=%.3f",
+        (unsigned long)token.generation, token.cold ? 1 : 0, CACurrentMediaTime()]];
+    return token;
+}
+
+- (void)invalidateTokenWithReason:(NSString *)reason {
+    LCOSLaunchAnimationToken *token = (LCOSLaunchAnimationToken *)self.currentToken;
+    if (!token) return;
+    self.currentToken = nil;
+    token.timeline = nil;
+    self.animationTokenGeneration += 1;
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Launch: animation token invalidated reason=%@ gen=%lu cold=%d t=%.3f",
+        reason.length ? reason : @"unspecified",
+        (unsigned long)token.generation, token.cold ? 1 : 0, CACurrentMediaTime()]];
+}
+
 - (void)startColdAnimation {
     LCOSLaunchCurtain *curtain = self.curtain;
     if (!curtain) return;
-    self.currentGroup = [curtain startLaunchAnimationFromCenter:self.fromCenter
-                                                      fromScale:self.fromScale
-                                                       toCenter:self.toCenter
-                                                       duration:self.duration
-                                                          steps:kLCOSCurtainSteps
-                                                      beginTime:self.beginTime
-                                                       delegate:self];
+    LCOSLaunchAnimationToken *token = (LCOSLaunchAnimationToken *)[self installToken];
+    (void)[curtain startLaunchAnimationFromCenter:self.fromCenter
+                                        fromScale:self.fromScale
+                                         toCenter:self.toCenter
+                                         duration:self.duration
+                                            steps:kLCOSCurtainSteps
+                                        beginTime:self.beginTime
+                                         delegate:token];
 }
 
 - (void)startHotAnimation {
     UIView *task = self.task;
     if (!task) return;
+    LCOSLaunchAnimationToken *token = (LCOSLaunchAnimationToken *)[self installToken];
     CAAnimationGroup *group = LCOSLaunchAnimationGroup(self.fromCenter, self.fromScale, self.toCenter,
                                                        self.duration, kLCOSCurtainSteps, self.beginTime,
-                                                       -1.0, self);
-    if (!group) return;
+                                                       token);
+    if (!group) {
+        [self invalidateTokenWithReason:@"group-build-failed"];
+        return;
+    }
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    // 模型恒全屏：动画组自带 beginTime/fillMode，任何时刻撤组都只会看到全屏终点。
+    // 模型恒全屏：动画组自带 beginTime/fillMode；removedOnCompletion=YES，任何时刻撤组
+    // 或动画自然结束后，图层只剩全屏终点。
     task.layer.transform = CATransform3DIdentity;
     task.layer.position = self.toCenter;
     task.layer.opacity = 1.0f;
     [CATransaction commit];
     [task.layer addAnimation:group forKey:LCOSLaunchTaskAnimationKey];
-    self.currentGroup = group;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launch: task animation armed from=%@ scale=%.3f to=%@ begin=%.3f total=%.2fs t=%.3f",
+        @"LCOS Launch: task animation armed from=%@ scale=%.3f to=%@ begin=%.3f total=%.2fs gen=%lu t=%.3f",
         NSStringFromCGPoint(self.fromCenter), self.fromScale, NSStringFromCGPoint(self.toCenter),
-        self.beginTime, self.duration, CACurrentMediaTime()]];
+        self.beginTime, self.duration, (unsigned long)token.generation, CACurrentMediaTime()]];
 }
 
-- (void)installReplacementWithScale:(CGFloat)scale center:(CGPoint)center alpha:(CGFloat)alpha {
-    UIView *target = [self targetView];
-    if (!target) return;
-    CGFloat span = 1.0 - self.fromScale;
-    CGFloat progress = span > 0.001 ? (scale - self.fromScale) / span : 1.0;
-    progress = MAX(0.0, MIN(1.0, progress));
-    CFTimeInterval remaining = MAX(0.06, self.duration * (1.0 - progress));
-    CFTimeInterval now = CACurrentMediaTime();
-    CAAnimationGroup *group = LCOSLaunchAnimationGroup(center, scale, self.toCenter,
-                                                       remaining, kLCOSCurtainSteps, now,
-                                                       alpha, self);
-    if (!group) return;
-    self.continued = YES;
-    self.currentGroup = group;
+- (void)token:(LCOSLaunchAnimationToken *)token didStartAnimation:(CAAnimation *)anim {
+    NSString *discard = nil;
+    if (!self.active) discard = @"inactive";
+    else if (token != self.currentToken) discard = @"identity";
+    else if (token.generation != self.animationTokenGeneration) discard = @"generation";
     NSString *key = self.cold ? @"lcos.curtain.launch" : LCOSLaunchTaskAnimationKey;
-    [target.layer addAnimation:group forKey:key];
-    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launch: animation continued finished=0 cold=%d from=%@ scale=%.3f alpha=%.2f remaining=%.0fms begin=%.3f t=%.3f",
-        self.cold ? 1 : 0, NSStringFromCGPoint(center), scale, alpha,
-        remaining * 1000.0, now, CACurrentMediaTime()]];
-}
-
-- (void)animationDidStart:(CAAnimation *)anim {
-    if (!self.active || anim != self.currentGroup) return;
+    CFTimeInterval now = CACurrentMediaTime();
+    if (discard) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Launch: animation token discarded event=start reason=%@ gen=%lu cold=%d key=%@ t=%.3f",
+            discard, (unsigned long)token.generation, token.cold ? 1 : 0, key, now]];
+        return;
+    }
     UIView *target = [self targetView];
     CALayer *presented = target.layer.presentationLayer ?: target.layer;
-    CFTimeInterval now = CACurrentMediaTime();
     CFTimeInterval delay = self.tapTime > 0 ? (now - self.tapTime) * 1000.0 : -1.0;
     CFTimeInterval fill = self.tapTime > 0 ? (self.beginTime - self.tapTime) * 1000.0 : -1.0;
-    NSString *key = self.cold ? @"lcos.curtain.launch" : LCOSLaunchTaskAnimationKey;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launch: %@ animation started at +%.0fms fill=%.0fms cold=%d continued=%d presented scale=%.3f alpha=%.2f key=%@ begin=%.3f duration=%.2fs t=%.3f",
-        self.cold ? @"card" : @"task", delay, fill, self.cold ? 1 : 0, self.continued ? 1 : 0,
+        @"LCOS Launch: %@ animation started at +%.0fms fill=%.0fms cold=%d gen=%lu presented scale=%.3f alpha=%.2f key=%@ begin=%.3f duration=%.2fs t=%.3f",
+        self.cold ? @"card" : @"task", delay, fill, self.cold ? 1 : 0,
+        (unsigned long)token.generation,
         presented ? presented.transform.m11 : -1.0,
         presented ? presented.opacity : -1.0f, key, self.beginTime, self.duration, now]];
 }
 
-- (void)animationDidStop:(CAAnimation *)anim finished:(BOOL)finished {
-    if (!self.active || anim != self.currentGroup) return;
-    self.currentGroup = nil;
+- (void)token:(LCOSLaunchAnimationToken *)token didStopAnimation:(CAAnimation *)anim finished:(BOOL)finished {
+    NSString *key = self.cold ? @"lcos.curtain.launch" : LCOSLaunchTaskAnimationKey;
+    CFTimeInterval now = CACurrentMediaTime();
+    NSString *discard = nil;
+    if (!self.active) discard = @"inactive";
+    else if (token != self.currentToken) discard = @"identity";
+    else if (token.generation != self.animationTokenGeneration) discard = @"generation";
+    if (discard) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Launch: animation token discarded event=stop finished=%d reason=%@ gen=%lu cold=%d key=%@ t=%.3f",
+            finished ? 1 : 0, discard, (unsigned long)token.generation, token.cold ? 1 : 0, key, now]];
+        return;
+    }
+    // 接受即消费：先清 token，后续这个 token 的任何迟到回调都只会被丢弃。
+    self.currentToken = nil;
+    token.timeline = nil;
+    self.animationTokenGeneration += 1;
+    if (!finished) {
+        // 被系统/外部打断但没有走到终点：不续接、不落地，等壳层 4s 兜底露出。
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Launch: animation finished=0 discarded cold=%d gen=%lu key=%@ t=%.3f (fallback waits)",
+            token.cold ? 1 : 0, (unsigned long)token.generation, key, now]];
+        return;
+    }
     UIView *target = [self targetView];
     CALayer *presented = target.layer.presentationLayer ?: target.layer;
     CGFloat scale = presented ? presented.transform.m11 : 1.0;
     CGPoint center = presented ? presented.position : self.toCenter;
     CGFloat alpha = presented ? presented.opacity : 1.0;
-    CGFloat dx = center.x - self.toCenter.x;
-    CGFloat dy = center.y - self.toCenter.y;
-    BOOL atEnd = scale >= 0.995 && sqrt(dx * dx + dy * dy) <= 1.0 && alpha >= 0.995;
-    if (!finished && !atEnd) {
-        [self installReplacementWithScale:scale center:center alpha:alpha];
-        return;
-    }
     self.landed = YES;
-    CFTimeInterval now = CACurrentMediaTime();
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launch: landed reason=animation-complete finished=%d cold=%d scale=%.3f center=%@ alpha=%.2f t=%.3f",
-        finished ? 1 : 0, self.cold ? 1 : 0, scale, NSStringFromCGPoint(center), alpha, now]];
+        @"LCOS Launch: landed reason=animation-complete finished=1 cold=%d scale=%.3f center=%@ alpha=%.2f gen=%lu t=%.3f",
+        self.cold ? 1 : 0, scale, NSStringFromCGPoint(center), alpha,
+        (unsigned long)token.generation, now]];
     id<LCOSLaunchLandingObserver> observer = self.observer;
     if (!observer) return;
     void (^notify)(void) = ^{
-        [observer launchAnimationDidLand:finished finalScale:scale finalCenter:center finalAlpha:alpha];
+        [observer launchAnimationDidLand:YES finalScale:scale finalCenter:center finalAlpha:alpha];
     };
     if (NSThread.isMainThread) notify();
     else dispatch_async(dispatch_get_main_queue(), notify);
+}
+
+@end
+
+@implementation LCOSLaunchAnimationToken
+
+- (void)animationDidStart:(CAAnimation *)anim {
+    LCOSLaunchTimelineState *timeline = self.timeline;
+    if (!timeline) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Launch: animation token discarded event=start reason=invalidated gen=%lu cold=%d t=%.3f",
+            (unsigned long)self.generation, self.cold ? 1 : 0, CACurrentMediaTime()]];
+        return;
+    }
+    [timeline token:self didStartAnimation:anim];
+}
+
+- (void)animationDidStop:(CAAnimation *)anim finished:(BOOL)finished {
+    LCOSLaunchTimelineState *timeline = self.timeline;
+    if (!timeline) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Launch: animation token discarded event=stop finished=%d reason=invalidated gen=%lu cold=%d t=%.3f",
+            finished ? 1 : 0, (unsigned long)self.generation, self.cold ? 1 : 0, CACurrentMediaTime()]];
+        return;
+    }
+    [timeline token:self didStopAnimation:anim finished:finished];
 }
 
 @end
@@ -850,7 +928,6 @@ static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fr
     [self cancelKickoffSceneRetry];
     LCOSLaunchStepMark(3);
     timeline.landed = NO;
-    timeline.continued = NO;
     [timeline startColdAnimation];
     LCOSLaunchStepClear();
     LCOSLaunchStepMark(4);
@@ -903,7 +980,6 @@ static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fr
     }
     timeline.task = task;
     timeline.landed = NO;
-    timeline.continued = NO;
     timeline.fromCenter = fromCenter;
     timeline.fromScale = fromScale;
     timeline.toCenter = toCenter;
@@ -926,12 +1002,13 @@ static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fr
 + (void)cancelLaunchCurtain {
     [self cancelKickoffSceneRetry];
     LCOSLaunchTimelineState *timeline = [LCOSLaunchTimelineState sharedState];
+    // 先失效回调再撤动画：removeAllAnimations 触发的 finished=NO 只会被记录丢弃。
+    [timeline invalidateTokenWithReason:@"cancel-launch-curtain"];
     LCOSLaunchCurtain *curtain = timeline.curtain;
     UIView *task = timeline.task;
-    if (task && timeline.currentGroup) {
-        [task.layer removeAnimationForKey:LCOSLaunchTaskAnimationKey];
-    }
+    if (task) [task.layer removeAnimationForKey:LCOSLaunchTaskAnimationKey];
     if (curtain) {
+        [curtain.layer removeAllAnimations];
         [LCOSLaunchCoverWindow destroyCoverIfContainingCurtain:curtain];
         [curtain removeFromSuperview];
     }
@@ -939,6 +1016,10 @@ static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fr
     timeline.observer = nil;
     // 这一次启动的桌面页收缩到此作废：下一次点击重新发一次。
     LCOSDesktopHandoffStarted = NO;
+}
+
++ (void)invalidateLaunchAnimationWithReason:(NSString *)reason {
+    [[LCOSLaunchTimelineState sharedState] invalidateTokenWithReason:reason];
 }
 
 #pragma mark 上一轮会话的崩溃审计
