@@ -18,6 +18,7 @@
 #import "LCOSVirtualWindowCoordinator.h"
 #import "LCOSLaunchTimeline.h"
 #import "LCOSLaunchProbe.h"
+#import "LCOSLayout.h"
 #import <QuartzCore/QuartzCore.h>
 #import <math.h>
 
@@ -510,6 +511,7 @@ static CGFloat LCOSGestureProgressForScale(CGFloat scale, CGFloat cardScale) {
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
             @"%@: edge cancel return to app center={%.1f,%.1f} transform=%.3f alpha=%.2f t=%.3f",
             self.name, originalCenter.x, originalCenter.y, original.a, originalAlpha, CACurrentMediaTime()]];
+        [self.activeTask.layer removeAnimationForKey:kLCOSHomeFadeKey];
         [UIView animateWithDuration:0.20 animations:^{
             self.activeTask.transform = original;
             self.activeTask.center = originalCenter;
@@ -604,20 +606,37 @@ static CGFloat LCOSGestureProgressForScale(CGFloat scale, CGFloat cardScale) {
         LCOSInstallHomeAlphaFade(fadingTask, LCOSHomeFadeStartFraction(currentScale, landingScale), kLCOSHomeTotalDuration);
         return;
     }
-    // 没有图标可落（当前页没有这个应用）：维持原来的中心收缩，只缩不落。
-    CGFloat endScale = currentScale * 0.86;
+    // 没有图标可落（当前页没有这个应用）：落点仍是屏幕中心，但缩放曲线、时长、
+    // 透明度与有图标路径完全一致（v1.0.200）；只是没有图标回弹。
+    CGFloat iconSide = [LCOSLayout value:@"iconSize"];
+    CGFloat taskWidth = self.activeTask.bounds.size.width;
+    CGFloat endScale = taskWidth > 1.0
+        ? MAX(0.05, iconSide / taskWidth * kLCOSHomeLandingScale)
+        : currentScale * 0.86;
+    if (currentScale > 0.0) endScale = MIN(endScale, currentScale);
+    CGPoint center = CGPointMake(CGRectGetMidX(self.overlay.bounds), CGRectGetMidY(self.overlay.bounds));
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOSShell: home shrink center scale=%.3f from=%.3f iconSide=%.1f center={%.1f,%.1f} t=%.3f",
+        endScale, currentScale, iconSide, center.x, center.y, CACurrentMediaTime()]];
+    [self.activeTask.layer removeAllAnimations];
+    self.activeTask.backgroundColor = UIColor.clearColor;
     [[LCOSVirtualWindowCoordinator shared] beginHostTransformHold];
     UIView *fadingTask = self.activeTask;
     [UIView animateWithDuration:kLCOSHomeTotalDuration delay:0
-                        options:UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionBeginFromCurrentState
+                        options:UIViewAnimationOptionCurveEaseInOut | UIViewAnimationOptionBeginFromCurrentState
                      animations:^{
         fadingTask.transform = CGAffineTransformMakeScale(endScale, endScale);
-        fadingTask.alpha = 0;
+        fadingTask.center = center;
         self.navigationBar.alpha = 0;
     } completion:^(BOOL finished) {
+        // 先把模型层归零、再撤关键帧：反过来的话会露出一帧 alpha 1。
+        [UIView performWithoutAnimation:^{ fadingTask.alpha = 0.0; }];
+        [fadingTask.layer removeAnimationForKey:kLCOSHomeFadeKey];
         [[LCOSVirtualWindowCoordinator shared] endHostTransformHold];
         [self returnHome];
     }];
+    // alpha 单独一条关键帧：与有图标路径同一条起点规则，落地那一帧正好 0。
+    LCOSInstallHomeAlphaFade(fadingTask, LCOSHomeFadeStartFraction(currentScale, endScale), kLCOSHomeTotalDuration);
 }
 
 @end

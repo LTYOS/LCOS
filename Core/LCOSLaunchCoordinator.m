@@ -25,6 +25,7 @@
 + (BOOL)restoreHostWindowKeyBeforeDispatch;
 + (void)dispatchLaunchURL:(NSURL *)url app:(LCOSAppModel *)app fromLCOS:(BOOL)fromLCOS
                 multitask:(BOOL)multitask virtualLaunch:(BOOL)virtualLaunch;
++ (void)prewarmLaunchCoverWindowForLauncher:(LCOSLauncherView *)launcher attempts:(NSInteger)attempts;
 + (void)prewarmLaunchImagesForLauncher:(LCOSLauncherView *)launcher;
 + (void)prewarmLaunchImages:(NSArray<LCOSAppModel *> *)apps index:(NSUInteger)index generation:(NSUInteger)generation;
 + (void)cancelKickoffSceneRetry;
@@ -1045,11 +1046,31 @@ static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fr
 + (void)prewarmLaunchCoverWithLauncher:(LCOSLauncherView *)launcher {
     if (!launcher || !launcher.isViewLoaded) return;
     __weak LCOSLauncherView *weakLauncher = launcher;
+    // v1.0.200：空窗口不再等 0.30s，下一 runloop 就建好并上屏，点击时窗口已在场。
+    dispatch_async(dispatch_get_main_queue(), ^{
+        LCOSLauncherView *strongLauncher = weakLauncher;
+        if (!strongLauncher || !strongLauncher.isViewLoaded) return;
+        [self prewarmLaunchCoverWindowForLauncher:strongLauncher attempts:6];
+    });
+    // 0.30s 预热点只保留各应用启动图缓存预热。
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.30 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         LCOSLauncherView *strongLauncher = weakLauncher;
         if (!strongLauncher || !strongLauncher.isViewLoaded || !strongLauncher.view.window) return;
-        [LCOSLaunchCoverWindow prewarmForLauncher:strongLauncher];
         [self prewarmLaunchImagesForLauncher:strongLauncher];
+    });
+}
+
++ (void)prewarmLaunchCoverWindowForLauncher:(LCOSLauncherView *)launcher attempts:(NSInteger)attempts {
+    if (!launcher || !launcher.isViewLoaded) return;
+    if (launcher.view.window) {
+        if ([LCOSLaunchCoverWindow prewarmForLauncher:launcher]) return;
+    }
+    if (attempts <= 0) return;
+    __weak LCOSLauncherView *weakLauncher = launcher;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        LCOSLauncherView *next = weakLauncher;
+        if (!next || !next.isViewLoaded) return;
+        [self prewarmLaunchCoverWindowForLauncher:next attempts:attempts - 1];
     });
 }
 

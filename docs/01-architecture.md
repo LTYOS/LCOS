@@ -14,7 +14,7 @@
 - **跨进程画面**：客应用窗口是跨进程托管图层。宿主用 `drawViewHierarchyInRect:` / `snapshotViewAfterScreenUpdates:` 只能得到黑图；后台卡片由真实任务视图做 transform 显示画面 [代码事实·v1.0.196；`Background/LCOSBackgroundView.m`；`Core/LCOSCore+Window.m`]。
 - **跨进程通信**：App Group 共享状态文件（`Core/LCOSDataStore`）＋ Darwin 通知/心跳（圆角、后台门禁、触摸桥）＋ 首帧戳轮询（`Core/LCOSAppearanceBridge.m`）[代码事实·v1.0.196]。
 - **首帧上报**：客进程 reporter 要求活跃后至少 0.22s（10 帧）且根视图已有子视图；0.60s 仍未凑够帧数也按现状上报，1.5s 兜底上报。只写单行「首帧时刻 + 客进程安全区」，写完即撤显示链接并失效；同一进程每次应用活跃重新上报。宿主每次直读该行；首帧戳必须晚于本次点击时刻（20ms 时钟容差）才算本次有效，防上次启动旧戳 [代码事实·v1.0.198；`Core/LCOSAppearanceBridge.m`、`Background/LCOSShellController.m -pollAppearanceFirstFrameForTask:deadline:polls:`]。
-- **圆角归属**：v1.0.172 起圆角只由客进程窗口施加；宿主通过共享文件＋Darwin 通知下发半径（屏幕圆角 62），读不到系统值回退 44 [代码事实·v1.0.196；`Core/LCOSAppearanceBridge.m`]。
+- **圆角归属**：v1.0.172 起圆角只由客进程窗口施加；宿主通过共享文件＋Darwin 通知下发半径（屏幕圆角 62），读不到系统值回退 44。v1.0.200 起宿主在点击 tap 当下先预写本轮半径（`LCOSLauncherView.m` 的 `LCOSHostSetGuestCornerRadius`），客进程安装时读盘，并在冷启动窗口尚未出现时按 0.05–1.60s 主队列重试直到真正有窗口可落；窗口可见/成为 key/应用活跃通知也会补读 [代码事实·v1.0.196/200；`Core/LCOSAppearanceBridge.m`、`UI/LCOSLauncherView.m`]。
 - **触摸桥**：客进程用 `LCOSGuestTouchShield` 接住卡片区触摸，写入共享文件并发送 `com.ltyos.lcos.guest.touch.bridge`；宿主读取后驱动后台页同一套手势，应用内容收不到事件 [代码事实·v1.0.196；`Core/LCOSCore+Window.m` 约 435–640 行]。
 
 ## 3 窗口层级
@@ -24,7 +24,7 @@
 | 层 | 载体 | 关键属性 |
 |---|---|---|
 | 宿主播窗口 | `UIWindowScene` 的宿主主窗口 | LCOS 桌面、任务、启动卡都挂在宿主主窗口 root 上（`LCOSDesktopMount`；`UI/LCOSLaunchCurtain.m` 开关 `lcos_curtain_host_window` 默认开）[代码事实·v1.0.196] |
-| 启动覆盖层 | `LCOSLaunchCoverWindow` | `UIWindowLevelNormal + 74.0`；预暖、透明、`userInteractionEnabled=NO`；内部 wallpaper/page/blur，落地后可切静态纯黑 [代码事实·v1.0.196；`UI/LCOSLaunchCoverWindow.m` 约 93 行、265 行] |
+| 启动覆盖层 | `LCOSLaunchCoverWindow` | `UIWindowLevelNormal + 74.0`；空闲时窗口已上屏但 rootView 隐藏、透明、`userInteractionEnabled=NO`、不能成为 key/focused；`prepared` 时显示 rootView、内部 wallpaper/page/blur；落地只冻结卡底启动图、保留卡后桌面快照 [代码事实·v1.0.196/200；`UI/LCOSLaunchCoverWindow.m`] |
 | overlay 窗口 | `LCOSCore.overlayWindow` | `UIWindowLevelNormal + 100`；设置模态、手势识别器与兜底挂载 [代码事实·v1.0.196；`Core/LCOSCore.m`] |
 | 后台页 | `LCOSShellController` + `LCOSBackgroundView` | 挂在宿主/任务层；4 张活任务卡 [代码事实·v1.0.196] |
 | 边缘层 | `LCOSEdgeWindow` | `UIWindowLevelAlert - 1.0`；独立透明窗口，内含 `LCOSEdgeContainerView`（导航条，不接收触摸）与固定 `LCOSEdgeZone` 触摸面 [代码事实·v1.0.196；`Core/LCOSCore+Edge.m:191` 附近] |
@@ -39,11 +39,11 @@
 - `Core/LCOSCore`（+`Edge`/`Gesture`/`Lifecycle`/`Transition`/`Window`）：单例、窗口创建、桌面挂载、hitTest/sendEvent 门禁、手势注册、背景门禁心跳与客盾、导航条计算。
 - `Core/LCOSVirtualWindowCoordinator`：任务全屏几何、几何锁、安全区唯一来源、`appearanceZoomActive`/`appearanceLaunchPending`/`switcherActive`/host transform hold、客窗口 presenter hook [代码事实·v1.0.196]。
 - `Core/LCOSTaskRegistry`（+`Private`/`Records`）、`LCOSTaskRecord`、`LCOSAppModel`：运行任务、启动来源、最近使用、任务↔模型挂接。
-- `Core/LCOSAppearanceBridge`：首帧单行戳、安全区、圆角下发与客进程观察；主机圆角探针等新一轮首帧戳晚于本次圆角写入后才取基准，并按 0.05/0.20/0.40/0.80/1.50s 采样；圆角戳早于本客进程启动则视为上一轮旧文件直接跳过 [代码事实·v1.0.198；`Core/LCOSAppearanceBridge.m` `LCOSGuestCornerApplier`]。
+- `Core/LCOSAppearanceBridge`：首帧单行戳、安全区、圆角下发与客进程观察；主机圆角探针等新一轮首帧戳晚于本次圆角写入后才取基准，并按 0.05/0.20/0.40/0.80/1.50s 采样；圆角戳早于本客进程启动则视为上一轮旧文件直接跳过。v1.0.200 起客进程安装时 `applyFromDisk` 后调用 `armApplyRetries`（0.05–1.60s 主队列重试，直到 `appliedToWindows` 才停），并监听 `UIWindowDidBecomeVisible/Key` 与 `UIApplicationDidBecomeActive` 补读；`LCOSHostSetGuestCornerRadius` 日志与客侧 `guest window corner radius` 日志保留 [代码事实·v1.0.198/200；`Core/LCOSAppearanceBridge.m` `LCOSGuestCornerApplier`]。
 - `Core/LCOSLaunchCoordinator`、`LCOSLaunchBridge`：点击记锚点、冷启动建卡起播、热启动给 task.layer 挂同一组 CAAnimationGroup；动画组与关键帧 `removedOnCompletion=YES`，每次安装发新 token（身份＋generation＋cold），回调只认当前 token，只有 `finished=YES` 才通知壳落地，`finished=NO` 只记日志丢弃；主动撤销先失效 token 再撤动画 [代码事实·v1.0.199]。
 - `Core/LCOSLaunchProbe`（v1.0.196 新增）：`LCOSLaunchProbeBegin/Beat/Mark/End` 记录 `LCOS LaunchTx:` 事务时间轴；v1.0.198 起双口径心跳（主队列 8ms 心跳 + CADisplayLink 心跳），两者同时断 >20ms 才记 `main stall`，否则记 `heartbeat starved (display link alive)`；移除 `guest-settings` Beat [代码事实·v1.0.196/197/198]。
 - `Core/LCOSDataStore`、`LCOSPassThroughWindow`：共享/用户数据文件与穿透窗口。
-- `UI/`：`LCOSLauncherView`（桌面页、26pt 高斯）、`LCOSLaunchCurtain`（冷启动起播卡，仅保留卡层与单组 CA 动画；含 `freezeBaseToStaticBlack`）、`LCOSLaunchCoverWindow`（启动覆盖层，含 `freezeToStaticBlack`；隐藏态绑定 scene，launcher 换 scene 时销毁重建）、`LCOSLaunchTimeline`、`LCOSNavigationBar`、`LCOSEdgeZone`、`LCOSDock`、`LCOSAppIconView`、`LCOSFolder`、`LCOSGrid`、`LCOSLayout`、`LCOSDesktopMount`、`LCOSHostingViewLift`、`LCOSWallpaper`。
+- `UI/`：`LCOSLauncherView`（桌面页、26pt 高斯；v1.0.200 点击预写客圆角）、`LCOSLaunchCurtain`（冷启动起播卡，仅保留卡层与单组 CA 动画；含 `freezeBaseToStaticBlack`）、`LCOSLaunchCoverWindow`（启动覆盖层，含 `freezeCurtainToStaticBlack`；空闲态窗口已上屏但 rootView 隐藏、clear、不可交互且不能成为 key/focused；`prepared` 时显示 rootView；scene 在空闲态绑定，异 scene 或 prepared 残留时销毁重建；点击前下一 runloop 预建并上屏，`destroyCover`/回前台补建）、`LCOSLaunchTimeline`、`LCOSNavigationBar`、`LCOSEdgeZone`、`LCOSDock`、`LCOSAppIconView`、`LCOSFolder`、`LCOSGrid`、`LCOSLayout`、`LCOSDesktopMount`、`LCOSHostingViewLift`、`LCOSWallpaper`。
 - `Gestures/LCOSGestureHandler`：旧壳保留；手势实际注册已移到 `LCOSCore+Gesture.m`（注释放明只是兼容入口）[代码事实·v1.0.196]。
 - `Settings/`：`LCOSSettingsView`、`LCOSPersonalizationView`、`LCOSDeveloperSettingsView`、`LCOSLayoutSettingsView`、`LCOSSigningView`、`LCOSLogManager`、`LCOSUpdateManager`（+`Install`/`Network`/`Private`）。
 - `docs/`：v1.0.196 建库，只含本文件、02、03、05 与 INDEX。

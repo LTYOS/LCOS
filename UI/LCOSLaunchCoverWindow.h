@@ -15,8 +15,9 @@
 //
 //  只用于冷启动。热启动不再建透明卡，直接给 task.layer 挂同一组 CA 动画，
 //  不创建、不触碰这一层。
-//  v1.0.198：窗口只在自己隐藏时绑定一次 windowScene；可见窗口绝不重设 scene。
-//  launcher/cover 场景不同时，在隐藏态销毁重建。
+//  v1.0.198：窗口只绑定一次 windowScene；可见窗口绝不重设 scene。
+//  v1.0.200：桌面空闲时把空窗口提前上屏（rootView 隐藏、窗口 clear、不可交互），
+//  点击时只拍快照/挂卡，不再临时建窗；launcher/cover 场景不同时销毁重建。
 //
 
 #import <UIKit/UIKit.h>
@@ -28,10 +29,11 @@ NS_ASSUME_NONNULL_BEGIN
 
 @interface LCOSLaunchCoverWindow : UIWindow
 
-/// 桌面空闲时预热：按桌面所在场景建好独立窗口并隐藏，此时不拍快照。
+/// 桌面空闲时预热：按桌面所在场景建好独立窗口并立即上屏（rootView 隐藏，空窗不可见），
+/// 此时不拍快照；已在屏的空闲窗口同场景直接复用，正在启动（prepared）不碰。
 + (nullable instancetype)prewarmForLauncher:(nullable LCOSLauncherView *)launcher;
 
-/// 当前共享的覆盖层（可能还处于隐藏预热态）。没有返回 nil。
+/// 当前共享的覆盖层（空闲预热态或启动态）。没有返回 nil。
 + (nullable instancetype)currentCover;
 
 /// 当前覆盖层是否正装着这张卡（用于 reassert / 清理时识别）。
@@ -54,9 +56,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// 窗口所在场景是否已前台激活（起播/揭盖门禁用，不满足时挂起等场景通知重试）。
 @property (nonatomic, readonly) BOOL sceneForegroundActive;
 
-/// v1.0.196 止血：cover 落地后把内部画面（壁纸/页面快照、模糊层、卡底启动图）
-/// 切成静态纯黑。不改窗口层级、不撤 cover、不改时长与揭盖时序。
-- (void)freezeToStaticBlack;
+/// v1.0.196 止血，v1.0.200 收窄：cover 落地后只把卡底启动图冻结成静态纯黑
+/// （freezeBaseToStaticBlack）。卡后的壁纸/页面快照与模糊层保留原样，不改窗口层级、
+/// 不撤 cover、不改时长与揭盖时序。
+- (void)freezeCurtainToStaticBlack;
 
 /// 销毁并摘掉共享覆盖层（隐藏、断场景、清空子视图）。
 - (void)destroyCover;

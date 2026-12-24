@@ -1,6 +1,7 @@
 #import "LCOSLaunchCoverWindow.h"
 #import "LCOSCore.h"
 #import "LCOSLaunchCurtain.h"
+#import "LCOSLaunchCoordinator.h"
 #import "LCOSLauncherView.h"
 #import "LCOSLaunchTimeline.h"
 #import "LCOSLogManager.h"
@@ -20,12 +21,16 @@ static const CGFloat kLCOSCoverBlurRadius = 26.0;
 @property (nonatomic, weak, nullable) LCOSLaunchCurtain *coverCurtain;
 @property (nonatomic, assign) BOOL prepared;
 @property (nonatomic, assign) BOOL handoffVisualsStarted;
-/// v1.0.196：落地后已经切过静态纯黑（幂等）。
+/// v1.0.196：落地后已经切过静态纯黑（幂等）。v1.0.200 起只表示卡底已冻结，
+/// 卡后的桌面快照/模糊层不再被清掉。
 @property (nonatomic, assign) BOOL staticBlack;
+@property (nonatomic, assign) BOOL becameVisibleLogged;
 + (UIWindowScene *)launchSceneForLauncher:(nullable LCOSLauncherView *)launcher;
 - (instancetype)initWithScene:(UIWindowScene *)scene;
 - (void)configureCoverLayers;
 - (void)clearSnapshotHosts;
+- (void)enterIdlePrewarmState;
+- (void)coverDidBecomeVisible:(NSNotification *)notification;
 @end
 
 @implementation LCOSLaunchCoverWindow
@@ -46,24 +51,67 @@ static const CGFloat kLCOSCoverBlurRadius = 26.0;
 }
 
 + (nullable instancetype)prewarmForLauncher:(nullable LCOSLauncherView *)launcher {
+    // 后台回来时如果刚才把 cover 销毁了（applicationDidEnterBackground），桌面仍在前台
+    // 不会重新走 showLauncher；应用回到前台补建一张空闲上屏窗，保持"点击时窗口已在场"。
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification
+                                                        object:nil
+                                                         queue:NSOperationQueue.mainQueue
+                                                    usingBlock:^(NSNotification *notification) {
+            if (LCOSSharedLaunchCover) return;
+            LCOSCore *core = [LCOSCore sharedInstance];
+            if (!core.isLauncherVisible) return;
+            LCOSLauncherView *launcher = core.launcherView;
+            if (!launcher || !launcher.isViewLoaded || !launcher.view.window) return;
+            if ([LCOSLaunchCoordinator currentLaunchCurtain]) return;
+            [LCOSLaunchCoverWindow prewarmForLauncher:launcher];
+        }];
+    });
     UIWindowScene *scene = [self launchSceneForLauncher:launcher];
     if (!scene) return nil;
     if (LCOSSharedLaunchCover) {
-        // 场景只在隐藏态绑定：launcher 换了 scene 就销毁旧窗口重建，绝不搬在屏窗口。
-        if (LCOSSharedLaunchCover.isHidden && LCOSSharedLaunchCover.windowScene != scene) {
-            [LCOSSharedLaunchCover destroyCover];
+        LCOSLaunchCoverWindow *existing = LCOSSharedLaunchCover;
+        // 正在启动的 cover 属于本次点击，prewarm（空闲路径）绝不碰它。
+        if (existing.prepared) return existing;
+        // 空闲窗口绑定场景：launcher 换了 scene 就销毁旧窗口重建，绝不搬在屏窗口。
+        if (existing.windowScene != scene) {
+            [existing destroyCover];
         } else {
-            return LCOSSharedLaunchCover;
+            [existing enterIdlePrewarmState];
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"LCOS Launch: cover prewarmed onscreen=1 reused=1 scene=%@ level=%.0f t=%.3f",
+                NSStringFromClass(scene.class), existing.windowLevel, CACurrentMediaTime()]];
+            return existing;
         }
     }
     LCOSLaunchCoverWindow *cover = [[LCOSLaunchCoverWindow alloc] initWithScene:scene];
     if (!cover) return nil;
-    cover.hidden = YES;
     LCOSSharedLaunchCover = cover;
+    [cover enterIdlePrewarmState];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launch: cover prewarmed scene=%@ level=%.0f t=%.3f",
+        @"LCOS Launch: cover prewarmed onscreen=1 reused=0 scene=%@ level=%.0f t=%.3f",
         NSStringFromClass(scene.class), cover.windowLevel, CACurrentMediaTime()]];
     return cover;
+}
+
+/// 空闲预热态：窗口已上屏（提前绑定渲染表面），rootView 隐藏、窗口透明不可交互。
+/// 这样点击拉起启动时不再临时建窗/等第一帧，只需要把 rootView 显示出来并拍快照。
+- (void)enterIdlePrewarmState {
+    self.backgroundColor = UIColor.clearColor;
+    self.userInteractionEnabled = NO;
+    self.alpha = 1.0;
+    UIView *rootView = self.rootViewController.view;
+    rootView.hidden = YES;
+    rootView.accessibilityElementsHidden = YES;
+    self.hidden = NO;
+}
+
+- (void)coverDidBecomeVisible:(NSNotification *)notification {
+    if (notification.object != self || self.becameVisibleLogged) return;
+    self.becameVisibleLogged = YES;
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Launch: cover became visible t=%.3f", CACurrentMediaTime()]];
 }
 
 + (nullable instancetype)currentCover {
@@ -80,8 +128,9 @@ static const CGFloat kLCOSCoverBlurRadius = 26.0;
 + (nullable instancetype)coverForLaunchWithLauncher:(nullable LCOSLauncherView *)launcher {
     if (!launcher || !launcher.isViewLoaded) return nil;
     LCOSLaunchCoverWindow *cover = LCOSSharedLaunchCover;
-    if (cover && !cover.isHidden) {
-        // 上一张没有正常收尾：先销毁，避免旧快照/旧卡混进这次启动。
+    UIWindowScene *launcherScene = launcher.view.window.windowScene;
+    if (cover && (cover.prepared || (launcherScene && cover.windowScene != launcherScene))) {
+        // 上一张没有正常收尾，或不在同一场景：先销毁，避免旧快照/旧卡混进这次启动。
         [cover destroyCover];
         cover = nil;
     }
@@ -102,8 +151,20 @@ static const CGFloat kLCOSCoverBlurRadius = 26.0;
     self.userInteractionEnabled = NO;
     self.hidden = YES;
     [self configureCoverLayers];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(coverDidBecomeVisible:)
+                                                 name:UIWindowDidBecomeVisibleNotification
+                                               object:self];
     return self;
 }
+
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+- (BOOL)canBecomeKeyWindow { return NO; }
+
+- (BOOL)canBecomeFocused { return NO; }
 
 - (void)configureCoverLayers {
     UIWindowScene *scene = self.windowScene;
@@ -169,8 +230,8 @@ static const CGFloat kLCOSCoverBlurRadius = 26.0;
 
 - (BOOL)prepareWithLauncher:(LCOSLauncherView *)launcher {
     if (!launcher || !launcher.isViewLoaded || !self.rootViewController) return NO;
-    // v1.0.198：windowScene 只在隐藏态绑一次；launcher/cover 场景不同时
-    // coverForLaunchWithLauncher 会先销毁重建，这里绝不重设可见窗口的 scene。
+    // v1.0.198：windowScene 只在空闲态绑定；launcher/cover 场景不同时
+    // coverForLaunchWithLauncher 会先销毁重建，这里绝不重设窗口的 scene。
     UIWindowScene *launcherScene = launcher.view.window.windowScene;
     if (launcherScene && launcherScene != self.windowScene) {
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
@@ -179,6 +240,7 @@ static const CGFloat kLCOSCoverBlurRadius = 26.0;
             CACurrentMediaTime()]];
         return NO;
     }
+    BOOL alreadyOnScreen = !self.hidden;
     UIView *rootView = self.rootViewController.view;
     if (CGRectIsEmpty(rootView.bounds) || !CGRectEqualToRect(rootView.bounds, self.bounds)) {
         rootView.frame = self.bounds;
@@ -239,12 +301,15 @@ static const CGFloat kLCOSCoverBlurRadius = 26.0;
     self.blurView.alpha = launcher.backdropBlurProgress;
     [rootView layoutIfNeeded];
 
+    rootView.hidden = NO;
+    rootView.accessibilityElementsHidden = NO;
     self.prepared = YES;
     self.hidden = NO;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launch: cover prepared wallpaper=%d page=%d scale=%.2f blur=%.2f bounds=%@ t=%.3f",
+        @"LCOS Launch: cover prepared wallpaper=%d page=%d scale=%.2f blur=%.2f bounds=%@ alreadyOnScreen=%d t=%.3f",
         wallpaperSnapshotPresent ? 1 : 0, pageSnapshotPresent ? 1 : 0,
-        scale, launcher.backdropBlurProgress, NSStringFromCGRect(self.bounds), CACurrentMediaTime()]];
+        scale, launcher.backdropBlurProgress, NSStringFromCGRect(self.bounds),
+        alreadyOnScreen ? 1 : 0, CACurrentMediaTime()]];
     return YES;
 }
 
@@ -255,7 +320,10 @@ static const CGFloat kLCOSCoverBlurRadius = 26.0;
     }
     self.coverCurtain = curtain;
     UIView *rootView = self.rootViewController.view;
+    rootView.hidden = NO;
+    rootView.accessibilityElementsHidden = NO;
     [curtain mountInContainer:rootView];
+    self.alpha = 1.0;
     self.hidden = NO;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"LCOS Launch: cover curtain attached options=%@ t=%.3f",
@@ -278,24 +346,14 @@ static const CGFloat kLCOSCoverBlurRadius = 26.0;
         LCOSDesktopPageScale, LCOSLaunchTimelineTotalDuration, CACurrentMediaTime()]];
 }
 
-- (void)freezeToStaticBlack {
+- (void)freezeCurtainToStaticBlack {
     if (!self.prepared || self.staticBlack) return;
     self.staticBlack = YES;
-    // 只改覆盖层内部画面，不碰窗口 hidden/alpha/层级，也不改揭盖门禁与时长。
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    [self clearSnapshotHosts];
-    [self.wallpaperHost.layer removeAllAnimations];
-    self.wallpaperHost.backgroundColor = UIColor.blackColor;
-    self.pageHost.hidden = YES;
-    [self.pageHost.layer removeAllAnimations];
-    self.blurView.hidden = YES;
-    self.blurView.alpha = 0.0;
-    [self.blurView.layer removeAllAnimations];
+    // v1.0.200：只冻结卡底启动图；卡后桌面快照/页面/模糊层保持原样，
+    // 不碰窗口 hidden/alpha/层级，也不改揭盖门禁与时长。
     [self.coverCurtain freezeBaseToStaticBlack];
-    [CATransaction commit];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launch: cover switched to static black curtain=%d t=%.3f",
+        @"LCOS Launch: cover hold curtain=%d desktopBehind=1 t=%.3f",
         self.coverCurtain ? 1 : 0, CACurrentMediaTime()]];
 }
 
@@ -309,9 +367,22 @@ static const CGFloat kLCOSCoverBlurRadius = 26.0;
     self.prepared = NO;
     self.handoffVisualsStarted = NO;
     self.staticBlack = NO;
+    self.becameVisibleLogged = NO;
     self.windowScene = nil;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"LCOS Launch: cover destroyed t=%.3f", CACurrentMediaTime()]];
+    // v1.0.200：销毁后下一 runloop 若桌面仍在前台且没有正在启动的冷卡，
+    // 立即重建一张空闲上屏 cover，保证下一次点击仍走"窗口已上屏"路径。
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (LCOSSharedLaunchCover) return;
+        LCOSCore *core = [LCOSCore sharedInstance];
+        if (!core.isLauncherVisible) return;
+        LCOSLauncherView *launcher = core.launcherView;
+        if (!launcher || !launcher.isViewLoaded || !launcher.view.window) return;
+        if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
+        if ([LCOSLaunchCoordinator currentLaunchCurtain]) return;
+        [LCOSLaunchCoverWindow prewarmForLauncher:launcher];
+    });
 }
 
 + (void)destroyCover {

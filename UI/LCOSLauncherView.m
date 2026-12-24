@@ -13,6 +13,7 @@
 #import "LCOSTaskRegistry.h"
 #import "LCOSLaunchCoordinator.h"
 #import "LCOSVirtualWindowCoordinator.h"
+#import "LCOSAppearanceBridge.h"
 #import "LCOSWallpaper.h"
 
 // 桌面这层模糊的半径：只在这个文件里用（后台背景就是它，见下面的注释）。
@@ -104,6 +105,8 @@ static const CGFloat kLCOSDesktopBlurRadius = 26.0;
         BOOL running = appModel.containerFolderName.length > 0 &&
             [[LCOSTaskRegistry shared] hasRunningTaskWithUUID:appModel.containerFolderName];
         if (launcher && launcher.view.window && appModel.containerFolderName.length > 0) {
+            // v1.0.200：点击当下就把本轮出场圆角写进共享文件，客进程冷启动建窗时能更早拿到。
+            LCOSHostSetGuestCornerRadius(LCOSDisplayCornerRadius(), appModel.containerFolderName);
             CGRect tapIcon = [launcher.grid iconFrameForAppModel:appModel inView:launcher.view.window];
             if (running) {
                 [LCOSLaunchCoordinator noteLaunchTapForModel:appModel
