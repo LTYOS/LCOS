@@ -237,11 +237,17 @@ void LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable guestIden
 @property (nonatomic, assign) CGFloat targetRadius;
 @property (nonatomic, assign) BOOL hasTargetRadius;
 @property (nonatomic, assign) CFTimeInterval cornerStamp;
+/// v1.0.200：至少有一次把半径落到现有窗口上（无论 layer 有没有变化）；只用来停止启动重试。
+@property (nonatomic, assign) BOOL appliedToWindows;
+@property (nonatomic, assign) BOOL retriesArmed;
 + (instancetype)sharedApplier;
+- (NSArray<UIWindow *> *)appWindows;
 - (void)applyFromDisk;
 - (void)applyRadius:(CGFloat)radius;
 - (void)applyEarlyIfPossible;
 - (void)armGeometryProbe;
+- (void)armApplyRetries;
+- (void)handleCornerEnvironmentNotification:(NSNotification *)notification;
 @end
 
 @implementation LCOSGuestCornerApplier
@@ -308,6 +314,8 @@ void LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable guestIden
         }
         if (changed) count += 1;
     }
+    // 只要窗口存在并走过一遍（哪怕值已相同、无需改 layer），就算"已经落到窗口"。
+    self.appliedToWindows = YES;
     if (!count) return;
     // 判据：这条日志同时记下窗口尺寸与安全区。起播时记一次，之后 0.1/0.2/0.4/0.8 秒
     // 各看一次——尺寸或安全区变了就说明宿主在缩放中途改过 scene settings
@@ -332,6 +340,29 @@ void LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable guestIden
     }
     [self applyRadius:self.targetRadius];
     [self armGeometryProbe];
+}
+
+// v1.0.200：客进程冷启动时，宿主写圆角的那一刻窗口往往还没建出来；只在安装时读
+// 一次盘会落空。主队列按 0.05~1.6 秒短重试，直到至少一次真正落到现有窗口；
+// 之后只由 hook（新窗口出现）与窗口/活跃通知继续 applyFromDisk，不长期轮询。
+- (void)armApplyRetries {
+    if (self.appliedToWindows || self.retriesArmed) return;
+    self.retriesArmed = YES;
+    for (NSNumber *delay in @[@0.05, @0.10, @0.20, @0.40, @0.80, @1.20, @1.60]) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (self.appliedToWindows) return;
+            [self applyFromDisk];
+        });
+    }
+}
+
+- (void)handleCornerEnvironmentNotification:(NSNotification *)notification {
+    if ([NSThread isMainThread]) {
+        [self applyFromDisk];
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self applyFromDisk]; });
+    }
 }
 
 // 几何漂移探针：每次收到宿主通知都跑一次（不管半径值变没变），
@@ -500,14 +531,36 @@ void LCOSGuestInstallCornerRadiusObserver(void) {
             NULL, LCOSGuestCornerNotificationCallback,
             (__bridge CFStringRef)LCOSAppearanceCornerNotification, NULL,
             CFNotificationSuspensionBehaviorDeliverImmediately);
+        // v1.0.200：窗口/应用进入前台时再读一次盘，覆盖"首帧前窗口还没出现"的时机。
+        LCOSGuestCornerApplier *applier = [LCOSGuestCornerApplier sharedApplier];
+        [NSNotificationCenter.defaultCenter addObserver:applier
+                                               selector:@selector(handleCornerEnvironmentNotification:)
+                                                   name:UIWindowDidBecomeVisibleNotification
+                                                 object:nil];
+        [NSNotificationCenter.defaultCenter addObserver:applier
+                                               selector:@selector(handleCornerEnvironmentNotification:)
+                                                   name:UIWindowDidBecomeKeyNotification
+                                                 object:nil];
+        [NSNotificationCenter.defaultCenter addObserver:applier
+                                               selector:@selector(handleCornerEnvironmentNotification:)
+                                                   name:UIApplicationDidBecomeActiveNotification
+                                                 object:nil];
         // tweak 可能在宿主已经写完半径之后才加载：在主线程同步读一次当前值；此时窗口
         // 还没创建也会记住目标半径，等 didMoveToWindow / makeKeyAndVisible 进入即应用。
+        // 同时挂主队列短重试，直到真正有窗口可落；并记一条观察者安装判据。
+        void (^install)(void) = ^{
+            LCOSGuestCornerApplier *inner = [LCOSGuestCornerApplier sharedApplier];
+            [inner applyFromDisk];
+            [inner armApplyRetries];
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"LCOS Appearance: corner observer installed windows=%lu applied=%d t=%.3f",
+                (unsigned long)[inner appWindows].count, inner.appliedToWindows ? 1 : 0,
+                CACurrentMediaTime()]];
+        };
         if ([NSThread isMainThread]) {
-            [[LCOSGuestCornerApplier sharedApplier] applyFromDisk];
+            install();
         } else {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                [[LCOSGuestCornerApplier sharedApplier] applyFromDisk];
-            });
+            dispatch_async(dispatch_get_main_queue(), install);
         }
     });
 }
