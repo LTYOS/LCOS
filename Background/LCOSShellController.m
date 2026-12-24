@@ -899,9 +899,10 @@ static NSString *LCOSProbeViewLayerSummary(NSString *name, UIView *view) {
             }];
         }
         if (cold) {
-            // 冷启动落地：不撤卡、不取消协调器。等首帧就绪再揭盖；未就绪保持全屏静态。
+            // 冷启动落地：不撤卡、不取消协调器；只冻结卡底启动图，卡后桌面快照/模糊保留。
+            // 等首帧就绪再揭盖；未就绪保持全屏静态。
             LCOSLaunchCoverWindow *cover = curtain ? [LCOSLaunchCoverWindow coverContainingCurtain:curtain] : nil;
-            [cover freezeToStaticBlack];
+            [cover freezeCurtainToStaticBlack];
             [CATransaction commit];
             [CATransaction flush];
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
