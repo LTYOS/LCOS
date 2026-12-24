@@ -53,8 +53,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)prepareAtCenter:(CGPoint)center scale:(CGFloat)scale;
 
 /// 起播唯一的一组 CA 动画：transform.scale + position + opacity 用同一组 keyTimes、
-/// 同一个 beginTime、同一个 duration；fillMode=both、removedOnCompletion=NO。
-/// 模型在同一事务里写成终点（identity / toCenter / alpha 1）。delegate 收落地回调。
+/// 同一个 beginTime、同一个 duration；fillMode=both、removedOnCompletion=YES（撤组即只剩终点）。
+/// 模型在同一事务里写成终点（identity / toCenter / alpha 1）。delegate 收落地回调
+/// （v1.0.199 起传协调器发的 LCOSLaunchAnimationToken，撤销前先失效）。
 - (nullable CAAnimationGroup *)startLaunchAnimationFromCenter:(CGPoint)fromCenter
                                                    fromScale:(CGFloat)fromScale
                                                     toCenter:(CGPoint)toCenter
