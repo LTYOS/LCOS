@@ -26,10 +26,9 @@
 @property (nonatomic, strong) UIView *taskStage;
 @property (nonatomic, weak) UIView *activeTask;
 @property (nonatomic, strong) LCOSBackgroundView *switcher;
-/// 起手时被关掉交互的任务窗口。dwell 把后台拉起来的那根手指还在按着，
+/// 起手时被关掉交互的任务窗口。手势/后台拉起那根手指还在按着时，
 /// 起手就关窗，尾巴落不到应用上；后台呈现前先恢复，再由触摸幕统一接管。
 @property (nonatomic, weak) UIWindow *edgeBlockedTaskWindow;
-@property (nonatomic, strong) NSTimer *dwellTimer;
 @property (nonatomic, assign) BOOL transitionActive;
 /// 本次触摸是否还在手指下（Began..Ended）。转场自愈要用它区分"正在滑"和"卡住"。
 @property (nonatomic, assign) BOOL edgeGestureActive;
@@ -41,22 +40,29 @@
 @property (nonatomic, assign) NSTimeInterval transitionArmedAt;
 @property (nonatomic, assign) BOOL launchingBackground;
 /// 这次手势是在后台页起手的。后台右滑回桌面只认这种手势：从应用里起手、
-/// 中途被 dwell 带进后台的那一次，抬手不能当成"后台右滑"再关掉后台。
+/// 中途被 showBackground 带进后台的那一次，抬手不能当成"后台右滑"再关掉后台。
 @property (nonatomic, assign) BOOL edgeStartedInBackground;
 /// 这次手势已经出了结果（例如中途进入后台）。抬手时只做收尾，不再判第二次。
 @property (nonatomic, assign) BOOL edgeGestureConsumed;
 @property (nonatomic, assign) BOOL openingSwitcher;
 /// 应用跟手缩放的进度：0 = 全屏，1 = 卡片位，1.5 = 卡片大小的 0.25 倍。
 - (CGFloat)interactiveProgress;
-@property (nonatomic, assign) BOOL dwellReached;
 @property (nonatomic, assign) CGFloat travel;
+/// 手势接管热出场时的拖动基线（v1.0.199）：S0 = 接管瞬间采样到的 presentation 缩放，
+/// p0 = 按两段曲线反解的进度。正常从全屏起手为 1.0 / 0；每次 resetTransition 复位。
+@property (nonatomic, assign) CGFloat gestureBaseScale;
+@property (nonatomic, assign) CGFloat gestureBaseProgress;
+/// 冷启动占位卡未揭盖时起手边缘滑动（v1.0.199）：只记手势与 pending，不写任务/桌面/
+/// 窗口几何、不碰 appearance 与回调 token；仍按住期间揭盖/兜底露出都按正常出场继续。
+@property (nonatomic, assign) BOOL coldLaunchSwipePending;
 @property (nonatomic, assign) BOOL standardGuest;
 /// 这一次 presentTask 来自后台卡片：任务几何已经在后台页开场前恢复好，
 /// 不能再走"冷启动 0.92 → 1.0"的出场动画，否则应用会被放大一下。
 @property (nonatomic, assign) BOOL returningFromSwitcher;
 @property (nonatomic, strong) NSMutableDictionary *taskState;
-/// 出场动画（v1.0.198）：冷卡与热 task 共用一组 CAAnimationGroup，壳只做状态机与收尾。
-/// 不再有显示链接逐帧写几何、交接、呈现门禁或第二套时间轴。
+/// 出场动画（v1.0.198 起）：冷卡与热 task 共用一组 CAAnimationGroup，壳只做状态机与收尾。
+/// v1.0.199 起回调带 token 身份、组/关键帧 removedOnCompletion=YES；出口按
+/// animation-complete / 兜底露出 / abort 分类，手势接管按采样 presentation 续拖。
 @property (nonatomic, assign) BOOL appearanceActive;
 @property (nonatomic, weak) UIView *appearanceTask;
 /// 这次出场有独立冷卡（冷启动）；热启动/无卡为 NO。
@@ -124,8 +130,12 @@
 /// 揭卡前/收尾时清掉任务与客场景宿主容器层上的 CA 动画（不递归客应用内部）；
 /// normalize 为 YES 时把任务几何归成全屏。只在动画结束后（落地/异常兜底）调用。
 - (void)clearHostAppearanceAnimationsForTask:(UIView *)task normalizeGeometry:(BOOL)normalize;
-/// 带判据的收尾：animation-complete 是正常落地；其余原因都是异常/兜底，立即撤卡并露出全屏任务。
+/// 带判据的收尾：animation-complete 是正常落地（热露出全屏任务/冷 freeze 等首帧揭盖）；
+/// fallback-4s / timeout-8s / background 是露出式兜底；其余出口走 abort。
 - (void)finishAppearanceZoomWithReason:(NSString *)reason;
+/// 中止出场且绝不露出任务：只失效回调/停探针/撤卡撤 cover/清出场逻辑，不写 task 的
+/// 几何/alpha/可见性，不 commit/flush。回桌面、任务退出、新任务顶替、后台页撞上时用。
+- (void)abortAppearanceWithoutExposingTaskWithReason:(NSString *)reason;
 /// "Home" 在 LCOS 里就是桌面：任务隐藏后必须重新挂回，否则落点是宿主原生界面。
 - (void)restoreLCOShome;
 /// 同上，但不立即重算穿透区域：调用方要在同一个 CATransaction 里完成翻面。
@@ -142,6 +152,9 @@
 /// 边缘手势与转场（实现在 +Edge）。热区几何不在这里，永远留在 overlay 原位。
 - (void)handleEdge:(UIPanGestureRecognizer *)gesture;
 - (void)armEdgeTransition;
+/// 热出场途中起手边缘手势：采样 presentation 写回模型、失效回调 token、撤协调器时间轴，
+/// 之后由 armEdgeTransition 统一调 prepareTaskStage（v1.0.199）。
+- (void)handoffHotAppearanceForGesture;
 - (void)updateInteractiveProgress;
 - (void)finishTransitionHome:(BOOL)home cancelled:(BOOL)cancelled;
 - (void)prepareTaskStage;
@@ -149,6 +162,4 @@
 - (void)resetTransition;
 - (void)cancelTransition;
 - (void)returnHome;
-- (void)scheduleDwellAtPoint:(CGPoint)point;
-- (void)cancelDwell;
 @end
