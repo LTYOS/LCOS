@@ -81,6 +81,7 @@ static void LCOSCollectGuestSceneViews(UIView *task, UIView **outSceneView, UIVi
     if (self) {
         _fromLCOS = fromLCOS;
         _overlay = overlay;
+        _gestureBaseScale = 1.0;
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(hostTaskDidExit:) name:@"LCOSTaskDidExitNotification" object:nil];
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(applicationDidEnterBackground:)
                                                    name:UIApplicationDidEnterBackgroundNotification object:nil];
@@ -99,7 +100,8 @@ static void LCOSCollectGuestSceneViews(UIView *task, UIView **outSceneView, UIVi
 }
 
 - (void)applicationDidEnterBackground:(NSNotification *)notification {
-    // 切后台时出场状态机先按异常收尾（撤卡、露全屏任务），再把整层覆盖窗口销毁。
+    // v1.0.199：切后台走出场露出式兜底（失效 token、写规范全屏 alpha=1/交互开、撤卡），
+    // 再把整层覆盖窗口销毁，避免回暖时残留半套出场状态。
     if (self.appearanceActive) [self finishAppearanceZoomWithReason:@"background"];
     [self removeAppearanceCurtain];
     [LCOSLaunchCoordinator cancelLaunchCurtain];
@@ -112,9 +114,9 @@ static void LCOSCollectGuestSceneViews(UIView *task, UIView **outSceneView, UIVi
 - (void)hostTaskDidExit:(NSNotification *)notification {
     UIView *task = [notification.object isKindOfClass:UIView.class] ? notification.object : nil;
     if (!task) return;
-    // 正在出场/等真画面的那个任务退出了：按异常收尾，不能让占位卡留在屏上。
+    // 正在出场/等真画面的那个任务退出了：中止出场且绝不露出旧任务，只撤卡撤 cover。
     if (self.appearanceActive && self.appearanceTask == task) {
-        [self finishAppearanceZoomWithReason:@"task-exit"];
+        [self abortAppearanceWithoutExposingTaskWithReason:@"task-exit"];
     }
     if (self.isBackgroundVisible) [self.switcher removeTaskFromCards:task];
     if (self.activeTask == task) {
@@ -200,8 +202,9 @@ static void LCOSCollectGuestSceneViews(UIView *task, UIView **outSceneView, UIVi
             @"%@: appearance dedup (task already appearing)", self.name]];
         return;
     }
-    // 换了一个任务：上一段放大如果还没走完，先落定，别让两条出场路径同时写同一块几何。
-    if (self.appearanceActive) [self finishAppearanceZoomWithReason:@"superseded"];
+    // 换了一个任务：上一段出场如果还没走完，直接中止且绝不露出旧任务，别让两条路径
+    // 同时写同一块几何，也不要把旧任务拍成全屏再露一帧。
+    if (self.appearanceActive) [self abortAppearanceWithoutExposingTaskWithReason:@"superseded"];
     // 冷启动从开窗到起播态摆好之间有整整一帧的窗口默认底色（真机"最后一个冷启动
     // 打开会闪屏"）。进门先把任务压成透明，随后由出场状态机统一写全屏模型与透明度，
     // 中间不露任何一帧。
@@ -398,18 +401,16 @@ static void LCOSCollectGuestSceneViews(UIView *task, UIView **outSceneView, UIVi
         // 绝对兜底：正常出场 0.24 秒结束；真正起播后还有第一帧挂的 watchdog（1.2 秒）。
         // 这里只防"永远卡住"——冷启动把主线程占住时，绝不能按固定时间砍掉动画，
         // 但也不能让任务永久停在不可交互状态。
-        __weak UIView *weakAnimated = task;
         // 代次：只收自己那一段动画。上一段动画挂的 4 秒兜底会在新动画刚起播时
         // 触发，把刚起播的动画当场收掉（真机 Guoguo 出现过 frames=0）。
+        // v1.0.199：只保留 own-generation + !landed 的条件收尾（露出式兜底，由
+        // finishAppearanceZoomWithReason: 自己把任务写成全屏可交互）；不再在尾部
+        // 无条件解锁 live.userInteractionEnabled —— 那会把已结束出场的旧任务重新放开。
         NSUInteger fallbackGeneration = self.appearanceGeneration;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             if (self.appearanceActive && self.appearanceGeneration == fallbackGeneration && !self.appearanceLanded) {
                 [self finishAppearanceZoomWithReason:@"fallback-4s"];
             }
-            UIView *live = weakAnimated;
-            if (!live) return;
-            if (self.isBackgroundVisible) return;
-            if (!live.userInteractionEnabled) live.userInteractionEnabled = YES;
         });
     }
     // refreshInteractionState 内部会刷新两个 shell 的边缘层并重新布局系统层级，
@@ -677,10 +678,13 @@ static NSString *LCOSProbeViewLayerSummary(NSString *name, UIView *view) {
         LCOSShellController *strongSelf = weakSelf;
         if (!strongSelf) return;
         if (strongSelf.appearanceCurtainView == curtain) {
+            // 手势已在淡出期间接管时 appearanceActive 已是 NO、探针也已在 gesture-handoff
+            // 结束；这里只清残留的卡/状态，别去结束可能属于新一段出场的探针。
+            BOOL stillActive = strongSelf.appearanceActive;
             [strongSelf removeAppearanceCurtain];
             [strongSelf resetAppearanceState];
             [LCOSVirtualWindowCoordinator shared].appearanceZoomActive = NO;
-            LCOSLaunchProbeEnd(@"reveal-complete");
+            if (stillActive) LCOSLaunchProbeEnd(@"reveal-complete");
             // 索引从启动路径移出：揭盖完成后 0.4 秒在主线程建一次（幂等）。
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
@@ -703,17 +707,28 @@ static NSString *LCOSProbeViewLayerSummary(NSString *name, UIView *view) {
     self.appearanceCurtainView = nil;
     self.appearanceCurtainRevealed = NO;
     [self stopAppearanceFinishProbe];
+    // v1.0.199：先失效回调、再让协调器撤自己的时间轴和动画组，最后才摘卡。
+    // 否则 removeAllAnimations 触发的 finished=NO 会迟到旧的续接/落地路径，甚至误撤
+    // 协调器里刚起播的新一轮动画。
+    [LCOSLaunchCoordinator invalidateLaunchAnimationWithReason:@"remove-appearance-curtain"];
+    if (curtain && [LCOSLaunchCoordinator currentLaunchCurtain] == curtain) {
+        [LCOSLaunchCoordinator cancelLaunchCurtain];
+    }
     if (curtain) {
         [curtain.layer removeAllAnimations];
         [curtain removeFromSuperview];
         [LCOSLaunchCoverWindow destroyCoverIfContainingCurtain:curtain];
-        if ([LCOSLaunchCoordinator currentLaunchCurtain] == curtain) {
-            [LCOSLaunchCoordinator cancelLaunchCurtain];
-        }
     }
 }
 
 - (void)resetAppearanceState {
+    if (self.appearanceActive) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"%@: appearance active YES->NO cold=%d task=%@ t=%.3f",
+            self.name, self.appearanceCold ? 1 : 0,
+            self.appearanceTask ? NSStringFromClass(self.appearanceTask.class) : @"nil",
+            CACurrentMediaTime()]];
+    }
     [self clearAppearanceSceneRetry];
     self.appearanceActive = NO;
     self.appearanceTask = nil;
@@ -856,15 +871,67 @@ static NSString *LCOSProbeViewLayerSummary(NSString *name, UIView *view) {
     [self finishAppearanceZoomWithReason:@"timeout-8s"];
 }
 
-// 带判据的收尾：animation-complete 是正常落地；其余原因都是异常/兜底，立即撤卡并露出全屏任务。
+// 带判据的收尾（v1.0.199 起按出口分类）：
+//   - animation-complete：动画组自然落地。热启动：撤协调器、露出全屏可交互任务；
+//     冷启动：不撤卡、不结束出场，只把任务冻结成全屏静态等首帧，就绪后由 reveal 揭盖。
+//   - fallback-4s / timeout-8s / background：露出式兜底。先失效回调 token，把任务写成
+//     全屏可交互（alpha=1、interaction=YES），再撤卡撤 cover、结束探针（background 也走这里）。
+//   - return-home / task-exit / superseded / switcher：调用 abortAppearanceWithoutExposingTaskWithReason:，
+//     绝不露出任务。
 - (void)finishAppearanceZoomWithReason:(NSString *)reason {
     if (!self.appearanceActive) return;
     BOOL natural = [reason isEqualToString:@"animation-complete"];
     BOOL cold = self.appearanceCold;
     UIView *task = self.appearanceTask;
     LCOSLaunchCurtain *curtain = self.appearanceCurtainView;
+    if (natural) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        if (task) {
+            [UIView performWithoutAnimation:^{
+                [self clearHostAppearanceAnimationsForTask:task normalizeGeometry:YES];
+                if (task.superview) {
+                    task.transform = CGAffineTransformIdentity;
+                    task.frame = task.superview.bounds;
+                }
+                task.userInteractionEnabled = !cold;
+                task.alpha = cold ? 0.0 : 1.0;
+            }];
+        }
+        if (cold) {
+            // 冷启动落地：不撤卡、不取消协调器。等首帧就绪再揭盖；未就绪保持全屏静态。
+            LCOSLaunchCoverWindow *cover = curtain ? [LCOSLaunchCoverWindow coverContainingCurtain:curtain] : nil;
+            [cover freezeToStaticBlack];
+            [CATransaction commit];
+            [CATransaction flush];
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"%@: appearance finish reason=animation-complete cold=1 natural=1 holding card=%d contentReady=%d t=%.3f",
+                self.name, curtain ? 1 : 0, self.appearanceContentReady ? 1 : 0, CACurrentMediaTime()]];
+            if (self.appearanceContentReady) [self revealAppearanceContentForTask:task];
+            return;
+        }
+        // 热启动落地：动画组自然结束（removedOnCompletion=YES 已只剩全屏终点），
+        // 清掉协调器里的时间轴/observer，再清出场逻辑状态。
+        [LCOSLaunchCoordinator cancelLaunchCurtain];
+        [CATransaction commit];
+        [CATransaction flush];
+        [self removeAppearanceCurtain];
+        [self stopAppearanceFinishProbe];
+        [LCOSVirtualWindowCoordinator shared].appearanceZoomActive = NO;
+        [self resetAppearanceState];
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"%@: appearance finish reason=animation-complete cold=0 natural=1 card=0 task=%@ alpha=%.2f interaction=%d t=%.3f",
+            self.name, task ? NSStringFromClass(task.class) : @"nil",
+            task ? task.alpha : -1.0, task ? (task.userInteractionEnabled ? 1 : 0) : -1,
+            CACurrentMediaTime()]];
+        LCOSLaunchProbeEnd(reason);
+        return;
+    }
+    // 露出式兜底：先失效回调 token，避免撤动画组时的 finished=NO 走回旧路径。
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
+    [LCOSLaunchCoordinator invalidateLaunchAnimationWithReason:
+        [NSString stringWithFormat:@"appearance-%@", reason ?: @"finish"]];
     if (task) {
         [UIView performWithoutAnimation:^{
             [self clearHostAppearanceAnimationsForTask:task normalizeGeometry:YES];
@@ -872,32 +939,19 @@ static NSString *LCOSProbeViewLayerSummary(NSString *name, UIView *view) {
                 task.transform = CGAffineTransformIdentity;
                 task.frame = task.superview.bounds;
             }
-            task.userInteractionEnabled = !(natural && cold);
-            task.alpha = (natural && cold) ? 0.0 : 1.0;
+            task.userInteractionEnabled = YES;
+            task.alpha = 1.0;
         }];
     }
-    if (natural && cold) {
-        // 冷启动落地：不撤卡、不取消协调器。等首帧就绪再揭盖；未就绪保持全屏静态。
-        LCOSLaunchCoverWindow *cover = curtain ? [LCOSLaunchCoverWindow coverContainingCurtain:curtain] : nil;
-        [cover freezeToStaticBlack];
-        [CATransaction commit];
-        [CATransaction flush];
-        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"%@: appearance finish reason=animation-complete cold=1 holding card=%d contentReady=%d t=%.3f",
-            self.name, curtain ? 1 : 0, self.appearanceContentReady ? 1 : 0, CACurrentMediaTime()]];
-        if (self.appearanceContentReady) [self revealAppearanceContentForTask:task];
-        return;
-    }
     if (cold) {
-        if (curtain) {
-            if ([LCOSLaunchCoordinator currentLaunchCurtain] == curtain) {
-                [LCOSLaunchCoordinator cancelLaunchCurtain];
-            } else {
+        if (curtain && [LCOSLaunchCoordinator currentLaunchCurtain] == curtain) {
+            [LCOSLaunchCoordinator cancelLaunchCurtain];
+        } else {
+            if (curtain) {
                 [curtain.layer removeAllAnimations];
                 [curtain removeFromSuperview];
                 [LCOSLaunchCoverWindow destroyCoverIfContainingCurtain:curtain];
             }
-        } else {
             [LCOSLaunchCoordinator cancelLaunchCurtain];
         }
     } else {
@@ -910,12 +964,42 @@ static NSString *LCOSProbeViewLayerSummary(NSString *name, UIView *view) {
     [LCOSVirtualWindowCoordinator shared].appearanceZoomActive = NO;
     [self resetAppearanceState];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"%@: appearance finish reason=%@ cold=%d natural=%d card=%d task=%@ alpha=%.2f interaction=%d t=%.3f",
-        self.name, reason ?: @"unspecified", cold ? 1 : 0, natural ? 1 : 0,
+        @"%@: appearance finish reason=%@ cold=%d natural=0 expose=1 card=%d task=%@ alpha=%.2f interaction=%d t=%.3f",
+        self.name, reason ?: @"unspecified", cold ? 1 : 0,
         curtain ? 1 : 0, task ? NSStringFromClass(task.class) : @"nil",
         task ? task.alpha : -1.0, task ? (task.userInteractionEnabled ? 1 : 0) : -1,
         CACurrentMediaTime()]];
     LCOSLaunchProbeEnd(reason);
+}
+
+// 中止出场且绝不露出任务（v1.0.199）：回桌面、新任务顶替、任务退出、后台页撞上时用。
+// 只失效回调、停探针、撤 scene 重试、撤卡/cover、清出场逻辑状态；不写 task 的几何/alpha/
+// 可见性，不 commit/flush —— 调用方放进自己的 disableActions 事务里一次提交。
+- (void)abortAppearanceWithoutExposingTaskWithReason:(NSString *)reason {
+    if (!self.appearanceActive) return;
+    BOOL cold = self.appearanceCold;
+    UIView *task = self.appearanceTask;
+    LCOSLaunchCurtain *curtain = self.appearanceCurtainView;
+    [self clearAppearanceSceneRetry];
+    [LCOSLaunchCoordinator invalidateLaunchAnimationWithReason:
+        [NSString stringWithFormat:@"appearance-abort-%@", reason ?: @"unspecified"]];
+    [self stopAppearanceFinishProbe];
+    // 撤协调器时间轴（含 task 上的动画组、curtain 上的动画组、observer）。
+    [LCOSLaunchCoordinator cancelLaunchCurtain];
+    if (curtain) {
+        [curtain.layer removeAllAnimations];
+        [curtain removeFromSuperview];
+        [LCOSLaunchCoverWindow destroyCoverIfContainingCurtain:curtain];
+    }
+    self.appearanceCurtainView = nil;
+    self.appearanceCurtainRevealed = NO;
+    [LCOSVirtualWindowCoordinator shared].appearanceZoomActive = NO;
+    // resetAppearanceState 只清逻辑状态，不碰 task 的几何/alpha/可见性。
+    [self resetAppearanceState];
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"%@: appearance abort reason=%@ cold=%d card=%d task=%@ (task untouched) t=%.3f",
+        self.name, reason ?: @"unspecified", cold ? 1 : 0, curtain ? 1 : 0,
+        task ? NSStringFromClass(task.class) : @"nil", CACurrentMediaTime()]];
 }
 
 #pragma mark - 只读出场探针（v1.0.198）
@@ -1017,12 +1101,22 @@ static NSString *LCOSProbeViewLayerSummary(NSString *name, UIView *view) {
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: no verified active task for transition", self.name]];
         return;
     }
-    // 出场动画期间任务层只能由动画组驱动：不得清动画或写几何。
-    if (!self.appearanceActive) [task.layer removeAllAnimations];
-    self.taskStage = task.superview;
-    self.taskState = [@{@"center": [NSValue valueWithCGPoint:task.center], @"frame": [NSValue valueWithCGRect:task.frame],
-        @"transform": [NSValue valueWithCGAffineTransform:task.transform],
-        @"alpha": @(task.alpha), @"hidden": @(task.hidden), @"radius": @(task.layer.cornerRadius),
+    // v1.0.199：出场动画期间/手势接管后的 task 层也不再保留起播动画组：热出场接管时
+    // 调用方已把 presentation 采样写回模型并撤掉了 lcos.launch.task.group。
+    [task.layer removeAllAnimations];
+    UIView *stage = task.superview;
+    self.taskStage = stage;
+    // taskState 一律记录"规范全屏"：取消手势时应用要回到全屏，而不是接管瞬间的
+    // S0/C0/A0；热出场接管时模型暂留在 S0/C0/A0 作为拖动起点，这里不覆盖它。
+    CGPoint fullCenter = stage ? CGPointMake(CGRectGetMidX(stage.bounds), CGRectGetMidY(stage.bounds)) : task.center;
+    CGRect fullFrame = stage ? stage.bounds : task.frame;
+    self.taskState = [@{
+        @"center": [NSValue valueWithCGPoint:fullCenter],
+        @"frame": [NSValue valueWithCGRect:fullFrame],
+        @"transform": [NSValue valueWithCGAffineTransform:CGAffineTransformIdentity],
+        @"alpha": @(1.0),
+        @"hidden": @(task.hidden),
+        @"radius": @(task.layer.cornerRadius),
         @"interaction": @(task.userInteractionEnabled)} mutableCopy];
     task.userInteractionEnabled = NO;
 }
@@ -1043,23 +1137,17 @@ static NSString *LCOSProbeViewLayerSummary(NSString *name, UIView *view) {
 }
 
 - (void)returnHome {
-    if (self.appearanceActive) [self finishAppearanceZoomWithReason:@"return-home"];
-    [self cancelDwell];
-    if (self.hasActiveTask && !self.taskState) {
-        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: home skipped, no verified task stage", self.name]];
-        [self resetTransition];
-        return;
-    }
+    // v1.0.199：回桌面是 abort 出口——中止出场且绝不露出任务（不把旧任务拍成全屏、
+    // 不让撤动画组的 finished=NO 走回旧路径），只清出场逻辑、探针与卡/cover。
+    if (self.appearanceActive) [self abortAppearanceWithoutExposingTaskWithReason:@"return-home"];
     UIView *returningTask = self.activeTask;
-    [self restoreTaskStage];
-    // The desktop covers the host window, so it must come back before the task
-    // is hidden; the other order exposes LiveContainer's native interface for
-    // exactly the frames the desktop needs to become visible again. Both flips
-    // belong to one transaction, with no interaction refresh in between, so the
-    // compositor never shows a frame with neither the desktop nor the task.
+    // 没有 taskState（冷启动未揭盖/无卡）也要回桌面：不能停在"no verified task stage"。
+    // 桌面盖住宿主窗口，所以桌面恢复、任务归位/隐藏、恢复窗口交互、撤占位卡必须在
+    // 同一个 disableActions 事务里一次提交，合成器不会看到既没有桌面也没有任务的一帧。
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     [UIView performWithoutAnimation:^{
+        [self restoreTaskStage];
         if (self.fromLCOS) [LCOSCore.sharedInstance reassertDesktopLayerOrder];
         if (self.fromLCOS) [self restoreLCOShomeRefreshingInteraction:NO];
         for (UIView *task in [self.tasks runningTasksFromLCOS:self.fromLCOS]) {
@@ -1068,6 +1156,8 @@ static NSString *LCOSProbeViewLayerSummary(NSString *name, UIView *view) {
             task.userInteractionEnabled = NO;
         }
         [self restoreNativeWindowInteraction];
+        // 冷启动 0.12 秒淡出中的占位卡/cover 也一并撤掉，不能留在回桌面的第一帧上。
+        [self removeAppearanceCurtain];
     }];
     [CATransaction commit];
     if (self.fromLCOS) [LCOSCore.sharedInstance refreshInteractionState];
@@ -1108,7 +1198,6 @@ static NSString *LCOSProbeViewLayerSummary(NSString *name, UIView *view) {
 }
 
 - (void)cancelTransition {
-    [self cancelDwell];
     [self restoreTaskStage];
     self.activeTask.userInteractionEnabled = YES;
     [self resetTransition];
@@ -1118,13 +1207,14 @@ static NSString *LCOSProbeViewLayerSummary(NSString *name, UIView *view) {
     self.transitionActive = NO;
     self.launchingBackground = NO;
     self.openingSwitcher = NO;
-    self.dwellReached = NO;
     self.edgeGestureActive = NO;
     self.edgeRejected = NO;
     self.emptyDesktopSwipe = NO;
+    self.coldLaunchSwipePending = NO;
+    self.gestureBaseProgress = 0;
+    self.gestureBaseScale = 1.0;
     self.transitionArmedAt = 0;
     self.travel = 0;
-    [self cancelDwell];
     // 进后台时条要保持手势里的缩放，才能跟着卡片缩进卡片位；其余路径才归一。
     if (!self.isBackgroundVisible) self.navigationBar.transform = CGAffineTransformIdentity;
     // 这里不再碰 alpha：条的亮与淡只由 LCOSCore 的 flashEdgeBar / fadeEdgeBar 管。
@@ -1149,22 +1239,19 @@ static NSString *LCOSProbeViewLayerSummary(NSString *name, UIView *view) {
     [self updateNavigation];
 }
 
-- (void)scheduleDwellAtPoint:(CGPoint)point {
-    if (self.dwellTimer || self.launchingBackground || self.dwellReached || self.isBackgroundVisible) return;
-    self.dwellTimer = [NSTimer scheduledTimerWithTimeInterval:0.55 repeats:NO block:^(NSTimer *timer) {
-        if (!self.transitionActive || self.isBackgroundVisible) return;
-        self.dwellReached = YES;
-        [self showBackground];
-    }];
-}
-
-- (void)cancelDwell {
-    [self.dwellTimer invalidate];
-    self.dwellTimer = nil;
-}
-
 - (void)showBackground {
-    if (self.appearanceActive) [self finishAppearanceZoomWithReason:@"background"];
+    // v1.0.199：出场还没结束就撞上后台页：先 abort（不按旧的异常露出路径把任务拍成
+    // 全屏）；冷启动未揭盖时任务还是 alpha=0，不能塞进 switcher，按取消启动回桌面。
+    if (self.appearanceActive) {
+        BOOL coldUnrevealed = self.appearanceCold && !self.appearanceCurtainRevealed;
+        [self abortAppearanceWithoutExposingTaskWithReason:@"switcher"];
+        if (coldUnrevealed) {
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"%@: switcher during unrevealed cold launch -> cancel launch, return home", self.name]];
+            [self returnHome];
+            return;
+        }
+    }
     // 占位卡只属于出场那一段，进后台一律撤掉；同时结束出场缩放对宿主几何的占用。
     [self removeAppearanceCurtain];
     [LCOSVirtualWindowCoordinator shared].appearanceZoomActive = NO;
