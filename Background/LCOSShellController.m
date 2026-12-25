@@ -310,15 +310,17 @@ static void LCOSCollectGuestSceneViews(UIView *task, UIView **outSceneView, UIVi
             // 起点 = 桌面图标本体（v1.0.185）：≈0.156。和协调器建卡用同一个取法。
             startScale = MAX(0.02, iconScale);
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                @"LCOS Desktop: app launch from icon=%@ scale=%.3f handoff=%d",
-                NSStringFromCGRect(launchIconInHost), iconScale, deferred ? 1 : 0]];
+                @"LCOS Desktop: app launch from icon=%@ scale=%.3f handoff=%d t=%.3f",
+                NSStringFromCGRect(launchIconInHost), iconScale, deferred ? 1 : 0,
+                CACurrentMediaTime()]];
         } else {
             // 取不到图标矩形：仍然是"打开应用 → 桌面页收 0.93"，只是从中心 0.92 放大。
             CGSize size = task.superview.bounds.size;
             startCenter = CGPointMake(size.width / 2.0, size.height / 2.0);
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                @"LCOS Desktop: app launch centered scale=0.920 icon=%@ handoff=%d",
-                NSStringFromCGRect(launchIconInHost), deferred ? 1 : 0]];
+                @"LCOS Desktop: app launch centered scale=0.920 icon=%@ handoff=%d t=%.3f",
+                NSStringFromCGRect(launchIconInHost), deferred ? 1 : 0,
+                CACurrentMediaTime()]];
         }
         // 桌面退场在起播前同步落定：hideLauncher 会触发布局，不能把它排到动画第一帧。
         if (self.fromLCOS) {
@@ -542,13 +544,16 @@ static NSString *LCOSProbeViewLayerSummary(NSString *name, UIView *view) {
     if (self.appearanceLanded) return;
     self.appearanceLanded = YES;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"%@: launch animation landed finished=%d cold=%d scale=%.3f center=%@ alpha=%.2f t=%.3f",
+        @"%@: launch animation landed finished=%d cold=%d scale=%.3f center=%@ alpha=%.2f bounds=%@ t=%.3f",
         self.name, finished ? 1 : 0, self.appearanceCold ? 1 : 0, scale,
-        NSStringFromCGPoint(center), alpha, CACurrentMediaTime()]];
+        NSStringFromCGPoint(center), alpha,
+        self.appearanceTask ? NSStringFromCGRect(self.appearanceTask.bounds) : @"nil",
+        CACurrentMediaTime()]];
     LCOSLaunchProbeMark(@"landed", [NSString stringWithFormat:
-        @"finished=%d cold=%d scale=%.3f center=%@ alpha=%.2f",
+        @"finished=%d cold=%d scale=%.3f center=%@ alpha=%.2f bounds=%@",
         finished ? 1 : 0, self.appearanceCold ? 1 : 0, scale,
-        NSStringFromCGPoint(center), alpha]);
+        NSStringFromCGPoint(center), alpha,
+        self.appearanceTask ? NSStringFromCGRect(self.appearanceTask.bounds) : @"nil"]);
     [self finishAppearanceZoomWithReason:@"animation-complete"];
 }
 
@@ -685,11 +690,10 @@ static NSString *LCOSProbeViewLayerSummary(NSString *name, UIView *view) {
             [strongSelf resetAppearanceState];
             [LCOSVirtualWindowCoordinator shared].appearanceZoomActive = NO;
             if (stillActive) LCOSLaunchProbeEnd(@"reveal-complete");
-            // 索引从启动路径移出：揭盖完成后 0.4 秒在主线程建一次（幂等）。
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{
-                [[LCOSTaskRegistry shared] prepareAppIndex];
-            });
+            // v1.0.201：删掉这里揭盖后 0.4 秒再建索引的路径——进后台本来就同步建、
+            // 再补 0.35 秒刷新，这一条只会在冷启动 idle 时把 150ms 主线程卡顿排在
+            // 揭盖之后（日志事件 212：count=49 cost=152ms），功能上完全被
+            // backgroundPresented 的同步 prepareAppIndex 覆盖。
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
                 @"%@: appearance reveal complete card removed task=%@ t=%.3f",
                 strongSelf.name, weakTask ? NSStringFromClass(weakTask.class) : @"nil",
