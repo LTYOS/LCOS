@@ -230,7 +230,8 @@ CGFloat const LCOSDesktopPageScale = 0.93;
     if (animated || fabs(clamped - LCOSLastLoggedPageScale) > 0.02) {
         LCOSLastLoggedPageScale = clamped;
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"LCOS Desktop: page scale=%.3f animated=%d", clamped, animated ? 1 : 0]];
+            @"LCOS Desktop: page scale=%.3f animated=%d t=%.3f", clamped,
+            animated ? 1 : 0, CACurrentMediaTime()]];
     }
     if (animated && duration > 0.001) {
         [UIView animateWithDuration:duration delay:0
