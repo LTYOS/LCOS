@@ -96,12 +96,25 @@ static __weak LCOSLaunchCurtain *LCOSMountedCurtain = nil;
     return overlayRoot ?: overlay;
 }
 
+// v1.0.201：对带 transform 的视图写 frame，UIKit 会按反变换重算 bounds/center
+// （写容器 bounds 得到的是 容器 bounds ÷ scale，440×956 被撑成 2820×6128 的全屏
+// 大小）。挂载与重挂只在 identity 时写 frame；非 identity 只写 bounds 尺寸，中心
+// 保持不动（重挂的坐标换算由调用方负责）。
+- (void)resizeToContainerBounds:(CGRect)bounds {
+    if (CATransform3DIsIdentity(self.layer.transform)) {
+        self.frame = bounds;
+        return;
+    }
+    self.bounds = CGRectMake(0.0, 0.0, bounds.size.width, bounds.size.height);
+}
+
 - (void)mountInContainer:(UIView *)container {
     if (!container) return;
     if (self.superview != container) {
         [self removeFromSuperview];
-        self.frame = container.bounds;
-        self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [self resizeToContainerBounds:container.bounds];
+        // 卡几何固定 440×956 且入场期间带 transform：不跟随容器自动改 frame。
+        self.autoresizingMask = UIViewAutoresizingNone;
         [container addSubview:self];
     } else if (container.subviews.lastObject != self) {
         [container bringSubviewToFront:self];
@@ -143,8 +156,10 @@ static __weak LCOSLaunchCurtain *LCOSMountedCurtain = nil;
         CGPoint oldCenter = curtain.center;
         CGPoint newCenter = [oldSuperview convertPoint:oldCenter toView:preferred];
         [curtain removeFromSuperview];
-        curtain.frame = preferred.bounds;
-        curtain.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        // v1.0.201：起播前（prepare 后、动画前）卡带非 identity transform，直接写
+        // frame 会把卡撑成全屏；统一走 transform-safe 的尺寸写入。
+        [curtain resizeToContainerBounds:preferred.bounds];
+        curtain.autoresizingMask = UIViewAutoresizingNone;
         [preferred addSubview:curtain];
         curtain.center = newCenter;
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
