@@ -19,6 +19,17 @@ typedef NS_ENUM(NSInteger, LCOSHostDockVisibility) {
     LCOSHostDockVisibilityVisible = 2,
 };
 
+/// 任务视图底色 alpha（v1.0.201 判据）：LiveContainer 的任务视图是
+/// DecoratedAppSceneViewController 的 view（UIStackView），初始化时自带
+/// systemBackgroundColor（深色=黑）。结构式全屏把它清成透明；日志用来确认
+/// 这层底色没有在之后被宿主重写回来。
+static CGFloat LCOSViewBackgroundAlpha(UIView *view) {
+    UIColor *background = view.backgroundColor;
+    if (!background) return 0.0;
+    CGColorRef color = background.CGColor;
+    return color ? CGColorGetAlpha(color) : 0.0;
+}
+
 @interface LCOSVirtualWindowCoordinator ()
 @property (nonatomic, assign) BOOL hooksInstalled;
 @property (nonatomic, assign) BOOL windowHooksInstalled;
@@ -639,6 +650,11 @@ static void LCOSDockViewDidMoveToSuperview(id self, SEL _cmd) {
         view.layer.cornerRadius = 0;
     }
     view.layer.borderWidth = 0;
+    // v1.0.201：任务视图底色唯一在这里清空。圆角只归客进程一个 owner（62），
+    // 宿主底色留着，客进程圆角切掉的外侧就露出黑方角——冷启回桌面、左划跟手、
+    // 切后台再回都一样；以前只在 finishTransitionHome 里临时清，没走回桌面就露馅。
+    // LCOS 下任务恒全屏，底色透明没有可见副作用。
+    view.backgroundColor = UIColor.clearColor;
 
     // 2. Declare the window maximized in the host's own terms, so its layout,
     //    safe-area and settings paths all agree with what is on screen.
@@ -701,9 +717,9 @@ static void LCOSDockViewDidMoveToSuperview(id self, SEL _cmd) {
     }
     if (first) {
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"LCOS Window: fullscreen structural applied frame=%@ bounds=%@ bar=%d handle=%d",
+            @"LCOS Window: fullscreen structural applied frame=%@ bounds=%@ bar=%d handle=%d bg=%.2f",
             NSStringFromCGRect(view.frame), NSStringFromCGRect(hosting ? hosting.bounds : CGRectZero),
-            bar ? 1 : 0, handle ? 1 : 0]];
+            bar ? 1 : 0, handle ? 1 : 0, LCOSViewBackgroundAlpha(view)]];
     }
     return YES;
 }
@@ -2157,8 +2173,8 @@ static void LCOSFBSceneUpdate(id self, SEL _cmd, id block) {
             BOOL applied = [coordinator applyStructuralFullscreenToWindow:controller allowLayout:NO];
             BOOL settled = [coordinator isFullscreenSettledForView:view];
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                @"LCOS Window: fullscreen re-asserted settled=%d applied=%d t=%.3f",
-                settled, applied, CACurrentMediaTime()]];
+                @"LCOS Window: fullscreen re-asserted settled=%d applied=%d bg=%.2f t=%.3f",
+                settled, applied, LCOSViewBackgroundAlpha(view), CACurrentMediaTime()]];
         });
         return YES;
     } @catch (NSException *exception) {
