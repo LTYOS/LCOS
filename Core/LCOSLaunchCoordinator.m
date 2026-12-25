@@ -686,9 +686,11 @@ static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fr
     CALayer *presented = target.layer.presentationLayer ?: target.layer;
     CFTimeInterval delay = self.tapTime > 0 ? (now - self.tapTime) * 1000.0 : -1.0;
     CFTimeInterval fill = self.tapTime > 0 ? (self.beginTime - self.tapTime) * 1000.0 : -1.0;
+    // 起播回调晚于 beginTime 多少：>0 说明动画开头这一段已被跳过（fill 顶第 0 帧）。
+    CFTimeInterval late = MAX(0.0, now - self.beginTime) * 1000.0;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launch: %@ animation started at +%.0fms fill=%.0fms cold=%d gen=%lu presented scale=%.3f alpha=%.2f key=%@ begin=%.3f duration=%.2fs t=%.3f",
-        self.cold ? @"card" : @"task", delay, fill, self.cold ? 1 : 0,
+        @"LCOS Launch: %@ animation started at +%.0fms fill=%.0fms late=%.0fms cold=%d gen=%lu presented scale=%.3f alpha=%.2f key=%@ begin=%.3f duration=%.2fs t=%.3f",
+        self.cold ? @"card" : @"task", delay, fill, late, self.cold ? 1 : 0,
         (unsigned long)token.generation,
         presented ? presented.transform.m11 : -1.0,
         presented ? presented.opacity : -1.0f, key, self.beginTime, self.duration, now]];
@@ -725,8 +727,9 @@ static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fr
     CGFloat alpha = presented ? presented.opacity : 1.0;
     self.landed = YES;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launch: landed reason=animation-complete finished=1 cold=%d scale=%.3f center=%@ alpha=%.2f gen=%lu t=%.3f",
+        @"LCOS Launch: landed reason=animation-complete finished=1 cold=%d scale=%.3f center=%@ alpha=%.2f bounds=%@ gen=%lu t=%.3f",
         self.cold ? 1 : 0, scale, NSStringFromCGPoint(center), alpha,
+        target ? NSStringFromCGRect(target.bounds) : @"nil",
         (unsigned long)token.generation, now]];
     id<LCOSLaunchLandingObserver> observer = self.observer;
     if (!observer) return;
@@ -849,9 +852,16 @@ static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fr
     curtain.frame = hostRect;
     LCOSLaunchStepMark(2);
     [curtain layoutIfNeeded];
-    [curtain prepareAtCenter:fromCenter scale:fromScale];
+    // v1.0.201：先以 identity transform 挂进容器，再摆起点。带 transform 时写
+    // frame 会让 UIKit 用反变换重算 bounds（容器 bounds ÷ scale，440×956 被撑成
+    // 2820×6128），卡从第一帧就是缩放前的全屏大小——起点、缩放行程和 62 圆角全丢。
     if (opaqueBase) [cover attachCurtain:curtain];
     else [curtain mountInContainer:container];
+    [curtain prepareAtCenter:fromCenter scale:fromScale];
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Launch: curtain staged bounds=%@ center=%@ scale=%.3f t=%.3f",
+        NSStringFromCGRect(curtain.bounds), NSStringFromCGPoint(curtain.center),
+        curtain.transform.a, CACurrentMediaTime()]];
     LCOSLaunchTimelineState *timeline = [LCOSLaunchTimelineState sharedState];
     [timeline beginTap];
     timeline.cold = YES;
