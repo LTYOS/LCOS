@@ -578,7 +578,8 @@ static CGFloat LCOSGestureProgressForScale(CGFloat scale, CGFloat cardScale) {
         // v1.0.182 的"图标副本卡"和 v1.0.185 的两段拆法都已删掉：一份图标、
         // 一张任务、一条曲线，落地那一帧卡和图标重合。
         [self.activeTask.layer removeAllAnimations];
-        self.activeTask.backgroundColor = UIColor.clearColor;
+        // v1.0.201：任务视图底色由结构式全屏唯一清空，这里不再临时清
+        //（以前只有走到本分支才透明，没进过后台时四角仍露宿主黑方角）。
         LCOSLauncherView *launcher = LCOSCore.sharedInstance.launcherView;
         // 这段是我们自己在缩任务视图：原生回弹看门狗必须让路，收尾时再放开。
         [[LCOSVirtualWindowCoordinator shared] beginHostTransformHold];
@@ -619,7 +620,6 @@ static CGFloat LCOSGestureProgressForScale(CGFloat scale, CGFloat cardScale) {
         @"LCOSShell: home shrink center scale=%.3f from=%.3f iconSide=%.1f center={%.1f,%.1f} t=%.3f",
         endScale, currentScale, iconSide, center.x, center.y, CACurrentMediaTime()]];
     [self.activeTask.layer removeAllAnimations];
-    self.activeTask.backgroundColor = UIColor.clearColor;
     [[LCOSVirtualWindowCoordinator shared] beginHostTransformHold];
     UIView *fadingTask = self.activeTask;
     [UIView animateWithDuration:kLCOSHomeTotalDuration delay:0
