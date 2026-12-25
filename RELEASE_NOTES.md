@@ -1,65 +1,68 @@
-# LCOS v1.0.200
+# LCOS v1.0.201
 
-主题：**修复冷启动看不出缩放、冷启动回桌面/左划无圆角与无图标回桌面曲线不一致——cover 空闲上屏常驻、落地 hold 只冻结卡底并保留桌面快照、点击预写客圆角＋客侧重试/窗口通知、无图标回屏幕中心改同曲线同 alpha。** 保留 0.34s easeInOutCubic、首帧空档 0.05s、0.12s 揭盖、0.18s 导航条淡入、440×956/圆角 62、独立 cover 与 hold；不改动画时长、anchor、揭盖门禁、窗口层级、几何常量、宿主 mask、presentTask 顺序。
+主题：**修复冷启动卡第一帧就全屏/看不出缩放（带 transform 写 frame 反算 bounds）、冷启回桌面/左划跟手/切后台再回无圆角且露黑方角（宿主任务视图底色没清）、删除揭盖后 0.4s 延迟建索引的主线程卡顿，并补齐起播/揭盖/回桌面日志时间戳与判据。** 保留 0.34s easeInOutCubic、首帧空档 0.05s、0.12s 揭盖、440×956/圆角 62、独立 cover 与 hold、结构式全屏、动画时长/层级与几何常量；不改宿主 mask、揭盖门禁、presentTask 顺序与客圆角归属。
 
 ## 1. 根因（具体文件/方法）
 
-- **冷启动看不到缩放、像直接黑屏淡入**
-  - `UI/LCOSLaunchCoverWindow.m +prewarmForLauncher:` 旧实现新建 cover 后立即 `hidden=YES`，窗口没有渲染表面；`Core/LCOSLaunchCoordinator.m +prewarmLaunchCoverWithLauncher:` 又把建窗和启动图预热一起压到 0.30s 后，所以桌面空闲期间 cover 根本不在屏。
-  - 点击 runloop 里 `+coverForLaunchWithLauncher:` → `-prepareWithLauncher:` 才首次 `hidden=NO`，并在同一次点击里同步做 `snapshotViewAfterScreenUpdates:NO`（壁纸、桌面页两份快照）、`layoutIfNeeded`、挂卡、起播。窗口首次合成＋快照布局占住主线程，动画组按点击时刻的 anchor 已经在走；等首帧真正提交时 0.34s 动画已跑到末段甚至终点，肉眼就是“黑卡/黑屏一闪、应用淡入”，看不到从图标位开始的缩放。
-  - 旧 `+coverForLaunchWithLauncher:` 用 `!cover.isHidden` 判断“上一张未收尾”；窗口改为空闲常驻上屏后该判据失效，必须按 `prepared` 与 scene 判断复用/重建。
-  - 旧 `-freezeToStaticBlack` 在落地后清空 snapshot hosts、壁纸改黑、隐藏 pageHost/blur 并把卡底切成静态黑；动画落地到首帧就绪之间，卡后桌面快照与模糊被抹掉，剩余可见面变成整屏静态黑——缩放失去参照、卡片圆角也看不到，放大了“没有缩放/卡片没圆角”的观感。
-- **冷启动回桌面、左划跟手、切后台再回仍无圆角**
-  - 旧宿主只在 `Background/LCOSShellController.m -presentTask:`（出场开始）写 `LCOSHostSetGuestCornerRadius`，晚于客进程启动早期；`Core/LCOSAppearanceBridge.m` 旧 `LCOSGuestCornerApplier` 只在 observer 安装时 `applyFromDisk` 一次，`-applyRadius:` 在没有 window 时只记目标值就返回；之后窗口真正出现/激活时没有补充读盘，也没有短重试或窗口通知补刀，首个窗口按未圆角提交。冷启动首次回桌面时圆角缺失，缩到一定阶段宿主/客侧后续写入才补上；切后台再进再回同理。
-  - 3 秒新鲜度、Darwin 通知早于 observer 安装或主线程繁忙排队，都会让“安装时读盘”扑空；旧路径没有在窗口最终出现后再读一次。
-- **无图标回桌面与有图标路径不一致**
-  - `Background/LCOSShellController+Edge.m -finishTransitionHome:NO` 的无图标分支旧代码写死 `endScale=currentScale*0.86`、使用 `UIViewAnimationOptionCurveEaseIn`，并在 animations block 里同时改 transform 与 `fadingTask.alpha=0`；而图标路径用 0.28s `CurveEaseInOut`＋`LCOSInstallHomeAlphaFade` 延迟淡出。回桌面曲线、淡出起点与落点比例都不同；取消回应用分支也没有清 `kLCOSHomeFadeKey`。
+- **冷启动卡第一帧就是全屏、没有缩放行程**
+  - `Core/LCOSLaunchCoordinator.m -prepareLaunchCurtainForModel:` 旧顺序是 `curtain.frame = hostRect` → `layoutIfNeeded` → `[curtain prepareAtCenter:fromCenter scale:fromScale]`（写入非 identity 的 transform）→ 之后才 `[cover attachCurtain:curtain]` / `[curtain mountInContainer:container]`；`UI/LCOSLaunchCurtain.m -mountInContainer:` 与 `+reassertLayerOrder` 里又无条件 `self.frame = container.bounds`。
+  - UIView 带 transform 时写 frame，UIKit 会按反变换重算 bounds/center：写 440×956 的 frame 得到 bounds=2820×6128（440/0.156、956/0.156），中心被改成容器中心。卡在挂载那一帧已经“视觉全屏”（2820×6128 × 0.156 ≈ 440×956），还从屏幕中心而不是图标位开始放大；到落地时 bounds 已是 2820×6128，62 圆角相对 6.4 倍画面几乎看不见。冷启动因而表现为首帧即全屏、无缩放、落地无圆角。
+  - 修复：协调器改为先以 identity 挂载（`attachCurtain:` / `mountInContainer:`），再 `prepareAtCenter:fromCenter scale:fromScale` 摆起点；`LCOSLaunchCurtain.m` 新增私有 `-resizeToContainerBounds:`（identity 时写 frame，非 identity 时只写 `bounds.size`、中心不动），挂载与重挂都走它；`autoresizingMask` 改为 `UIViewAutoresizingNone`，卡几何固定 440×956 不跟容器自动改 frame。新增 `LCOS Launch: curtain staged bounds=... center=... scale=...` 与 `landed ... bounds=...` 判据。
+- **冷启回桌面、左划跟手、切后台再回无圆角，应用四角露黑色方角**
+  - 宿主任务视图是 LiveContainer 的 `DecoratedAppSceneViewController.view`（`UIStackView`，init 时 `self.view = [[UIStackView alloc] initWithFrame:...]`；`setupDecoratedView` 里 `self.view.backgroundColor = UIColor.systemBackgroundColor`，深色下为黑）。
+  - `Core/LCOSVirtualWindowCoordinator.m -reallyApplyStructuralFullscreen:allowLayout:` 旧实现只清 `masksToBounds`、`cornerRadius`、`borderWidth`，没有清这层宿主底色。旧代码只在 `Background/LCOSShellController+Edge.m -finishTransitionHome:YES` 的两条回桌面分支里临时 `self.activeTask.backgroundColor = UIColor.clearColor`：冷启后没回桌面就左划/切后台，或取消回应用时，临时清底没有执行；客进程 62 圆角切掉的外侧就露出 UIStackView 的黑底，看起来就是“四角黑方角/卡片没有圆角”。
+  - 修复：在结构式全屏里 `view.backgroundColor = UIColor.clearColor`，作为任务视图底色的唯一清空点（每轮都执行；任务在 LCOS 下恒全屏，底色透明无可见副作用）；删除 Edge 两处临时清底；两处结构全屏日志补 `bg=%.2f`（任务视图底色 alpha，0.00 为已清）。
+- **揭盖后 0.4 秒建应用索引堵主线程**
+  - `Background/LCOSShellController.m` reveal completion 中旧代码 `dispatch_after 0.4s → [[LCOSTaskRegistry shared] prepareAppIndex]`。日志事件 212 `LCOS Switcher: app index built count=49 cost=152ms t=1318735.087` 正好落在冷启动揭盖后，空闲时制造一次 150ms 主线程卡顿。
+  - 该路径功能上已被 `backgroundPresented` 的同步 `prepareAppIndex` 与 0.35 秒补刷覆盖（`LCOSShellController.m` 保留这两处）；删除 reveal completion 里的延迟调用及对应注释。
+- **日志缺时间戳、看不出动画回调延迟**
+  - `LCOS Desktop: page scale=...`（`Core/LCOSCore+Window.m`）、`LCOS Desktop: app launch from icon=...` 与 `app launch centered ...`（`Background/LCOSShellController.m`）、`LCOSCore: hideLauncher` 与 `hideLauncher (launch handoff)`（`Core/LCOSCore+Lifecycle.m`）都没有 `t=%.3f`，无法和 `LCOS LaunchTx:` 事务、录屏帧对齐；本版统一补 `CACurrentMediaTime()`。
+  - `LCOS Launch: card/task animation started ...` 只有相对点击的 `at +Xms` 与 `fill`，分不清 `animationDidStart` 回调比 `beginTime` 晚了多少（晚多少就说明开头被跳过多少）；补 `late=%.0fms`。
 
 ## 2. 日志其他问题（本版一并补的判据）
 
-- 旧日志只有 `cover prewarmed` 一行，分不清窗口是否已上屏、是否同 scene 复用、点击时有没有新建窗口，无法区分“窗口从未在屏”还是“动画跑完才看到”。本版改为 `cover prewarmed onscreen=1 reused=0|1`，新增 `cover became visible`；`cover prepared` 增加 `alreadyOnScreen=%d`；hold 日志改为 `cover hold curtain=... desktopBehind=1`，明确卡后桌面快照保留。
-- 旧圆角日志只有成功改窗后的 `guest window corner radius`；冷启动落空时全静默，无法区分“共享文件没写”“读盘时没窗口”“窗口后出现没重读”。本版新增 `corner observer installed windows=%lu applied=%d`，并保留 host 写入与 guest 成功施加两行；重试期间只有真正改到窗口才打 `guest window corner radius`，不刷屏。
-- 旧无图标回桌面没有任何落点/缩放日志；本版新增 `LCOSShell: home shrink center scale=... from=... iconSide=... center={...}`，用于核对落点为中心且终点缩放与图标路径同源。
-- 两份日志其余探针/心跳行按现有判据工作，本版不扩大日志范围，不改 gate、探针事务或动画时长。
+- 起播挂载不再有判据：新增 `LCOS Launch: curtain staged bounds={...} center={...} scale=... t=...`，bounds 必须是 440×956、scale 是图标起点（约 0.156），可直接判断卡有没有被 transform 反算撑大。
+- 协调器与壳的 `landed` 行补 `bounds=`（`LCOS Launch: landed ... bounds=...`、`LCOSShell: launch animation landed ... bounds=...`，探针 `landed` Mark 同步），一眼看出落地时卡/任务是否规范全屏。
+- 结构式全屏两行补 `bg=%.2f`（`fullscreen structural applied ... bg=0.00`、`fullscreen re-asserted settled=1 applied=1 bg=0.00 t=...`），确认宿主任务视图底色已清且之后没被重写回来。
+- `animation started` 行补 `late=%.0fms`，和 `fill`、`at +Xms` 一起判断动画开头是否被回调延迟吃掉。
+- 补齐 5 处 `t=%.3f`：`page scale`、`app launch from icon`、`app launch centered`、`hideLauncher`、`hideLauncher (launch handoff)`。
+- 其余探针/心跳行按现有判据工作，本版不扩大日志范围，不改 gate、探针事务与动画时长。
 
 ## 3. 方案（A/B/C/D）
 
-- **A：cover 空闲常驻上屏＋prepared 规则**（`UI/LCOSLaunchCoverWindow.{h,m}`、`Core/LCOSLaunchCoordinator.m`）
-  - 空闲 cover 改为真正上屏：`hidden=NO`、`backgroundColor=clear`、`userInteractionEnabled=NO`、`alpha=1`，rootView 隐藏并 `accessibilityElementsHidden=YES`；窗口不能成为 key、不能成为 focused。渲染表面随窗口常驻，点击时只做轻量拍快照/挂卡，不再在点击 runloop 首次建 surface。
-  - `+prewarmForLauncher:`：已有 cover 时，`prepared` 直接返回不碰；异 scene 销毁重建；同 scene 空闲窗复用并记 `reused=1`；新建 cover 先赋 `LCOSSharedLaunchCover` 再 `enterIdlePrewarmState`，记 `reused=0`。
-  - `+coverForLaunchWithLauncher:` 删除旧 `!cover.isHidden` 判据：`cover.prepared` 残留或 launcher scene 不一致才销毁重建；否则走 `prewarmForLauncher:`。
-  - `-prepareWithLauncher:` 记录 `alreadyOnScreen`，结尾显示 rootView、清 `accessibilityElementsHidden`、置 `prepared=YES`、`hidden=NO`；`-attachCurtain:` 同样先显示 rootView 再挂卡；`-dealloc` 移除窗口可见 observer；`UIWindowDidBecomeVisibleNotification` 记一次 `cover became visible`。
-  - `+prewarmLaunchCoverWithLauncher:`：下一 runloop 立即建窗上屏（launcher 未就绪时每 0.05s 重试，最多 6 次）；0.30s 后只保留 `prewarmLaunchImagesForLauncher:`，不再把建窗压到 0.30s。
-  - `-destroyCover` 收尾及新增的 `UIApplicationDidBecomeActiveNotification`：桌面可见、无 cover、无当前冷卡时，下一 runloop 重建空闲 cover（从后台被销毁后回前台回暖）。
-- **B：落地 hold 保留桌面快照**（`UI/LCOSLaunchCoverWindow.m`、`Background/LCOSShellController.m`）
-  - 旧静态黑冻结方法改名 `freezeCurtainToStaticBlack`，只做 `self.staticBlack=YES` 与 `[self.coverCurtain freezeBaseToStaticBlack]`；不再清快照宿主、不把壁纸改黑、不禁 pageHost/blur。卡底启动图冻结为纯黑并释放启动图，卡后桌面快照/页面/模糊原样保留。
-  - `LCOSShellController.m` 冷启动落地调用点同步改名；不改揭盖门禁、不提前揭盖、不改时长/层级、不撤卡、不取消协调器。
-- **C：点击预写客圆角＋客侧重试/窗口通知**（`UI/LCOSLauncherView.m`、`Core/LCOSAppearanceBridge.m`）
-  - `LCOSLauncherView.m` 点击块中，`running` 分支之前、`appModel launch` 之前先调用 `LCOSHostSetGuestCornerRadius(LCOSDisplayCornerRadius(), containerFolderName)` 预写本轮半径；`LCOSShellController.m -presentTask:` 第二次写入保留。
-  - `LCOSGuestCornerApplier` 新增 `appliedToWindows`、`retriesArmed` 状态与 `-armApplyRetries`：安装读盘后若尚未真正改到窗口，按 0.05/0.10/0.20/0.40/0.80/1.20/1.60s 主队列重试 `applyFromDisk`，`appliedToWindows=YES` 即停；新增 `UIWindowDidBecomeVisibleNotification`、`UIWindowDidBecomeKeyNotification`、`UIApplicationDidBecomeActiveNotification` 监听补读；不改 Darwin 通知、3 秒新鲜度、`didMoveToWindow`/`makeKeyAndVisible` hook、几何漂移探针与首帧 reporter。
-  - 日志新增 `LCOS Appearance: corner observer installed windows=... applied=...`。
-- **D：无图标回桌面落中心、同曲线同 alpha**（`Background/LCOSShellController+Edge.m`）
-  - 无图标路径仍落 `overlay.bounds` 中心；终点缩放改为 `iconSide / taskWidth * kLCOSHomeLandingScale`（`iconSide=[LCOSLayout value:@"iconSize"]`、`kLCOSHomeLandingScale=0.94`；下限 0.05、不超过 `currentScale`；`taskWidth<=1` 时回退 `currentScale*0.86`）。
-  - 动画改为与有图标路径同一个 `kLCOSHomeTotalDuration`（0.28s）`UIViewAnimationOptionCurveEaseInOut | BeginFromCurrentState`；用同一条 `LCOSInstallHomeAlphaFade(fadingTask, LCOSHomeFadeStartFraction(currentScale, endScale), kLCOSHomeTotalDuration)` 做 alpha，不在 UIView animations block 里写 task alpha；completion 先 `performWithoutAnimation` 写 `fadingTask.alpha=0`、清 `kLCOSHomeFadeKey`，再 `endHostTransformHold`、`returnHome`；不播图标回弹。
-  - 取消回应用分支在 0.20s 复原动画前先 `[self.activeTask.layer removeAnimationForKey:kLCOSHomeFadeKey]`，避免残留淡出继续吃掉卡片。
-- **清理与文档**：删除旧 `freezeToStaticBlack` 方法名与调用、旧 `!cover.isHidden` 复用判据、无图标旧 0.86×+CurveEaseIn+block alpha 写法；同步 `docs/05-history.md`（v1.0.199 PR/merge/CI/真机失败与 v1.0.200 条目）、`docs/INDEX.md`、`docs/01-architecture.md`、`docs/02-mechanisms.md`、`docs/03-lessons.md`。
-- **日志**：`cover prewarmed onscreen=1 reused=...`、`cover became visible`、`cover prepared ... alreadyOnScreen=...`、`cover hold curtain=... desktopBehind=1`、`cover destroyed`；`LCOS Appearance: corner observer installed windows=... applied=...`；`LCOSShell: home shrink center scale=... from=... iconSide=... center={...}`。
+- **A：起播卡先挂载再摆起点，几何写入做 transform-safe**（`Core/LCOSLaunchCoordinator.m`、`UI/LCOSLaunchCurtain.m`）
+  - `prepareLaunchCurtainForModel:`：`curtain.frame = hostRect` → `layoutIfNeeded` → `if (opaqueBase) [cover attachCurtain:curtain] else [curtain mountInContainer:container]` → `prepareAtCenter:fromCenter scale:fromScale`；顺序装好后打 `curtain staged` 日志（读 `bounds`/`center`/`transform.a`）。
+  - `LCOSLaunchCurtain.m` 新增 `-resizeToContainerBounds:`：`CATransform3DIsIdentity(self.layer.transform)` 时 `self.frame = bounds`，否则只写 `self.bounds = CGRectMake(0, 0, bounds.size.width, bounds.size.height)`；`-mountInContainer:` 与 `+reassertLayerOrder` 重挂分支改调它，`autoresizingMask = UIViewAutoresizingNone`；重挂仍保留现有坐标换算与 `curtain.center = newCenter`。
+  - 不改 `prepareAtCenter:` 的禁动画事务、时间轴参数、动画时长、层级与 cover 契约。
+- **B：任务视图底色由结构式全屏唯一清空**（`Core/LCOSVirtualWindowCoordinator.m`、`Background/LCOSShellController+Edge.m`）
+  - `-reallyApplyStructuralFullscreen:allowLayout:` 在 `view.layer.borderWidth = 0` 后加 `view.backgroundColor = UIColor.clearColor`；新增私有 `LCOSViewBackgroundAlpha(view)` 供两处结构全屏日志打 `bg=%.2f`。
+  - 删除 `Background/LCOSShellController+Edge.m -finishTransitionHome:YES` 的两处 `self.activeTask.backgroundColor = UIColor.clearColor`（有图标分支与无图标分支），保留原位置注释说明清底已归结构式全屏；不改客进程 62 圆角写入、`updateInteractiveProgress`、`clearAncestorRoundingForTasks:` 与宿主 mask。
+- **C：补齐日志时间戳与起播延迟判据**（`Core/LCOSLaunchCoordinator.m`、`Background/LCOSShellController.m`、`Core/LCOSCore+Window.m`、`Core/LCOSCore+Lifecycle.m`）
+  - `didStartAnimation:` 计算 `late = MAX(0.0, now - self.beginTime) * 1000.0`，写入 `animation started ... late=%.0fms`；`landed` 两处补 `bounds=%@`；5 处日志补 `t=%.3f`。
+- **D：删除揭盖后 0.4 秒的延迟索引构建**（`Background/LCOSShellController.m`）
+  - 删除 reveal completion 里 `dispatch_after 0.4s → prepareAppIndex` 与对应注释；保留 `backgroundPresented` 的同步 `prepareAppIndex` 与 0.35 秒后的补刷（`refreshCardBadges` 路径）。
+- **清理与文档**：删除两处临时清底、删除延迟索引路径、删除 `mountInContainer:`/`+reassertLayerOrder` 的旧 `frame = bounds` 写法与 Flexible 自动尺寸；同步 `docs/05-history.md`（补 v1.0.200 PR/merge/CI/真机失败并追加 v1.0.201）、`docs/02-mechanisms.md`、`docs/03-lessons.md`、`docs/01-architecture.md`（版本基线）。
+- **日志**：`LCOS Launch: curtain staged bounds=... center=... scale=...`、`late=%.0fms`、`landed ... bounds=...`、`fullscreen structural applied ... bg=%.2f`、`fullscreen re-asserted ... bg=%.2f`，以及 5 处 `t=%.3f`。
 
 ## 4. 建议：有没有更好替代方案
 
-- 没有比这四条更小且不违背契约的替代方案。只改动画时长/提前揭盖/取消独立 cover/改宿主黑 hold 已否决，分别破坏视觉契约、揭盖语义、窗口结构或无法消除触发源。
-- 只把 `prewarmLaunchCoverWithLauncher:` 的 0.30s 提前、仍让窗口保持 `hidden=YES`，点击时仍要首次建渲染表面并同步拍快照，不能解决“首帧提交时动画已跑完”；所以必须让空窗真正上屏，同时保留点击帧的 `[CATransaction flush]`。
-- 把圆角改回宿主 `task.layer.cornerRadius+masksToBounds` 已否决：既恢复双所有者，也不能裁客进程真实窗口；所以采用 tap 预写＋客侧有窗口才停的重试/窗口通知。
-- 无图标回桌面若只把 `0.86×` 换成同曲线、仍保留 block 内立即淡出，透明节奏仍与有图标路径不同；本版按同一 alpha 关键帧和图标尺寸比例统一，落点中心不变。
-- 长期建议（不在本版）：若真机仍出现首帧提交过晚，下一版先补 `prepareWithLauncher` 耗时与首帧提交时间戳判据，再决定是否动结构，不再盲改时长或层级。
+- 没有比“先挂载再摆起点 + transform-safe 尺寸写入”更小且不改契约的替代方案。若只在 `mountInContainer:` 归零 transform 再重设起点，会让 `prepareAtCenter:` 的模型/时间轴语义分叉；若反过来把挂载放在 `startLaunchAnimation` 里，会破坏 cover 复用与首帧时机。统一走 helper 是同时覆盖挂载与窗口重建重挂的最小修法。
+- 任务视图底色不能在客进程补（客进程只裁 62 圆角，改不了宿主 UIStackView 的底色），也不能恢复宿主 `masksToBounds + cornerRadius`（双 owner，已否决）；因此在结构式全屏这一唯一会碰宿主任务视图的入口清底，并删掉回桌面里的临时清底，避免两个 owner 时序不一致。
+- 延迟索引构建不保留“只拉长延迟”的改法：进后台已有同步构建，尖峰只是从揭盖后挪到别处；删除后由现有后台路径负责，冷启动路径不再排队。
+- 长期建议（不在本版）：若真机再加卡仍出现 `staged bounds` 不是 440×956，先看 `late`、`curtain mounted/remounted` 与 `staged` 三行的时间关系，再决定是否调整挂载入口，不改动画时长与层级。
 
 ## 5. 其他建议与真机验证
 
-- 本版为“先恢复可见缩放与首帧圆角、统一回桌面手感”的止血组合，不改启动顺序、presentTask 顺序、揭盖时序、几何常量、宿主 mask、gate、动画时长与 anchor。若真机显示缩放起点仍晚，先看 `cover prewarmed onscreen=1`、`cover became visible`、`cover prepared ... alreadyOnScreen=1` 三行与点击时刻的关系，再另开版本处理。
+- 本版是“修冷启动卡第一帧几何 + 把宿主底色唯一 owner 收回结构式全屏 + 删一个揭盖后主线程尖峰”的组合，不改启动顺序、presentTask 顺序、揭盖时序、几何常量、宿主 mask、gate、动画时长与 anchor。
 - 真机验收点：
-  1. 冷启动点应用：卡片从图标位开始可见连续缩放、首帧即圆角 62、到全屏不黑屏突跳；点击前已有 `cover prewarmed onscreen=1` 与 `cover became visible`，点击时 `cover prepared ... alreadyOnScreen=1`，不再出现点击 runloop 新建窗口。
-  2. 冷启动后立即回桌面、左划跟手、切后台再进再回：卡片第一帧即圆角；客进程日志有 `corner observer installed windows=... applied=1` 与 `guest window corner radius=62`。
-  3. 当前页无图标的应用回桌面：落屏幕中心，缩放/透明度节奏与有图标路径一致，日志出现 `LCOSShell: home shrink center`；取消回应用不跳变。
-  4. 落地 hold：首帧未就绪期间卡底启动图变黑但卡后桌面快照/模糊仍在，不整屏静态黑；日志 `cover hold ... desktopBehind=1`。
-  5. 热启动及热启动回桌面回归正常；240fps 慢动作核对缩放与圆角首帧。
+  1. 冷启动点应用：卡片从图标位长出，不再一出现就贴满屏（无上/右贴屏，无 6.4 倍放大），落地首帧即 62 圆角；日志 `curtain staged bounds={{0, 0}, {440, 956}} center≈图标位 scale≈0.156`、`landed ... bounds={{0, 0}, {440, 956}}`。
+  2. 冷启动全屏后四角不再出现黑色方角；日志 `fullscreen structural applied ... bg=0.00`、`fullscreen re-asserted ... bg=0.00`。
+  3. 冷启动回桌面（含快速左划）：卡片第一帧即 62 圆角。
+  4. 不回桌面、直接切后台再回应用：仍保持 62 圆角，无黑方角。
+  5. 回一次桌面后再热启动：缩放正常、无黑方角。
+  6. 当前页无图标的应用：冷启与回桌面正常。
+  7. 带启动图的应用：落地瞬间不放大、不裁剪、圆角正确。
+  8. 左划取消回应用：不跳变、圆角保持。
+  9. 冷启动后快速回桌面：图标与名称正常（无 0.4 秒延迟建索引后依赖进入后台时的同步构建与 0.35 秒补刷）。
+- 回归：热启动、后台卡片、回桌面与取消回应用；录屏逐帧对照 `curtain staged`、`animation started`（`late`）、`landed bounds` 与 `bg` 判据。
 - 本版代码已完成、效果与手感 `[待真机验证]`；真机回报前不写 `[已真机验证]`。
