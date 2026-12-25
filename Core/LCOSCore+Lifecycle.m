@@ -323,7 +323,8 @@
     self.launcherTransitionActive = YES;
     [self setLauncherRoundedCorners:YES];
     
-    [[LCOSLogManager sharedManager] forceLog:@"LCOSCore: hideLauncher"];
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOSCore: hideLauncher t=%.3f", CACurrentMediaTime()]];
     
     [UIView animateWithDuration:0.3 delay:0 options:UIViewAnimationOptionCurveEaseIn animations:^{
         self.launcherContainer.view.transform = CGAffineTransformMakeTranslation(0, self.launcherContainer.view.bounds.size.height);
@@ -343,7 +344,8 @@
 - (BOOL)hideLauncherForLaunchHandoff {
     if (!self.isLauncherVisible) return NO;
     self.launcherDismissActive = NO;
-    [[LCOSLogManager sharedManager] forceLog:@"LCOSCore: hideLauncher (launch handoff)"];
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOSCore: hideLauncher (launch handoff) t=%.3f", CACurrentMediaTime()]];
     [self finishHidingLauncherPreservingState:YES];
     return YES;
 }
