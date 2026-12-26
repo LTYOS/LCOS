@@ -21,9 +21,8 @@ static const CGFloat kLCOSCoverBlurRadius = 26.0;
 @property (nonatomic, weak, nullable) LCOSLaunchCurtain *coverCurtain;
 @property (nonatomic, assign) BOOL prepared;
 @property (nonatomic, assign) BOOL handoffVisualsStarted;
-/// v1.0.196：落地后已经切过静态纯黑（幂等）。v1.0.200 起只表示卡底已冻结，
-/// 卡后的桌面快照/模糊层不再被清掉。
-@property (nonatomic, assign) BOOL staticBlack;
+/// 落地后已经保持卡底静态（幂等）。v1.0.200 起只处理卡底，不改卡后的桌面快照/模糊层。
+@property (nonatomic, assign) BOOL curtainHeld;
 @property (nonatomic, assign) BOOL becameVisibleLogged;
 + (UIWindowScene *)launchSceneForLauncher:(nullable LCOSLauncherView *)launcher;
 - (instancetype)initWithScene:(UIWindowScene *)scene;
@@ -253,7 +252,7 @@ static const CGFloat kLCOSCoverBlurRadius = 26.0;
 
     [self clearSnapshotHosts];
     self.handoffVisualsStarted = NO;
-    self.staticBlack = NO;
+    self.curtainHeld = NO;
     self.alpha = 1.0;
     self.pageHost.hidden = NO;
     self.blurView.hidden = NO;
@@ -346,15 +345,17 @@ static const CGFloat kLCOSCoverBlurRadius = 26.0;
         LCOSDesktopPageScale, LCOSLaunchTimelineTotalDuration, CACurrentMediaTime()]];
 }
 
-- (void)freezeCurtainToStaticBlack {
-    if (!self.prepared || self.staticBlack) return;
-    self.staticBlack = YES;
-    // v1.0.200：只冻结卡底启动图；卡后桌面快照/页面/模糊层保持原样，
-    // 不碰窗口 hidden/alpha/层级，也不改揭盖门禁与时长。
-    [self.coverCurtain freezeBaseToStaticBlack];
+- (void)holdCurtain {
+    if (!self.prepared || self.curtainHeld) return;
+    self.curtainHeld = YES;
+    // v1.0.202：保持卡底静态，有启动图继续显示启动图（不再清空成纯黑）；卡后桌面快照/
+    // 页面/模糊层保持原样，不碰窗口 hidden/alpha/层级，也不改揭盖门禁与时长。
+    LCOSLaunchCurtain *curtain = self.coverCurtain;
+    BOOL hasImage = curtain.hasLaunchImage;
+    [curtain holdBaseStatic];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launch: cover hold curtain=%d desktopBehind=1 t=%.3f",
-        self.coverCurtain ? 1 : 0, CACurrentMediaTime()]];
+        @"LCOS Launch: cover hold base=%@ image=%d curtain=%d desktopBehind=1 t=%.3f",
+        hasImage ? @"launch" : @"black", hasImage ? 1 : 0, curtain ? 1 : 0, CACurrentMediaTime()]];
 }
 
 - (void)destroyCover {
@@ -366,7 +367,7 @@ static const CGFloat kLCOSCoverBlurRadius = 26.0;
     self.rootViewController = nil;
     self.prepared = NO;
     self.handoffVisualsStarted = NO;
-    self.staticBlack = NO;
+    self.curtainHeld = NO;
     self.becameVisibleLogged = NO;
     self.windowScene = nil;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
