@@ -12,7 +12,7 @@
 //      的 layer.opacity 挂在**行程**上（LCOSLaunchTimelineCardAlphaForElapsed），和
 //      transform 同一组 keyTimes、同一个 beginTime：起点 alpha 0，到最小卡片那一档
 //      正好 1，之后一路上屏实心；
-//   3. 落地后冻结卡底（静态纯黑），供揭盖前稳定画面。
+//   3. 落地后保持卡底静态不动（有启动图继续显示启动图，没有则纯黑），供揭盖前稳定画面。
 //
 
 #import "LCOSLaunchCurtain.h"
@@ -241,16 +241,20 @@ static __weak LCOSLaunchCurtain *LCOSMountedCurtain = nil;
     return group;
 }
 
-- (void)freezeBaseToStaticBlack {
+- (BOOL)hasLaunchImage {
+    return self.baseImageView != nil;
+}
+
+- (void)holdBaseStatic {
     UIView *base = self.baseView;
     if (!base) return;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
+    // 落地 hold 只确认卡底保持当前内容（有启动图就是启动图，没有就是纯黑），不隐藏、不清空。
     base.backgroundColor = UIColor.blackColor;
     base.alpha = 1.0;
     base.layer.opacity = 1.0f;
-    self.baseImageView.hidden = YES;
-    self.baseImageView.image = nil;
+    self.baseImageView.hidden = NO;
     [CATransaction commit];
 }
 

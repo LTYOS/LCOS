@@ -321,6 +321,7 @@
 - (BOOL)hideLauncher {
     if (!self.isLauncherVisible || self.launcherTransitionActive) return NO;
     self.launcherTransitionActive = YES;
+    [self.launcherView resetHomeIconAnimations];
     [self setLauncherRoundedCorners:YES];
     
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
@@ -344,6 +345,7 @@
 - (BOOL)hideLauncherForLaunchHandoff {
     if (!self.isLauncherVisible) return NO;
     self.launcherDismissActive = NO;
+    [self.launcherView resetHomeIconAnimations];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"LCOSCore: hideLauncher (launch handoff) t=%.3f", CACurrentMediaTime()]];
     [self finishHidingLauncherPreservingState:YES];

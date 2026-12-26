@@ -24,7 +24,7 @@
 | 层 | 载体 | 关键属性 |
 |---|---|---|
 | 宿主播窗口 | `UIWindowScene` 的宿主主窗口 | LCOS 桌面、任务、启动卡都挂在宿主主窗口 root 上（`LCOSDesktopMount`；`UI/LCOSLaunchCurtain.m` 开关 `lcos_curtain_host_window` 默认开）[代码事实·v1.0.196] |
-| 启动覆盖层 | `LCOSLaunchCoverWindow` | `UIWindowLevelNormal + 74.0`；空闲时窗口已上屏但 rootView 隐藏、透明、`userInteractionEnabled=NO`、不能成为 key/focused；`prepared` 时显示 rootView、内部 wallpaper/page/blur；落地只冻结卡底启动图、保留卡后桌面快照 [代码事实·v1.0.196/200；`UI/LCOSLaunchCoverWindow.m`] |
+| 启动覆盖层 | `LCOSLaunchCoverWindow` | `UIWindowLevelNormal + 74.0`；空闲时窗口已上屏但 rootView 隐藏、透明、`userInteractionEnabled=NO`、不能成为 key/focused；`prepared` 时显示 rootView、内部 wallpaper/page/blur；v1.0.202 落地 hold 保持卡底静态（有启动图继续显示启动图，无启动图保持纯黑）、保留卡后桌面快照 [代码事实·v1.0.196/200/202；`UI/LCOSLaunchCoverWindow.m`] |
 | overlay 窗口 | `LCOSCore.overlayWindow` | `UIWindowLevelNormal + 100`；设置模态、手势识别器与兜底挂载 [代码事实·v1.0.196；`Core/LCOSCore.m`] |
 | 后台页 | `LCOSShellController` + `LCOSBackgroundView` | 挂在宿主/任务层；4 张活任务卡 [代码事实·v1.0.196] |
 | 边缘层 | `LCOSEdgeWindow` | `UIWindowLevelAlert - 1.0`；独立透明窗口，内含 `LCOSEdgeContainerView`（导航条，不接收触摸）与固定 `LCOSEdgeZone` 触摸面 [代码事实·v1.0.196；`Core/LCOSCore+Edge.m:191` 附近] |
@@ -43,7 +43,7 @@
 - `Core/LCOSLaunchCoordinator`、`LCOSLaunchBridge`：点击记锚点、冷启动建卡起播、热启动给 task.layer 挂同一组 CAAnimationGroup；动画组与关键帧 `removedOnCompletion=YES`，每次安装发新 token（身份＋generation＋cold），回调只认当前 token，只有 `finished=YES` 才通知壳落地，`finished=NO` 只记日志丢弃；主动撤销先失效 token 再撤动画；v1.0.201 起冷启卡先以 identity 挂载再 `prepareAtCenter:` 摆起点，`landed`/`animation started` 补 `bounds`/`late` 判据 [代码事实·v1.0.199/201]。
 - `Core/LCOSLaunchProbe`（v1.0.196 新增）：`LCOSLaunchProbeBegin/Beat/Mark/End` 记录 `LCOS LaunchTx:` 事务时间轴；v1.0.198 起双口径心跳（主队列 8ms 心跳 + CADisplayLink 心跳），两者同时断 >20ms 才记 `main stall`，否则记 `heartbeat starved (display link alive)`；移除 `guest-settings` Beat [代码事实·v1.0.196/197/198]。
 - `Core/LCOSDataStore`、`LCOSPassThroughWindow`：共享/用户数据文件与穿透窗口。
-- `UI/`：`LCOSLauncherView`（桌面页、26pt 高斯；v1.0.200 点击预写客圆角）、`LCOSLaunchCurtain`（冷启动起播卡，仅保留卡层与单组 CA 动画；含 `freezeBaseToStaticBlack`；v1.0.201 挂载/重挂走 `resizeToContainerBounds:`，仅 identity 写 frame、否则只写 bounds 尺寸）、`LCOSLaunchCoverWindow`（启动覆盖层，含 `freezeCurtainToStaticBlack`；空闲态窗口已上屏但 rootView 隐藏、clear、不可交互且不能成为 key/focused；`prepared` 时显示 rootView；scene 在空闲态绑定，异 scene 或 prepared 残留时销毁重建；点击前下一 runloop 预建并上屏，`destroyCover`/回前台补建）、`LCOSLaunchTimeline`、`LCOSNavigationBar`、`LCOSEdgeZone`、`LCOSDock`、`LCOSAppIconView`、`LCOSFolder`、`LCOSGrid`、`LCOSLayout`、`LCOSDesktopMount`、`LCOSHostingViewLift`、`LCOSWallpaper`。
+- `UI/`：`LCOSLauncherView`（桌面页、26pt 高斯；v1.0.200 点击预写客圆角）、`LCOSLaunchCurtain`（冷启动起播卡，仅保留卡层与单组 CA 动画；v1.0.202 起 `holdBaseStatic` 保持卡底静态、有启动图继续显示启动图；v1.0.201 挂载/重挂走 `resizeToContainerBounds:`，仅 identity 写 frame、否则只写 bounds 尺寸）、`LCOSLaunchCoverWindow`（启动覆盖层，含 `holdCurtain`；空闲态窗口已上屏但 rootView 隐藏、clear、不可交互且不能成为 key/focused；`prepared` 时显示 rootView；scene 在空闲态绑定，异 scene 或 prepared 残留时销毁重建；点击前下一 runloop 预建并上屏，`destroyCover`/回前台补建）、`LCOSLaunchTimeline`、`LCOSNavigationBar`、`LCOSEdgeZone`、`LCOSDock`、`LCOSAppIconView`（v1.0.202 私有 `tileView` 只装 `iconImageView`+`highlightView`，`nameLabel` 不缩放）、`LCOSFolder`、`LCOSGrid`（v1.0.202 图标收缩/回弹动画只挂图标本体层）、`LCOSLayout`、`LCOSDesktopMount`、`LCOSHostingViewLift`、`LCOSWallpaper`。
 - `Gestures/LCOSGestureHandler`：旧壳保留；手势实际注册已移到 `LCOSCore+Gesture.m`（注释放明只是兼容入口）[代码事实·v1.0.196]。
 - `Settings/`：`LCOSSettingsView`、`LCOSPersonalizationView`、`LCOSDeveloperSettingsView`、`LCOSLayoutSettingsView`、`LCOSSigningView`、`LCOSLogManager`、`LCOSUpdateManager`（+`Install`/`Network`/`Private`）。
 - `docs/`：v1.0.196 建库，只含本文件、02、03、05 与 INDEX。
@@ -65,7 +65,8 @@
 | 起播起点 | 图标宽 68.5pt，scale≈0.156，从图标中心起 | `[契约·v1.0.185]`；`UI/LCOSLaunchTimeline.h` |
 | 最小卡片 | scale 0.25 ≈ 110×239 | `[代码事实·v1.0.196]`；`LCOSLaunchTimeline.m` |
 | 启动时间轴 | 总 0.34s，首帧空档 0.05s，easeInOutCubic；卡/任务只挂一组 CAAnimationGroup（组与关键帧 `removedOnCompletion=YES`、`fillMode=Both`），模型直接到终点，alpha 0 起、到最小卡时=1 | `[契约·v1.0.186]`；`[代码事实·v1.0.199]`；`UI/LCOSLaunchTimeline.m`、`UI/LCOSLaunchCurtain.m`、`Core/LCOSLaunchCoordinator.m` |
-| 回桌面时间轴 | 总 0.28s；恢复 0.94→1.0 回弹 | `[契约·v1.0.186]`；`Background/LCOSShellController+Edge.m` |
+| 回桌面时间轴 | 总 0.28s；恢复 0.94→1.0 回弹；v1.0.202 图标本体另带 1.05 预放大与 0.13s 回弹（见下条） | `[契约·v1.0.186]`；`Background/LCOSShellController+Edge.m` |
+| 回桌面图标本体 | 只缩图标本体（私有 `tileView.layer`），名称标签不动；预放大 1.05、0–0.04s；淡出起点起从 1.05 缩到 0.94 并回中心；落地 0.13s easeOut 0.94→1.0；远边锚定；卡片起点盖不住图标时跳过预放大 | `[契约·v1.0.202]`；`[代码事实·v1.0.202]`；`UI/LCOSAppIconView.h/.m`、`UI/LCOSGrid.m`、`Background/LCOSShellController+Edge.m` |
 | 揭盖后淡出 | 0.12s easeOut；冷启动仅落地且首帧/几何/安全区就绪后启动 | `[契约·v1.0.186]`；`[代码事实·v1.0.198]`；`Background/LCOSShellController.m -revealAppearanceContentForTask:` |
 | 桌面页缩放 | 0.93 | `[代码事实·v1.0.196]`；`Core/LCOSCore+Window.m:219` |
 | 后台卡片缩放 | 0.681；1 号卡 80%，2–4 号 100%，无阴影 | `[契约]`；`Background/LCOSBackgroundView.m:15` |
@@ -80,7 +81,7 @@
 | 手势门槛 | 三指长按 1.0s 进设置；Dock 单指上滑 > 屏高 0.18；桌面三指下滑 > 屏高 0.18 | `[契约]`；`Core/LCOSCore+Gesture.m:120,149` 等 |
 | 触摸门禁心跳 | 宿主每 0.5s 发 Darwin 心跳；客进程 2s 收不到自动解除 | `[代码事实·v1.0.153]`；`Core/LCOSCore+Window.m` 约 294–380、607–640 行 |
 | 启动探针 | 双口径：主队列 8ms 心跳 + CADisplayLink 心跳；两者同时断 >20ms 才记 `main stall`，否则 `heartbeat starved (display link alive)`；事务上限 10s 自动 End | `[代码事实·v1.0.198]`；`Core/LCOSLaunchProbe.m` |
-| 出场兜底 | 出口分类：`animation-complete`（热露出/冷 freeze 后首帧就绪揭盖）、`fallback-4s`/`timeout-8s`/`background` 露出式兜底（写规范全屏 alpha=1/交互开并撤卡）、`return-home`/`task-exit`/`superseded`/`switcher` abort（不写任务几何/alpha/可见性；`showBackground` 在冷未揭盖时 abort 后 returnHome）；首帧 2s 只告警、5s 标记 ready；`finished=NO` 只记日志丢弃交 4s 兜底，不再续接关键帧 | `[代码事实·v1.0.199]`；`Background/LCOSShellController.m`、`Core/LCOSLaunchCoordinator.m` |
+| 出场兜底 | 出口分类：`animation-complete`（热露出/冷 hold 后首帧就绪揭盖）、`fallback-4s`/`timeout-8s`/`background` 露出式兜底（写规范全屏 alpha=1/交互开并撤卡）、`return-home`/`task-exit`/`superseded`/`switcher` abort（不写任务几何/alpha/可见性；`showBackground` 在冷未揭盖时 abort 后 returnHome）；首帧 2s 只告警、5s 标记 ready；`finished=NO` 只记日志丢弃交 4s 兜底，不再续接关键帧 | `[代码事实·v1.0.199]`；`Background/LCOSShellController.m`、`Core/LCOSLaunchCoordinator.m` |
 | 出场只读探针 | display link 每帧采样，值变化即打；间隔 >40ms 即使值不变也打；每 250ms 心跳；每行带 cover/edge/task 的 scene/activationState/hidden；无动画标 `(model)`，有动画读 presentationLayer 并带 key/beginTime/duration | `[代码事实·v1.0.198]`；`Background/LCOSShellController.m -sampleAppearanceFinishProbe` |
 | 几何漂移探针 | 客进程圆角戳须晚于本客进程启动；等宿主新首帧戳晚于本次圆角写入后取 key window bounds/insets 基准，再在 0.05/0.20/0.40/0.80/1.50s 采样 | `[代码事实·v1.0.198]`；`Core/LCOSAppearanceBridge.m` |
 | 导航条淡入 | 单条 CABasicAnimation layer opacity 0→0.85，0.18s easeOut；窗口未上屏/scene 非前台时记 hold、模型 alpha=0、监听 `UISceneDidActivateNotification`，就绪后补起 | `[契约]`；`[代码事实·v1.0.198]`；`Core/LCOSCore+Edge.m -fadeInEdgeBarThenHold:` |

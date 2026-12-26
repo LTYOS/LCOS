@@ -1,68 +1,63 @@
-# LCOS v1.0.201
+# LCOS v1.0.202
 
-主题：**修复冷启动卡第一帧就全屏/看不出缩放（带 transform 写 frame 反算 bounds）、冷启回桌面/左划跟手/切后台再回无圆角且露黑方角（宿主任务视图底色没清）、删除揭盖后 0.4s 延迟建索引的主线程卡顿，并补齐起播/揭盖/回桌面日志时间戳与判据。** 保留 0.34s easeInOutCubic、首帧空档 0.05s、0.12s 揭盖、440×956/圆角 62、独立 cover 与 hold、结构式全屏、动画时长/层级与几何常量；不改宿主 mask、揭盖门禁、presentTask 顺序与客圆角归属。
+主题：**冷启动带启动图的应用落地后保持启动图静态显示（不再清空成黑卡）；回桌面图标只对图标本体做“卡片不透明时远边不可见预放大 1.0→1.05 → 淡出开始缩回 0.94 并回中心 → 落地 0.13s 回弹到 1.0”，名称标签不缩放，卡片盖不住时跳过预放大。** 保留启动卡 440×956/圆角 62、0.34s/0.28s 时长曲线、0.12s 揭盖淡出、揭盖门禁、cover 空闲上屏与桌面快照/模糊、窗口层级、presentTask 顺序与客进程圆角归属；不提前揭盖、不改 hold 的窗口层级/时长。
 
 ## 1. 根因（具体文件/方法）
 
-- **冷启动卡第一帧就是全屏、没有缩放行程**
-  - `Core/LCOSLaunchCoordinator.m -prepareLaunchCurtainForModel:` 旧顺序是 `curtain.frame = hostRect` → `layoutIfNeeded` → `[curtain prepareAtCenter:fromCenter scale:fromScale]`（写入非 identity 的 transform）→ 之后才 `[cover attachCurtain:curtain]` / `[curtain mountInContainer:container]`；`UI/LCOSLaunchCurtain.m -mountInContainer:` 与 `+reassertLayerOrder` 里又无条件 `self.frame = container.bounds`。
-  - UIView 带 transform 时写 frame，UIKit 会按反变换重算 bounds/center：写 440×956 的 frame 得到 bounds=2820×6128（440/0.156、956/0.156），中心被改成容器中心。卡在挂载那一帧已经“视觉全屏”（2820×6128 × 0.156 ≈ 440×956），还从屏幕中心而不是图标位开始放大；到落地时 bounds 已是 2820×6128，62 圆角相对 6.4 倍画面几乎看不见。冷启动因而表现为首帧即全屏、无缩放、落地无圆角。
-  - 修复：协调器改为先以 identity 挂载（`attachCurtain:` / `mountInContainer:`），再 `prepareAtCenter:fromCenter scale:fromScale` 摆起点；`LCOSLaunchCurtain.m` 新增私有 `-resizeToContainerBounds:`（identity 时写 frame，非 identity 时只写 `bounds.size`、中心不动），挂载与重挂都走它；`autoresizingMask` 改为 `UIViewAutoresizingNone`，卡几何固定 440×956 不跟容器自动改 frame。新增 `LCOS Launch: curtain staged bounds=... center=... scale=...` 与 `landed ... bounds=...` 判据。
-- **冷启回桌面、左划跟手、切后台再回无圆角，应用四角露黑色方角**
-  - 宿主任务视图是 LiveContainer 的 `DecoratedAppSceneViewController.view`（`UIStackView`，init 时 `self.view = [[UIStackView alloc] initWithFrame:...]`；`setupDecoratedView` 里 `self.view.backgroundColor = UIColor.systemBackgroundColor`，深色下为黑）。
-  - `Core/LCOSVirtualWindowCoordinator.m -reallyApplyStructuralFullscreen:allowLayout:` 旧实现只清 `masksToBounds`、`cornerRadius`、`borderWidth`，没有清这层宿主底色。旧代码只在 `Background/LCOSShellController+Edge.m -finishTransitionHome:YES` 的两条回桌面分支里临时 `self.activeTask.backgroundColor = UIColor.clearColor`：冷启后没回桌面就左划/切后台，或取消回应用时，临时清底没有执行；客进程 62 圆角切掉的外侧就露出 UIStackView 的黑底，看起来就是“四角黑方角/卡片没有圆角”。
-  - 修复：在结构式全屏里 `view.backgroundColor = UIColor.clearColor`，作为任务视图底色的唯一清空点（每轮都执行；任务在 LCOS 下恒全屏，底色透明无可见副作用）；删除 Edge 两处临时清底；两处结构全屏日志补 `bg=%.2f`（任务视图底色 alpha，0.00 为已清）。
-- **揭盖后 0.4 秒建应用索引堵主线程**
-  - `Background/LCOSShellController.m` reveal completion 中旧代码 `dispatch_after 0.4s → [[LCOSTaskRegistry shared] prepareAppIndex]`。日志事件 212 `LCOS Switcher: app index built count=49 cost=152ms t=1318735.087` 正好落在冷启动揭盖后，空闲时制造一次 150ms 主线程卡顿。
-  - 该路径功能上已被 `backgroundPresented` 的同步 `prepareAppIndex` 与 0.35 秒补刷覆盖（`LCOSShellController.m` 保留这两处）；删除 reveal completion 里的延迟调用及对应注释。
-- **日志缺时间戳、看不出动画回调延迟**
-  - `LCOS Desktop: page scale=...`（`Core/LCOSCore+Window.m`）、`LCOS Desktop: app launch from icon=...` 与 `app launch centered ...`（`Background/LCOSShellController.m`）、`LCOSCore: hideLauncher` 与 `hideLauncher (launch handoff)`（`Core/LCOSCore+Lifecycle.m`）都没有 `t=%.3f`，无法和 `LCOS LaunchTx:` 事务、录屏帧对齐；本版统一补 `CACurrentMediaTime()`。
-  - `LCOS Launch: card/task animation started ...` 只有相对点击的 `at +Xms` 与 `fill`，分不清 `animationDidStart` 回调比 `beginTime` 晚了多少（晚多少就说明开头被跳过多少）；补 `late=%.0fms`。
+- **带启动图应用冷启动时被黑卡盖一下**
+  - `Background/LCOSShellController.m -finishAppearanceZoomWithReason:` 的 cold 落地分支调 `LCOSLaunchCoverWindow -freezeCurtainToStaticBlack`，再调 `LCOSLaunchCurtain -freezeBaseToStaticBlack`；后者为了“冻结卡底”执行了 `baseImageView.hidden = YES; baseImageView.image = nil`，把已经显示的应用启动图清空成纯黑卡。
+  - 冷启动落地后不立即揭盖，要等有效首帧、安全区与几何就绪后再 0.12s 淡出 cover；这段等待里带启动屏的应用只能看到黑卡，表现就是“启动图被黑卡盖一下”。
+  - 修复：`LCOSLaunchCurtain -holdBaseStatic`（替换 `-freezeBaseToStaticBlack`）只确认卡底黑底、alpha/opacity 与 `baseImageView.hidden = NO`，保留启动图；`LCOSLaunchCoverWindow -holdCurtain`（替换 `-freezeCurtainToStaticBlack`）调它并记录 `base=launch|black image=%d`。卡后桌面快照/模糊层、窗口层级与揭盖时序不变。
+- **回桌面图标缩放观感（v1.0.201 真机反馈“图标缩放观感待调整”）**
+  - 旧 `UI/LCOSGrid.m -setIconScale:forAppModel:` 在壳的 UIView 动画块里直接写整个 `LCOSAppIconView.transform`；`iconImageView`、按压层与 `nameLabel` 同属这一个视图，所以名称标签也跟着缩放。旧 `-bounceIconForAppModel:fromScale:` 也从整个视图起步播 UIView 回弹，没有独立的图标本体层。
+  - 旧路径只在整段 0.28s 里把整个图标格从 1.0 缩到 0.94，没有“卡片不透明时先在远边不可见地放大 → 淡出起点缩回 0.94 并回中心 → 落地后回弹”的分段，也没有办法让预放大藏在不透明卡片下面。
+  - 修复：`LCOSAppIconView` 增加私有 `tileView`，只装 `iconImageView` 与 `highlightView`，`nameLabel` 留在外层不参与缩放；布局只写 `tile.bounds/center`，不写带 transform 的 `tile.frame`；图标本体的收缩与回弹关键帧只挂 `tile.layer`，动画期间图标仍在桌面层、位于应用卡片之下。
 
-## 2. 日志其他问题（本版一并补的判据）
+## 2. 日志其他问题（本版判据）
 
-- 起播挂载不再有判据：新增 `LCOS Launch: curtain staged bounds={...} center={...} scale=... t=...`，bounds 必须是 440×956、scale 是图标起点（约 0.156），可直接判断卡有没有被 transform 反算撑大。
-- 协调器与壳的 `landed` 行补 `bounds=`（`LCOS Launch: landed ... bounds=...`、`LCOSShell: launch animation landed ... bounds=...`，探针 `landed` Mark 同步），一眼看出落地时卡/任务是否规范全屏。
-- 结构式全屏两行补 `bg=%.2f`（`fullscreen structural applied ... bg=0.00`、`fullscreen re-asserted settled=1 applied=1 bg=0.00 t=...`），确认宿主任务视图底色已清且之后没被重写回来。
-- `animation started` 行补 `late=%.0fms`，和 `fill`、`at +Xms` 一起判断动画开头是否被回调延迟吃掉。
-- 补齐 5 处 `t=%.3f`：`page scale`、`app launch from icon`、`app launch centered`、`hideLauncher`、`hideLauncher (launch handoff)`。
-- 其余探针/心跳行按现有判据工作，本版不扩大日志范围，不改 gate、探针事务与动画时长。
+- 冷启动落地 hold 行由 `LCOS Launch: cover hold curtain=... desktopBehind=1` 改为 `LCOS Launch: cover hold base=launch|black image=%d curtain=%d desktopBehind=1 t=%.3f`：带启动图的应用应为 `base=launch image=1`，没有启动图仍为 `base=black image=0`；`curtain=1` 与 `desktopBehind=1` 保持。
+- 回桌面有图标路径：
+  - `LCOSShell: home shrink icon=... scale=... landing=... from=... pageScale=... pop=%d model=%d t=%.3f`：`icon` 是换算到满页的图标矩形；`pageScale` 是起手桌面页比例（0.93）；`pop=1` 表示允许 0–0.04s 远边预放大且几何上被卡片完全盖住，`pop=0` 表示直接 1.0→0.94。
+  - `LCOS Launcher: home icon anim landing=... shrinkStart=... duration=... pop=... found=... t=...`、`LCOS Launcher: home icon bounce from=... to=1.000 duration=0.130 found=... t=...`。
+- 无图标回桌面路径保留 `LCOSShell: home shrink center scale=... from=... iconSide=... center={...} t=...`，仍不播图标回弹。
+- 删除旧 `LCOS Launcher: home icon scale=... found=...` 行；`home icon bounce` 补 `to=`、`duration=` 与 `t=`。
 
-## 3. 方案（A/B/C/D）
+## 3. 方案
 
-- **A：起播卡先挂载再摆起点，几何写入做 transform-safe**（`Core/LCOSLaunchCoordinator.m`、`UI/LCOSLaunchCurtain.m`）
-  - `prepareLaunchCurtainForModel:`：`curtain.frame = hostRect` → `layoutIfNeeded` → `if (opaqueBase) [cover attachCurtain:curtain] else [curtain mountInContainer:container]` → `prepareAtCenter:fromCenter scale:fromScale`；顺序装好后打 `curtain staged` 日志（读 `bounds`/`center`/`transform.a`）。
-  - `LCOSLaunchCurtain.m` 新增 `-resizeToContainerBounds:`：`CATransform3DIsIdentity(self.layer.transform)` 时 `self.frame = bounds`，否则只写 `self.bounds = CGRectMake(0, 0, bounds.size.width, bounds.size.height)`；`-mountInContainer:` 与 `+reassertLayerOrder` 重挂分支改调它，`autoresizingMask = UIViewAutoresizingNone`；重挂仍保留现有坐标换算与 `curtain.center = newCenter`。
-  - 不改 `prepareAtCenter:` 的禁动画事务、时间轴参数、动画时长、层级与 cover 契约。
-- **B：任务视图底色由结构式全屏唯一清空**（`Core/LCOSVirtualWindowCoordinator.m`、`Background/LCOSShellController+Edge.m`）
-  - `-reallyApplyStructuralFullscreen:allowLayout:` 在 `view.layer.borderWidth = 0` 后加 `view.backgroundColor = UIColor.clearColor`；新增私有 `LCOSViewBackgroundAlpha(view)` 供两处结构全屏日志打 `bg=%.2f`。
-  - 删除 `Background/LCOSShellController+Edge.m -finishTransitionHome:YES` 的两处 `self.activeTask.backgroundColor = UIColor.clearColor`（有图标分支与无图标分支），保留原位置注释说明清底已归结构式全屏；不改客进程 62 圆角写入、`updateInteractiveProgress`、`clearAncestorRoundingForTasks:` 与宿主 mask。
-- **C：补齐日志时间戳与起播延迟判据**（`Core/LCOSLaunchCoordinator.m`、`Background/LCOSShellController.m`、`Core/LCOSCore+Window.m`、`Core/LCOSCore+Lifecycle.m`）
-  - `didStartAnimation:` 计算 `late = MAX(0.0, now - self.beginTime) * 1000.0`，写入 `animation started ... late=%.0fms`；`landed` 两处补 `bounds=%@`；5 处日志补 `t=%.3f`。
-- **D：删除揭盖后 0.4 秒的延迟索引构建**（`Background/LCOSShellController.m`）
-  - 删除 reveal completion 里 `dispatch_after 0.4s → prepareAppIndex` 与对应注释；保留 `backgroundPresented` 的同步 `prepareAppIndex` 与 0.35 秒后的补刷（`refreshCardBadges` 路径）。
-- **清理与文档**：删除两处临时清底、删除延迟索引路径、删除 `mountInContainer:`/`+reassertLayerOrder` 的旧 `frame = bounds` 写法与 Flexible 自动尺寸；同步 `docs/05-history.md`（补 v1.0.200 PR/merge/CI/真机失败并追加 v1.0.201）、`docs/02-mechanisms.md`、`docs/03-lessons.md`、`docs/01-architecture.md`（版本基线）。
-- **日志**：`LCOS Launch: curtain staged bounds=... center=... scale=...`、`late=%.0fms`、`landed ... bounds=...`、`fullscreen structural applied ... bg=%.2f`、`fullscreen re-asserted ... bg=%.2f`，以及 5 处 `t=%.3f`。
+- **A：落地 hold 保持卡底启动图**（`UI/LCOSLaunchCurtain.h/.m`、`UI/LCOSLaunchCoverWindow.h/.m`、`Background/LCOSShellController.m`）
+  - `LCOSLaunchCurtain`：导出只读 `hasLaunchImage`（`baseImageView != nil`）；`-holdBaseStatic` 保持 `base.backgroundColor = black`、`base.alpha = 1`、`base.layer.opacity = 1`、`baseImageView.hidden = NO`，不再置 `image = nil`；头文件注释改为“有启动图继续显示启动图，没有则保持纯黑”。
+  - `LCOSLaunchCoverWindow`：`-holdCurtain` 用内部 `curtainHeld` 防重入，调 `[curtain holdBaseStatic]`，日志带 `base=` 与 `image=`；不碰窗口 `hidden`/`alpha`/层级，不撤 cover，不改 0.12s 揭盖门禁与时长。
+  - `LCOSShellController.m` cold 落地分支只改调 `[cover holdCurtain]`。
+- **B：回桌面图标本体动画**（`UI/LCOSAppIconView.h/.m`、`UI/LCOSGrid.h/.m`、`UI/LCOSLauncherView.h/.m`、`Background/LCOSShellController+Edge.m`、`Core/LCOSCore+Lifecycle.m`）
+  - 常量：`LCOSHomeIconPopScale = 1.05`、`LCOSHomeIconPopDuration = 0.04`、`LCOSHomeIconBounceDuration = 0.13`。
+  - `LCOSAppIconView`：`tileView` 只装 `iconImageView` + `highlightView`（`clipsToBounds = NO`、`userInteractionEnabled = NO`），`nameLabel` 直挂本视图；`layoutSubviews` 只写 `tile.bounds/center` 与子视图 bounds/center，不写 `tile.frame`；`iconBodyFrame` 用 `tile.bounds + tile.center` 取未变换几何（不再取 `iconImageView.frame`）；`homeAnchorOffset` 将 window 中心转入本视图与 `tile.center` 比较，`>=` 取远边，方向规则与卡片覆盖检查一致。
+  - 远边锚定变换 `LCOSHomeIconTransform(scale, anchorOffset)`：`m11 = m22 = scale`、`m41 = (1-scale)*dx`、`m42 = (1-scale)*dy`，缩小时中心朝屏幕中心挪、远角不动。
+  - `-playHomeShrinkWithLandingScale:shrinkStartFraction:duration:allowPop:`：`allowPop` 需 `popFraction < 0.999` 且 `popFraction <= fadeStart`。允许时 4 点关键帧 `0→popFraction` 远边 1.0→1.05（easeOut），`popFraction→fadeStart` 保持 1.05（linear），`fadeStart→1.0` 从 1.05 缩回 0.94 并回中心（easeOut）；`fadeStart` 与 `popFraction` 边界不足时退 3 点关键帧；不允许时 `0→1.0` 中心 1.0→0.94（easeInEaseOut）。key 为 `lcos.home.icon.shrink`，`fillMode = both`、`removedOnCompletion = YES`，模型层写终点 0.94（中心），`CATransaction` 禁隐式动画。
+  - `-playHomeBounceFromScale:`：key `lcos.home.icon.bounce`，0.13s easeOut 从落点（0 < fromScale < 1 否则 1.0）到 identity；`-resetHomeAnimation` 撤两条动画并把 `tile.layer.transform` 归 identity。
+  - `LCOSGrid`：删除 `-setIconScale:forAppModel:` 与 `-bounceIconForAppModel:fromScale:`；新增 `-playHomeShrinkForAppModel:landingScale:shrinkStartFraction:duration:allowPop:`、`-playHomeBounceForAppModel:fromScale:`、`-resetHomeIconAnimations`；抽出 `LCOSAppIconMatchesModel` 与 `-iconViewForAppModel:` 共用匹配；`setApps:` 移除旧页前先复位图标动画。
+  - `LCOSLauncherView`：同名路由三方法与判据日志；`found` 用 `iconFrameForAppModel:inView:` 非空判断；无 appModel/grid 直接返回。
+  - `LCOSShellController+Edge.m -finishTransitionHome:cancelled:` 有图标路径：先 `resetHomeIconAnimations`；在 `fromLCOS` 分支里桌面页无动画归到 `LCOSDesktopPageScale` 后、启动 1.0 动画前读取起手 `pageScale`（否则 `updatePageScale:` 已把模型写成 1.0）；再算 `taskLandingScale = homeIconScale * 0.94`、`iconLandingScale = 0.94`、`shrinkStartFraction = LCOSHomeFadeStartFraction(currentScale, taskLandingScale)`；`allowPop = shrinkStartFraction * kLCOSHomeTotalDuration >= LCOSHomeIconPopDuration`，再经 `LCOSHomeIconPopHiddenByCard(...)` 检查：包络取 `pageScale` 与 1.0 两端各按远边放大 1.05 的并集，卡片在 `0` 与 `popDuration/totalDuration` 两个线性上界点用 `LCOSDisplayCornerRadius() * cardScale` 的圆角矩形完整包含包络四角，任一不满足即 `pop = 0`。随后 `removeAllAnimations` → `beginHostTransformHold` → 启动图标 shrink 关键帧 → 同一条 0.28s easeInOut UIView 动画（task transform/center、导航条 alpha）→ completion 中 `performWithoutAnimation` 写 `alpha = 0`、撤 fade key、`endHostTransformHold`、`returnHome`、再 `playHomeBounceForAppModel:homeModel fromScale:iconLandingScale`；最后装 `LCOSInstallHomeAlphaFade`。无图标路径不改，仍中心收缩且不回弹。
+  - `Core/LCOSCore+Lifecycle.m`：`hideLauncher` 与 `hideLauncherForLaunchHandoff` 开始退桌面时各调一次 `[self.launcherView resetHomeIconAnimations]`，防上一轮图标动画残留。
+  - 本版不改：冷启动 `late`、`tap=` 延迟、暖启动主线程 stall（只保留记录/补日志）、dock、无图标 fallback 路径；不改卡片 440×956/圆角 62、0.34s/0.28s 时长曲线、0.12s 揭盖淡出、揭盖门禁、桌面快照/模糊、窗口层级，不提前揭盖。
+- **清理与文档**：删除旧 `freezeBaseToStaticBlack`/`freezeCurtainToStaticBlack` 及清空启动图的实现；删除旧整视图缩放方法 `LCOSGrid -setIconScale:forAppModel:`、`-bounceIconForAppModel:fromScale:` 与 `LCOSLauncherView` 对应包装/旧日志，替换为新的路由三方法；删除旧 `home icon scale=` 日志。同步 `docs/INDEX.md`、`docs/01-architecture.md`、`docs/02-mechanisms.md`、`docs/03-lessons.md`、`docs/05-history.md`（补 v1.0.201 PR/merge/CI/tag/Release 事实并追加 v1.0.202）。
 
 ## 4. 建议：有没有更好替代方案
 
-- 没有比“先挂载再摆起点 + transform-safe 尺寸写入”更小且不改契约的替代方案。若只在 `mountInContainer:` 归零 transform 再重设起点，会让 `prepareAtCenter:` 的模型/时间轴语义分叉；若反过来把挂载放在 `startLaunchAnimation` 里，会破坏 cover 复用与首帧时机。统一走 helper 是同时覆盖挂载与窗口重建重挂的最小修法。
-- 任务视图底色不能在客进程补（客进程只裁 62 圆角，改不了宿主 UIStackView 的底色），也不能恢复宿主 `masksToBounds + cornerRadius`（双 owner，已否决）；因此在结构式全屏这一唯一会碰宿主任务视图的入口清底，并删掉回桌面里的临时清底，避免两个 owner 时序不一致。
-- 延迟索引构建不保留“只拉长延迟”的改法：进后台已有同步构建，尖峰只是从揭盖后挪到别处；删除后由现有后台路径负责，冷启动路径不再排队。
-- 长期建议（不在本版）：若真机再加卡仍出现 `staged bounds` 不是 440×956，先看 `late`、`curtain mounted/remounted` 与 `staged` 三行的时间关系，再决定是否调整挂载入口，不改动画时长与层级。
+- A 没有更小的替代修法：hold 的作用仍是确认卡底保持静态与不透明，只是不再清空启动图。保留旧方法名会与行为不符，因此直接改名并删掉 `hidden = YES`/`image = nil`；也不在揭盖前另加黑底或第二张启动图视图，避免多一条路径。
+- B 不缩放整个图标格：那会连带名称标签一起缩小，且会推动整格布局；用私有 `tileView` 只包图标本体与按压层，名称标签继续由原布局摆放，最贴合“只缩图标本体”。不直接用复制图标 overlay：会产生第二个图标副本、层级与命中都不一致；不全程远边锚点：淡出阶段需要“缩回中心”，全程远边会让可见段方向错误；不做纯中心缩放：0–0.04s 的预放大要求远边不动、朝屏幕中心长。
+- 预放大只在能证明不可见时开启：桌面页此刻在 `pageScale`、0.04s 内长回 1.0，两个端点按远边放大 1.05 的并集包住中间所有帧；卡片在 UIView easeInOut 下 0.04s 的行程不超过线性上界，检查 0 与 `popDuration/totalDuration` 两端圆角矩形包含即可；任何一端盖不住就 `pop = 0`，直接 1.0→0.94→1.0。
+- 长期建议（不在本版）：若真机仍看到放大，先对照 `home shrink icon` 的 `pop`/`pageScale` 与 `home icon anim` 的 `landing`/`shrinkStart`，确认是覆盖判定放行还是卡片实际缩放曲线与线性上界不一致，再收紧包络，不改卡片时长/层级。
 
 ## 5. 其他建议与真机验证
 
-- 本版是“修冷启动卡第一帧几何 + 把宿主底色唯一 owner 收回结构式全屏 + 删一个揭盖后主线程尖峰”的组合，不改启动顺序、presentTask 顺序、揭盖时序、几何常量、宿主 mask、gate、动画时长与 anchor。
+- 版本：v1.0.202。改动文件：`RELEASE_VERSION`、`RELEASE_NOTES.md`、`UI/LCOSAppIconView.h`、`UI/LCOSAppIconView.m`、`UI/LCOSGrid.h`、`UI/LCOSGrid.m`、`UI/LCOSLaunchCoverWindow.h`、`UI/LCOSLaunchCoverWindow.m`、`UI/LCOSLaunchCurtain.h`、`UI/LCOSLaunchCurtain.m`、`UI/LCOSLauncherView.h`、`UI/LCOSLauncherView.m`、`Background/LCOSShellController.m`、`Background/LCOSShellController+Edge.m`、`Core/LCOSCore+Lifecycle.m`、`docs/INDEX.md`、`docs/01-architecture.md`、`docs/02-mechanisms.md`、`docs/03-lessons.md`、`docs/05-history.md`。
 - 真机验收点：
-  1. 冷启动点应用：卡片从图标位长出，不再一出现就贴满屏（无上/右贴屏，无 6.4 倍放大），落地首帧即 62 圆角；日志 `curtain staged bounds={{0, 0}, {440, 956}} center≈图标位 scale≈0.156`、`landed ... bounds={{0, 0}, {440, 956}}`。
-  2. 冷启动全屏后四角不再出现黑色方角；日志 `fullscreen structural applied ... bg=0.00`、`fullscreen re-asserted ... bg=0.00`。
-  3. 冷启动回桌面（含快速左划）：卡片第一帧即 62 圆角。
-  4. 不回桌面、直接切后台再回应用：仍保持 62 圆角，无黑方角。
-  5. 回一次桌面后再热启动：缩放正常、无黑方角。
-  6. 当前页无图标的应用：冷启与回桌面正常。
-  7. 带启动图的应用：落地瞬间不放大、不裁剪、圆角正确。
-  8. 左划取消回应用：不跳变、圆角保持。
-  9. 冷启动后快速回桌面：图标与名称正常（无 0.4 秒延迟建索引后依赖进入后台时的同步构建与 0.35 秒补刷）。
-- 回归：热启动、后台卡片、回桌面与取消回应用；录屏逐帧对照 `curtain staged`、`animation started`（`late`）、`landed bounds` 与 `bg` 判据。
-- 本版代码已完成、效果与手感 `[待真机验证]`；真机回报前不写 `[已真机验证]`。
+  1. 冷启动带启动图的应用：落地后到揭盖前保持显示启动图，不再黑一下；日志 `LCOS Launch: cover hold base=launch image=1 curtain=1 desktopBehind=1`。
+  2. 冷启动无启动图应用：仍为 `base=black image=0`，纯黑卡表现不变。
+  3. 带启动图应用等首帧较久（或快速点开）时，启动图保持到 0.12s 揭盖，揭盖后正常显示应用。
+  4. 回桌面有图标（卡片起点足以盖住图标）：图标本体在卡片不透明时完成不可见 1.0→1.05；淡出开始后可见它从 1.05 缩回 0.94 并回中心；落地后 0.13s 回弹到 1.0。名称标签全程不动。日志 `home shrink icon ... pop=1 model=1`、`home icon anim ... pop=1 found=1`、`home icon bounce from=0.940 ... found=1`。
+  5. 回桌面有图标但卡片起点盖不住图标（如边缘图标、起手已很小）：`pop=0`，图标直接 1.0→0.94→1.0，不应看到放大。
+  6. 回桌面当前页无该应用图标：走 `home shrink center` 中心收缩路径，无图标回弹。
+  7. 回桌面图标动画期间再次打开应用（`hideLauncherForLaunchHandoff`）或切后台/回桌面触发 `hideLauncher`：图标复位，不残留缩放。
+  8. 冷热启动、后台卡片、左划回桌面、回桌面再打开应用的既有表现不回归；录屏逐帧对照 `cover hold`、`home shrink icon`、`home icon anim` 与 `home icon bounce`。
+- 本版代码已完成、静态检查与 CI 随 PR；效果与手感 `[待真机验证]`，真机回报前不写 `[已真机验证]`。

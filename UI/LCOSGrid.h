@@ -36,16 +36,25 @@ NS_ASSUME_NONNULL_BEGIN
 - (CGRect)iconFrameForAppModel:(LCOSAppModel *)appModel onCurrentPageInView:(UIView *)view;
 
 /**
- 回桌面缩小这一段：只摆图标的 transform（0.5–1.0），动画由壳的动画块负责——
- 调用方在同一个 UIView 动画块里写任务和图标，两者才是同一条曲线、同一帧落地。
+ 回桌面缩小这一段：只给图标本体播一条 CA transform 关键帧（远边锚定、名称不动）。
+ landingScale 是图标自身的落点比例（如 0.94），不是任务/图标尺寸比；
+ allowPop=YES 且淡出开始不早于 0.04 秒时先做不可见的 1.0→1.05 放大。
+ 任务仍在同一条 UIView 动画里缩到图标位置；两组动画由 +Edge.m 同步起播、同一帧落地。
  */
-- (void)setIconScale:(CGFloat)scale forAppModel:(LCOSAppModel *)appModel;
+- (void)playHomeShrinkForAppModel:(LCOSAppModel *)appModel
+                     landingScale:(CGFloat)landingScale
+              shrinkStartFraction:(CGFloat)shrinkStartFraction
+                         duration:(CFTimeInterval)duration
+                         allowPop:(BOOL)allowPop;
 
 /**
- 回桌面落地后图标的那一下回弹：从 fromScale（clamp 到 0.5–1.0）单向长回 1.0，
- 0.20 秒 ease-out，不过冲、不回缩。
+ 回桌面落地后图标本体的那一下回弹：从 fromScale 单向长回 1.0，
+ LCOSHomeIconBounceDuration（0.13 秒）ease-out，不过冲、不回缩。
  */
-- (void)bounceIconForAppModel:(LCOSAppModel *)appModel fromScale:(CGFloat)fromScale;
+- (void)playHomeBounceForAppModel:(LCOSAppModel *)appModel fromScale:(CGFloat)fromScale;
+
+/// 复位所有图标的回桌面动画与缩放（回桌面计算图标矩形前、移除旧页建新页前调用）。
+- (void)resetHomeIconAnimations;
 
 @end
 
