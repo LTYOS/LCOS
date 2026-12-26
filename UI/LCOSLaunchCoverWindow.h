@@ -56,10 +56,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// 窗口所在场景是否已前台激活（起播/揭盖门禁用，不满足时挂起等场景通知重试）。
 @property (nonatomic, readonly) BOOL sceneForegroundActive;
 
-/// v1.0.196 止血，v1.0.200 收窄：cover 落地后只把卡底启动图冻结成静态纯黑
-/// （freezeBaseToStaticBlack）。卡后的壁纸/页面快照与模糊层保留原样，不改窗口层级、
-/// 不撤 cover、不改时长与揭盖时序。
-- (void)freezeCurtainToStaticBlack;
+/// v1.0.196 止血，v1.0.200 收窄，v1.0.202 保留启动图：cover 落地后只保持卡底静态
+/// （`holdCurtain`：有启动图继续显示启动图，没有则保持纯黑）。卡后的壁纸/页面快照与模糊层
+/// 保留原样，不改窗口层级、不撤 cover、不改时长与揭盖时序。
+- (void)holdCurtain;
 
 /// 销毁并摘掉共享覆盖层（隐藏、断场景、清空子视图）。
 - (void)destroyCover;
