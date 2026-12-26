@@ -36,6 +36,8 @@ NS_ASSUME_NONNULL_BEGIN
                           opaqueBase:(BOOL)opaqueBase;
 
 @property (nonatomic, readonly) BOOL opaqueBase;
+/// 卡底是否带应用启动图（NO 时卡底是纯黑）。
+@property (nonatomic, readonly) BOOL hasLaunchImage;
 
 /// 开关 lcos_curtain_host_window（默认开）：卡挂宿主主窗口 root 最上层，和任务/桌面同窗。
 + (BOOL)hostWindowMountEnabled;
@@ -64,8 +66,9 @@ NS_ASSUME_NONNULL_BEGIN
                                                    beginTime:(CFTimeInterval)beginTime
                                                     delegate:(nullable id)delegate;
 
-/// 落定后把卡底固定为静态纯黑（隐藏并释放启动图）。不改卡几何、圆角与揭盖时序。
-- (void)freezeBaseToStaticBlack;
+/// 落定后保持卡底静态不动：有启动图继续显示启动图，没有则保持纯黑（不隐藏、不清空启动图）。
+/// 不改卡几何、圆角与揭盖时序。
+- (void)holdBaseStatic;
 
 @end
 
