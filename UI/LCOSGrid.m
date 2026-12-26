@@ -9,6 +9,12 @@
 #import "LCOSLogManager.h"
 #import "LCOSLayout.h"
 
+// 一个 appModel 在网格里最多对应一个图标；实例相同或 bundleIdentifier 相同都算命中。
+static BOOL LCOSAppIconMatchesModel(LCOSAppIconView *icon, LCOSAppModel *appModel) {
+    return icon.appModel == appModel ||
+        [icon.appModel.bundleIdentifier isEqualToString:appModel.bundleIdentifier];
+}
+
 @interface LCOSGrid () <UIScrollViewDelegate, UIGestureRecognizerDelegate>
 @property (nonatomic, strong) UIScrollView *scrollView;
 @property (nonatomic, strong) UIPageControl *pageControl;
@@ -22,6 +28,7 @@
 @property (nonatomic, assign) CGSize lastLayoutSize;
 @property (nonatomic, copy) NSDictionary<NSString *, NSNumber *> *lastLayoutValues;
 - (CGRect)iconFrameForAppModel:(LCOSAppModel *)appModel page:(UIView *)pageView inView:(UIView *)view;
+- (LCOSAppIconView *)iconViewForAppModel:(LCOSAppModel *)appModel;
 @end
 
 @implementation LCOSGrid
@@ -88,6 +95,8 @@
 
 - (void)setApps:(NSArray<LCOSAppModel *> *)apps {
     _allApps = [apps copy];
+    // 先复位再拆旧页：旧页上的图标可能还挂着回桌面关键帧，不能把正在动的层直接丢掉。
+    [self resetHomeIconAnimations];
     for (UIView *page in self.pages) [page removeFromSuperview];
     [self.pages removeAllObjects];
     self.lastLayoutSize = CGSizeZero;
@@ -204,10 +213,11 @@
     for (UIView *subview in pageView.subviews) {
         if (![subview isKindOfClass:LCOSAppIconView.class]) continue;
         LCOSAppIconView *icon = (LCOSAppIconView *)subview;
-        if (icon.appModel != appModel && ![icon.appModel.bundleIdentifier isEqualToString:appModel.bundleIdentifier]) continue;
+        if (!LCOSAppIconMatchesModel(icon, appModel)) continue;
         if (!icon.superview) return CGRectZero;
-        // 只取图标本体：整格是 68.5×91.5（带名称），中心比图标中心低 11.5pt，
-        // 卡片会从名称底下长出来。
+        // 只取图标本体：整格默认 72×91.5（宽随列宽、高 iconSize+labelGap+18），
+        // 中心比图标中心低约 11.5pt，卡片会从名称底下长出来。
+        // iconBodyFrame 用 tile 的 bounds+center 取未变换几何，不受回桌面关键帧影响。
         CGRect body = icon.iconBodyFrame;
         CGRect rect = CGRectIsEmpty(body)
             ? [view convertRect:icon.frame fromView:icon.superview]
@@ -233,44 +243,44 @@
     return [self iconFrameForAppModel:appModel page:pageView inView:view];
 }
 
-// 回桌面缩小这一段只摆值，不起自己的动画：调用方在同一个 UIView 动画块里
-// 同时写任务和图标，两者才是同一条曲线、同一帧落地。
-- (void)setIconScale:(CGFloat)scale forAppModel:(LCOSAppModel *)appModel {
-    if (!appModel) return;
-    CGFloat clamped = MAX(0.5, MIN(1.0, scale));
+// 一个 appModel 在网格里最多对应一个 LCOSAppIconView；找不到返回 nil。
+- (LCOSAppIconView *)iconViewForAppModel:(LCOSAppModel *)appModel {
+    if (!appModel) return nil;
     for (UIView *page in self.pages) {
         for (UIView *subview in page.subviews) {
             if (![subview isKindOfClass:LCOSAppIconView.class]) continue;
             LCOSAppIconView *icon = (LCOSAppIconView *)subview;
-            if (icon.appModel != appModel &&
-                ![icon.appModel.bundleIdentifier isEqualToString:appModel.bundleIdentifier]) continue;
-            icon.transform = CGAffineTransformMakeScale(clamped, clamped);
-            return;
+            if (LCOSAppIconMatchesModel(icon, appModel)) return icon;
         }
     }
+    return nil;
 }
 
-- (void)bounceIconForAppModel:(LCOSAppModel *)appModel fromScale:(CGFloat)fromScale {
-    if (!appModel) return;
+// 回桌面图标本体的动画：真正的缩放挂在 LCOSAppIconView 的 tileView.layer 上，
+// 远边锚定与时间轴都由图标视图自己算；这里只负责按 appModel 找到那一颗。
+- (void)playHomeShrinkForAppModel:(LCOSAppModel *)appModel
+                     landingScale:(CGFloat)landingScale
+              shrinkStartFraction:(CGFloat)shrinkStartFraction
+                         duration:(CFTimeInterval)duration
+                         allowPop:(BOOL)allowPop {
+    LCOSAppIconView *icon = [self iconViewForAppModel:appModel];
+    [icon playHomeShrinkWithLandingScale:landingScale
+                     shrinkStartFraction:shrinkStartFraction
+                                duration:duration
+                                allowPop:allowPop];
+}
+
+- (void)playHomeBounceForAppModel:(LCOSAppModel *)appModel fromScale:(CGFloat)fromScale {
+    LCOSAppIconView *icon = [self iconViewForAppModel:appModel];
+    [icon playHomeBounceFromScale:fromScale];
+}
+
+- (void)resetHomeIconAnimations {
     for (UIView *page in self.pages) {
         for (UIView *subview in page.subviews) {
-            if (![subview isKindOfClass:LCOSAppIconView.class]) continue;
-            LCOSAppIconView *icon = (LCOSAppIconView *)subview;
-            if (icon.appModel != appModel &&
-                ![icon.appModel.bundleIdentifier isEqualToString:appModel.bundleIdentifier]) continue;
-            // 交棒那一帧尺寸不变：卡片落点是 fromScale，图标先从同一个值起步，
-            // 然后单调长回 1.0——没有过冲，也没有"最后缩一下"。
-            // v1.0.188：0.20 → 0.13 秒。卡片落到图标位那一帧回弹就开始，0.20 秒的
-            // 尾巴在真机上就是"图标最后那下很迟"，卡片早就没了图标还在慢慢长。
-            CGFloat start = (fromScale >= 0.5 && fromScale <= 1.0) ? fromScale : 1.0;
-            icon.transform = CGAffineTransformMakeScale(start, start);
-            [UIView animateWithDuration:0.13 delay:0
-                                 options:UIViewAnimationOptionCurveEaseOut |
-                                         UIViewAnimationOptionAllowUserInteraction |
-                                         UIViewAnimationOptionBeginFromCurrentState
-                              animations:^{ icon.transform = CGAffineTransformIdentity; }
-                              completion:nil];
-            return;
+            if ([subview isKindOfClass:LCOSAppIconView.class]) {
+                [(LCOSAppIconView *)subview resetHomeAnimation];
+            }
         }
     }
 }
