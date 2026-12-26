@@ -6,6 +6,7 @@
 #import "LCOSLauncherView.h"
 #import "LCOSFolder.h"
 #import "LCOSGrid.h"
+#import "LCOSAppIconView.h"
 #import "LCOSDock.h"
 #import "LCOSAppModel.h"
 #import "LCOSLogManager.h"
@@ -192,30 +193,43 @@ static const CGFloat kLCOSDesktopBlurRadius = 26.0;
     return [self.grid iconFrameForAppModel:appModel onCurrentPageInView:view];
 }
 
-// 回桌面缩小的那一段：真正的动作在 LCOSGrid 里——图标视图归它持有，只有它知道
-// 图标在哪一页。这里只做路由，不在 launcher 里再遍历一遍页面：同一件事只留一条路径。
-// v1.0.185 把这两条实现删了，头文件声明和 +Edge.m 的调用都还留着，回桌面第一帧
-// 就 unrecognized selector → abort，宿主进程被带走。声明着的方法必须有实现。
-- (void)setIconScale:(CGFloat)scale forAppModel:(LCOSAppModel *)appModel {
+// 回桌面图标本体的动画：真正的动作在 LCOSGrid / LCOSAppIconView 里——图标视图归网格
+// 持有，只有它知道图标在哪一页。这里只做路由与判据日志，不在 launcher 里再遍历一遍页面：
+// 同一件事只留一条路径。
+- (void)playHomeShrinkForAppModel:(LCOSAppModel *)appModel
+                     landingScale:(CGFloat)landingScale
+              shrinkStartFraction:(CGFloat)shrinkStartFraction
+                         duration:(CFTimeInterval)duration
+                         allowPop:(BOOL)allowPop {
     if (!appModel) return;
     LCOSGrid *grid = self.grid;
     if (!grid) return;
     // 判据：这行必须打出来。打出来就说明回桌面真的跑到这一步了，而不是宿主换了个 pid。
     BOOL found = !CGRectIsEmpty([grid iconFrameForAppModel:appModel inView:self.view]);
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launcher: home icon scale=%.3f found=%d", scale, found]];
-    [grid setIconScale:scale forAppModel:appModel];
+        @"LCOS Launcher: home icon anim landing=%.3f shrinkStart=%.3f duration=%.3f pop=%d found=%d t=%.3f",
+        landingScale, shrinkStartFraction, duration, allowPop ? 1 : 0, found, CACurrentMediaTime()]];
+    [grid playHomeShrinkForAppModel:appModel
+                       landingScale:landingScale
+                shrinkStartFraction:shrinkStartFraction
+                           duration:duration
+                           allowPop:allowPop];
 }
 
-- (void)bounceIconForAppModel:(LCOSAppModel *)appModel fromScale:(CGFloat)fromScale {
+- (void)playHomeBounceForAppModel:(LCOSAppModel *)appModel fromScale:(CGFloat)fromScale {
     if (!appModel) return;
     LCOSGrid *grid = self.grid;
     if (!grid) return;
-    // 判据：落地后这一下回弹有没有真的发生（fromScale 应该等于壳算出的 landing 比例）。
+    // 判据：图标本体落地后有没有真的开始回弹（fromScale 应等于 0.94）。
     BOOL found = !CGRectIsEmpty([grid iconFrameForAppModel:appModel inView:self.view]);
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launcher: home icon bounce from=%.3f found=%d", fromScale, found]];
-    [grid bounceIconForAppModel:appModel fromScale:fromScale];
+        @"LCOS Launcher: home icon bounce from=%.3f to=1.000 duration=%.3f found=%d t=%.3f",
+        fromScale, LCOSHomeIconBounceDuration, found, CACurrentMediaTime()]];
+    [grid playHomeBounceForAppModel:appModel fromScale:fromScale];
+}
+
+- (void)resetHomeIconAnimations {
+    [self.grid resetHomeIconAnimations];
 }
 
 // 整页失焦用的模糊层：挂在最上面，盖住壁纸、图标、dock；不接收触摸。
