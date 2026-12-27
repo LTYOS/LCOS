@@ -5,6 +5,7 @@
 #import "LCOSTaskRegistry.h"
 #import "LCOSLogManager.h"
 #import "LCOSCore.h"
+#import "LCOSCore+Private.h"
 #import "LCOSVirtualWindowCoordinator.h"
 #import "LCOSAppearanceBridge.h"
 #import "LCOSLaunchCurtain.h"
@@ -13,7 +14,6 @@
 #import "LCOSLaunchTimeline.h"
 #import "LCOSLauncherView.h"
 #import "LCOSLayout.h"
-#import "LCOSHighResIcon.h"
 #import <QuartzCore/QuartzCore.h>
 #import <objc/message.h>
 
@@ -30,6 +30,9 @@
 + (void)prewarmLaunchImagesForLauncher:(LCOSLauncherView *)launcher;
 + (void)prewarmLaunchImages:(NSArray<LCOSAppModel *> *)apps index:(NSUInteger)index generation:(NSUInteger)generation;
 + (void)cancelKickoffSceneRetry;
++ (BOOL)startLaunchIconFollowForModel:(LCOSAppModel *)model
+                          animatePage:(BOOL)animatePage
+                               reason:(NSString *)reason;
 @end
 
 // 冷卡起播前 cover 所在场景必须已前台激活（v1.0.198）。未激活时挂起，
@@ -171,9 +174,6 @@ static CFTimeInterval LCOSLaunchRequestTime = 0;
     if (![app prepareLaunch]) return;
     NSString *uuid = app.containerFolderName;
     BOOL fromLCOS = app.launchFromLCOSDesktop;
-    // v1.0.204：应用启动后在后台生成回桌面跟飞用的高清图标（不阻塞起播）。
-    // 只在从 LCOS 桌面打开时生成：回桌面才需要真实桌面图标跟飞。
-    if (fromLCOS) [LCOSHighResIcon prepareForAppModel:app];
     BOOL multitask = [self shouldUseMultitask:app];
     BOOL virtualLaunch = multitask && fromLCOS;
     NSInteger windowMode = -1;
@@ -443,6 +443,38 @@ static NSUInteger LCOSPrewarmImagesGeneration = 0;
 /// 这一次启动的"桌面页收缩 + 整页失焦"有没有发过。起播与接管谁先到谁发，另一个不再发。
 static BOOL LCOSDesktopHandoffStarted = NO;
 
+// v1.0.205 启动图标跟飞：点下图标后，桌面上的真实图标本体按与卡片同一条时间轴
+// 放大到全屏（不缩小、不回弹、不飞回）。独立于回桌面跟飞，冷启动交接隐藏桌面时保留。
+static NSUInteger LCOSLaunchFollowGeneration = 0;
+static BOOL LCOSLaunchFollowActive = NO;
+static __weak LCOSLaunchCoverWindow *LCOSLaunchFollowCover = nil;
+static BOOL LCOSLaunchFollowCoverHidden = NO;
+
+// UIViewAnimationOptionCurveEaseOut 的 cubic-bezier(0, 0, 0.58, 1)；桌面页收缩走它。
+static CGFloat LCOSLaunchPageEaseOutProgress(CGFloat t) {
+    if (t <= 0.0) return 0.0;
+    if (t >= 1.0) return 1.0;
+    CGFloat lo = 0.0, hi = 1.0;
+    for (NSInteger i = 0; i < 22; i++) {
+        CGFloat mid = (lo + hi) * 0.5;
+        CGFloat x = 3.0 * (1.0 - mid) * mid * mid * 0.58 + mid * mid * mid;
+        if (x < t) lo = mid; else hi = mid;
+    }
+    CGFloat s = (lo + hi) * 0.5;
+    return 3.0 * (1.0 - s) * s * s + s * s * s;
+}
+
+// 卡片 alpha 到 1 的 elapsed（不含 FirstFrameDelay）：二分反解 CardAlphaForElapsed。
+static CFTimeInterval LCOSLaunchCardOpaqueElapsed(CGFloat fromScale) {
+    if (LCOSLaunchTimelineCardAlphaForElapsed(0.0, fromScale) >= 0.999) return 0.0;
+    CFTimeInterval lo = 0.0, hi = LCOSLaunchTimelineTotalDuration;
+    for (NSInteger i = 0; i < 24; i++) {
+        CFTimeInterval mid = (lo + hi) * 0.5;
+        if (LCOSLaunchTimelineCardAlphaForElapsed(mid, fromScale) >= 0.999) hi = mid; else lo = mid;
+    }
+    return hi;
+}
+
 static void LCOSLaunchStepMark(NSInteger step) {
     NSString *path = LCOSLaunchStepPath();
     if (!path.length) return;
@@ -548,6 +580,10 @@ static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fr
 @property (nonatomic, assign) CGPoint fromCenter;
 @property (nonatomic, assign) CGPoint toCenter;
 @property (nonatomic, assign) CGFloat fromScale;
+/// v1.0.205：本轮点击的启动图标跟飞目标；pending 恢复时按它重算图标几何。
+@property (nonatomic, strong, nullable) LCOSAppModel *followModel;
+/// v1.0.205：热启动 pending 恢复后的首次起播标记（跟飞用常量 pageScale，不重播页缩放）。
+@property (nonatomic, assign) BOOL pendingResume;
 + (instancetype)sharedState;
 - (void)beginTap;
 - (void)reset;
@@ -595,6 +631,8 @@ static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fr
     self.fromCenter = CGPointZero;
     self.toCenter = CGPointZero;
     self.fromScale = 0;
+    self.followModel = nil;
+    self.pendingResume = NO;
 }
 
 - (void)beginTap {
@@ -793,6 +831,142 @@ static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fr
 
 @implementation LCOSLaunchCoordinator (Timeline)
 
++ (void)resetLaunchIconFollowWithReason:(NSString *)reason {
+    LCOSLaunchFollowGeneration += 1;
+    BOOL wasActive = LCOSLaunchFollowActive;
+    LCOSLaunchFollowActive = NO;
+    LCOSLauncherView *launcher = [LCOSCore sharedInstance].launcherView;
+    if (wasActive && launcher && launcher.isViewLoaded) {
+        [launcher resetLaunchIconAnimations];
+    }
+    LCOSLaunchCoverWindow *cover = LCOSLaunchFollowCover;
+    BOOL coverHidden = LCOSLaunchFollowCoverHidden;
+    LCOSLaunchFollowCover = nil;
+    LCOSLaunchFollowCoverHidden = NO;
+    if (coverHidden && cover) {
+        [cover setHandoffBackdropHidden:NO];
+    }
+    if (wasActive || coverHidden) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Launch: launch icon follow reset reason=%@ active=%d coverHidden=%d t=%.3f",
+            reason.length ? reason : @"unspecified", wasActive ? 1 : 0, coverHidden ? 1 : 0,
+            CACurrentMediaTime()]];
+    }
+}
+
+// v1.0.205：桌面真实图标按卡片的同一条时间轴放大：
+// - 卡片：easeInOutCubic 0.34s，中心/缩放与 LCOSLaunchAnimationGroup 完全同公式；
+// - 页面：easeOut 0.34s（与 UIView 桌面收缩动画同曲线），pending 恢复用常量 pageScale；
+// - 图标在 pageContainer 坐标里用 transform 缩放 a、平移 tx/ty，使页缩放后的视觉中心=
+//   卡片中心、视觉宽度=卡片宽度。不缩小、不回弹、不飞回，卡片 alpha 到 1 即撤掉。
++ (BOOL)startLaunchIconFollowForModel:(LCOSAppModel *)model
+                          animatePage:(BOOL)animatePage
+                               reason:(NSString *)reason {
+    if (!model) return NO;
+    LCOSLaunchTimelineState *timeline = [LCOSLaunchTimelineState sharedState];
+    if (!timeline.active) return NO;
+    if (LCOSLaunchFollowActive) {
+        [self resetLaunchIconFollowWithReason:@"restart-launch-icon-follow"];
+    }
+    LCOSLauncherView *launcher = [LCOSCore sharedInstance].launcherView;
+    UIWindow *window = launcher.isViewLoaded ? launcher.view.window : nil;
+    if (!launcher || !launcher.isViewLoaded || !window) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Launch: launch icon follow skipped reason=%@ (no launcher window) t=%.3f",
+            reason ?: @"-", CACurrentMediaTime()]];
+        return NO;
+    }
+    UIView *pageContainer = launcher.pageContainer;
+    if (!pageContainer) return NO;
+    [launcher resetLaunchIconAnimations];
+    CGRect iconFrame = launcher.grid ? [launcher.grid iconFrameForAppModel:model onCurrentPageInView:window] : CGRectZero;
+    if (CGRectIsEmpty(iconFrame)) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Launch: launch icon follow skipped reason=%@ (icon not on current page) t=%.3f",
+            reason ?: @"-", CACurrentMediaTime()]];
+        return NO;
+    }
+    CGFloat pageStart = MAX(0.5, MIN(1.0, launcher.pageScale));
+    CGFloat iconFullSide = iconFrame.size.width / pageStart;
+    CGSize windowSize = window.bounds.size;
+    if (!isfinite(iconFullSide) || iconFullSide < 4.0 || windowSize.width < 1.0 || windowSize.height < 1.0) {
+        return NO;
+    }
+    CGPoint pageCenter = [pageContainer convertPoint:CGPointMake(CGRectGetMidX(pageContainer.bounds),
+                                                                 CGRectGetMidY(pageContainer.bounds))
+                                              toView:window];
+    CGPoint iconVisualCenter = CGPointMake(CGRectGetMidX(iconFrame), CGRectGetMidY(iconFrame));
+    CGPoint iconFullCenter = CGPointMake(pageCenter.x + (iconVisualCenter.x - pageCenter.x) / pageStart,
+                                         pageCenter.y + (iconVisualCenter.y - pageCenter.y) / pageStart);
+    CGPoint fromCenter = timeline.fromCenter;
+    CGPoint toCenter = timeline.toCenter;
+    CGFloat fromScale = timeline.fromScale;
+    if (CGPointEqualToPoint(toCenter, CGPointZero)) toCenter = pageCenter;
+    if (CGPointEqualToPoint(fromCenter, CGPointZero)) fromCenter = iconVisualCenter;
+    if (fromScale <= 0.0) fromScale = MAX(0.02, iconFrame.size.width / windowSize.width);
+
+    const NSInteger steps = 60;
+    NSMutableArray<NSValue *> *values = [NSMutableArray arrayWithCapacity:(NSUInteger)steps + 1];
+    NSMutableArray<NSNumber *> *keyTimes = [NSMutableArray arrayWithCapacity:(NSUInteger)steps + 1];
+    CFTimeInterval duration = LCOSLaunchTimelineTotalDuration;
+    for (NSInteger i = 0; i <= steps; i++) {
+        CGFloat fraction = (CGFloat)i / (CGFloat)steps;
+        CFTimeInterval elapsed = fraction * duration;
+        CGFloat cardScale = LCOSLaunchTimelineScaleForElapsed(elapsed, fromScale);
+        CGFloat cardProgress = LCOSLaunchTimelineProgressForElapsed(elapsed, fromScale);
+        CGPoint cardCenter = CGPointMake(fromCenter.x + (toCenter.x - fromCenter.x) * cardProgress,
+                                         fromCenter.y + (toCenter.y - fromCenter.y) * cardProgress);
+        CGFloat pageScale = pageStart;
+        if (animatePage) {
+            CGFloat pageProgress = LCOSLaunchPageEaseOutProgress((CGFloat)(elapsed / duration));
+            pageScale = pageStart + (LCOSDesktopPageScale - pageStart) * pageProgress;
+        }
+        pageScale = MAX(0.01, pageScale);
+        CGFloat cardWidth = windowSize.width * cardScale;
+        CGFloat iconScale = cardWidth / (pageScale * iconFullSide);
+        CGFloat tx = (cardCenter.x - pageCenter.x) / pageScale - (iconFullCenter.x - pageCenter.x);
+        CGFloat ty = (cardCenter.y - pageCenter.y) / pageScale - (iconFullCenter.y - pageCenter.y);
+        CATransform3D transform = CATransform3DIdentity;
+        transform.m11 = iconScale;
+        transform.m22 = iconScale;
+        transform.m41 = tx;
+        transform.m42 = ty;
+        [values addObject:[NSValue valueWithCATransform3D:transform]];
+        [keyTimes addObject:@(fraction)];
+    }
+    CAKeyframeAnimation *animation = [CAKeyframeAnimation animationWithKeyPath:@"transform"];
+    animation.values = values;
+    animation.keyTimes = keyTimes;
+    animation.duration = duration;
+    animation.beginTime = timeline.beginTime;
+    animation.fillMode = kCAFillModeBoth;
+    animation.removedOnCompletion = YES;
+    animation.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear];
+
+    CFTimeInterval now = CACurrentMediaTime();
+    CFTimeInterval alphaElapsed = LCOSLaunchCardOpaqueElapsed(fromScale);
+    CFTimeInterval delayToOpaque = MAX(0.0, timeline.beginTime - now) + alphaElapsed;
+    BOOL started = [launcher playLaunchFollowForAppModel:model
+                                                animation:animation
+                                              landingTime:delayToOpaque
+                                            totalDuration:delayToOpaque];
+    if (!started) return NO;
+    LCOSLaunchFollowGeneration += 1;
+    NSUInteger generation = LCOSLaunchFollowGeneration;
+    LCOSLaunchFollowActive = YES;
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Launch: launch icon follow start reason=%@ pageStart=%.3f animatePage=%d iconSide=%.1f from=%.3f to=1.000 alphaDone=%.0fms delayToOpaque=%.0fms begin=%.3f t=%.3f",
+        reason ?: @"-", pageStart, animatePage ? 1 : 0, iconFullSide, fromScale,
+        alphaElapsed * 1000.0, delayToOpaque * 1000.0, timeline.beginTime, now]];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(MAX(0.0, delayToOpaque) * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (generation != LCOSLaunchFollowGeneration) return;
+        // 卡片已经完全不透明：图标跟飞结束，恢复 cover 快照层与图标 chrome。
+        [LCOSLaunchCoordinator resetLaunchIconFollowWithReason:@"card-opaque"];
+    });
+    return YES;
+}
+
 + (void)noteLaunchTapForModel:(LCOSAppModel *)model
                     iconFrame:(CGRect)iconFrame
                    opaqueBase:(BOOL)opaqueBase {
@@ -800,10 +974,22 @@ static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fr
     LCOSLaunchTimelineState *timeline = [LCOSLaunchTimelineState sharedState];
     // 上一次冷启动若留下卡（启动失败/超时前又点了一次），先撤干净；没有卡时不碰 cover。
     if (timeline.curtain) [self cancelLaunchCurtain];
+    [self resetLaunchIconFollowWithReason:@"new-launch-tap"];
     [timeline beginTap];
     timeline.cold = NO;
+    timeline.followModel = model;
+    if (model && !CGRectIsEmpty(iconFrame)) {
+        UIWindow *launcherWindow = [LCOSCore sharedInstance].launcherView.view.window;
+        CGSize screen = launcherWindow ? launcherWindow.bounds.size : UIScreen.mainScreen.bounds.size;
+        timeline.fromCenter = CGPointMake(CGRectGetMidX(iconFrame), CGRectGetMidY(iconFrame));
+        timeline.fromScale = screen.width > 1.0 ? MAX(0.02, iconFrame.size.width / screen.width) : 0.156;
+        timeline.toCenter = CGPointMake(screen.width / 2.0, screen.height / 2.0);
+    }
     // 这一次点击的桌面页收缩从零开始计：上一次的收尾不能吃掉这一次。
     LCOSDesktopHandoffStarted = NO;
+    if (timeline.followModel) {
+        [self startLaunchIconFollowForModel:timeline.followModel animatePage:YES reason:@"hot-tap"];
+    }
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"LCOS Launch: timeline armed cold=0 icon=%@ opaque=%d begin=%.3f t=%.3f",
         NSStringFromCGRect(iconFrame), opaqueBase ? 1 : 0, timeline.beginTime, timeline.tapTime]];
@@ -888,6 +1074,7 @@ static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fr
     LCOSLaunchTimelineState *timeline = [LCOSLaunchTimelineState sharedState];
     [timeline beginTap];
     timeline.cold = YES;
+    timeline.followModel = model;
     timeline.curtain = curtain;
     timeline.fromCenter = fromCenter;
     timeline.fromScale = fromScale;
@@ -963,6 +1150,16 @@ static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fr
     LCOSLaunchStepMark(3);
     timeline.landed = NO;
     [timeline startColdAnimation];
+    BOOL coldFollow = [self startLaunchIconFollowForModel:timeline.followModel
+                                               animatePage:YES reason:@"cold-kickoff"];
+    if (coldFollow && timeline.cold && [LCOSCore sharedInstance].desktopInHostWindow) {
+        LCOSLaunchCoverWindow *cover = [LCOSLaunchCoverWindow currentCover];
+        if (cover) {
+            LCOSLaunchFollowCover = cover;
+            LCOSLaunchFollowCoverHidden = YES;
+            [cover setHandoffBackdropHidden:YES];
+        }
+    }
     LCOSLaunchStepClear();
     LCOSLaunchStepMark(4);
     [self beginDesktopHandoffVisuals];
@@ -992,12 +1189,19 @@ static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fr
 + (void)beginDesktopHandoffVisuals {
     if (LCOSDesktopHandoffStarted) return;
     LCOSDesktopHandoffStarted = YES;
-    [[LCOSCore sharedInstance] setDesktopPageScale:LCOSDesktopPageScale animated:YES duration:LCOSLaunchTimelineTotalDuration];
-    [[LCOSCore sharedInstance] setDesktopBackdropBlurProgress:1.0 animated:YES duration:LCOSLaunchTimelineTotalDuration];
-    [[LCOSLaunchCoverWindow currentCover] startHandoffVisualsIfNeeded];
+    LCOSLaunchTimelineState *timeline = [LCOSLaunchTimelineState sharedState];
+    CFTimeInterval now = CACurrentMediaTime();
+    CFTimeInterval delay = 0;
+    if (timeline.active && timeline.beginTime > now) delay = timeline.beginTime - now;
+    [[LCOSCore sharedInstance] setDesktopPageScale:LCOSDesktopPageScale animated:YES
+                                          duration:LCOSLaunchTimelineTotalDuration delay:delay];
+    [[LCOSCore sharedInstance] setDesktopBackdropBlurProgress:1.0 animated:YES
+                                                     duration:LCOSLaunchTimelineTotalDuration delay:delay];
+    [[LCOSLaunchCoverWindow currentCover] startHandoffVisualsIfNeededWithDelay:delay];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launch: desktop handoff scale=%.2f blur=1 duration=%.2fs t=%.3f",
-        LCOSDesktopPageScale, LCOSLaunchTimelineTotalDuration, CACurrentMediaTime()]];
+        @"LCOS Launch: desktop handoff scale=%.2f blur=1 duration=%.2fs delay=%.0fms active=%d t=%.3f",
+        LCOSDesktopPageScale, LCOSLaunchTimelineTotalDuration, delay * 1000.0,
+        timeline.active ? 1 : 0, now]];
 }
 
 + (void)startHotLaunchAnimationForTask:(UIView *)task
@@ -1015,12 +1219,30 @@ static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fr
         [timeline beginTap];
         timeline.cold = NO;
     }
+    BOOL resumed = timeline.pendingResume;
+    if (resumed && timeline.followModel) {
+        // pending 期间桌面已缩到 0.93、图标位置以此刻为准：用恢复瞬间真实图标几何覆盖
+        // Shell 在 pending 前记下的旧值，图标跟飞和卡片才会从同一处起步。
+        LCOSLauncherView *launcher = [LCOSCore sharedInstance].launcherView;
+        UIWindow *window = launcher.isViewLoaded ? launcher.view.window : nil;
+        CGRect iconFrame = window ? [launcher.grid iconFrameForAppModel:timeline.followModel inView:window] : CGRectZero;
+        if (!CGRectIsEmpty(iconFrame) && window.bounds.size.width > 1.0) {
+            fromCenter = CGPointMake(CGRectGetMidX(iconFrame), CGRectGetMidY(iconFrame));
+            fromScale = MAX(0.02, iconFrame.size.width / window.bounds.size.width);
+        }
+    }
     timeline.task = task;
     timeline.landed = NO;
     timeline.fromCenter = fromCenter;
     timeline.fromScale = fromScale;
     timeline.toCenter = toCenter;
     [timeline startHotAnimation];
+    if (timeline.followModel && !LCOSLaunchFollowActive) {
+        [self startLaunchIconFollowForModel:timeline.followModel
+                                animatePage:!resumed
+                                     reason:resumed ? @"hot-resume" : @"hot-start"];
+    }
+    timeline.pendingResume = NO;
 }
 
 + (void)holdHotLaunchStartForTask:(UIView *)task
@@ -1028,6 +1250,9 @@ static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fr
                         fromScale:(CGFloat)fromScale
                          toCenter:(CGPoint)toCenter {
     if (LCOSLaunchVisualsDisabled || !task) return;
+    // pending 期间 task 只挂首帧 hold，屏幕实际还没开始放大：撤掉点击时起的图标跟飞，
+    // 等 scene 激活、时间轴重锚后再从当前几何重新起播。
+    [self resetLaunchIconFollowWithReason:@"hot-launch-hold"];
     LCOSLaunchTimelineState *timeline = [LCOSLaunchTimelineState sharedState];
     if (!timeline.active || timeline.cold || timeline.beginTime <= 0) {
         // scene 未激活时走到这里说明没有可用点击锚（正常点击路径一定会先 noteLaunchTap）。
@@ -1077,6 +1302,7 @@ static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fr
     // 不再额外留 FirstFrameDelay（hold 已经替掉了这段首帧缓冲），也不再沿用点击那一刻的旧锚。
     timeline.tapTime = now;
     timeline.beginTime = now;
+    timeline.pendingResume = YES;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"LCOS Launch: hot appearance timeline rebased pending=%.0fms oldBegin=%.3f newBegin=%.3f t=%.3f",
         pendingMs, oldBegin, timeline.beginTime, now]];
@@ -1097,6 +1323,7 @@ static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fr
 
 + (void)cancelLaunchCurtain {
     [self cancelKickoffSceneRetry];
+    [self resetLaunchIconFollowWithReason:@"cancel-launch-curtain"];
     LCOSLaunchTimelineState *timeline = [LCOSLaunchTimelineState sharedState];
     // 先失效回调再撤动画：removeAllAnimations 触发的 finished=NO 只会被记录丢弃。
     [timeline invalidateTokenWithReason:@"cancel-launch-curtain"];
@@ -1156,17 +1383,6 @@ static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fr
         if (!strongLauncher || !strongLauncher.isViewLoaded || !strongLauncher.view.window) return;
         [self prewarmLaunchImagesForLauncher:strongLauncher];
     });
-    // v1.0.204：桌面空闲 1.0s 后预热高清图标服务（只装一次 swizzle，不碰图标就像原样）。
-    static BOOL highResIconWarmupScheduled = NO;
-    if (!highResIconWarmupScheduled) {
-        highResIconWarmupScheduled = YES;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            LCOSLauncherView *strongLauncher = weakLauncher;
-            if (!strongLauncher || !strongLauncher.isViewLoaded) return;
-            LCOSAppModel *firstApp = strongLauncher.grid.allApps.firstObject;
-            [LCOSHighResIcon warmUpWithBundlePath:firstApp.bundlePath];
-        });
-    }
 }
 
 + (void)prewarmLaunchCoverWindowForLauncher:(LCOSLauncherView *)launcher attempts:(NSInteger)attempts {
