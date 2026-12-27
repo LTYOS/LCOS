@@ -37,7 +37,8 @@ NS_ASSUME_NONNULL_BEGIN
                           iconFrame:(CGRect)iconFrame
                          opaqueBase:(BOOL)opaqueBase;
 /// 热启动点击：不再建透明卡，只记这次点击的时间轴 anchor（beginTime = 点击 + 0.05s）。
-/// 等 shell 的 presentTask 把 task 挂出来后，用同一组 CA 动画把 task 从图标位送到全屏。
+/// 等 shell 的 presentTask 把 task 挂出来后，正常用同一组 CA 动画把 task 从图标位送到全屏；
+/// 若目标 scene 未激活，先挂首帧 hold（见下），激活后重锚再起播。
 + (void)noteLaunchTapForModel:(LCOSAppModel *)model
                     iconFrame:(CGRect)iconFrame
                    opaqueBase:(BOOL)opaqueBase;
@@ -55,6 +56,16 @@ NS_ASSUME_NONNULL_BEGIN
                             fromCenter:(CGPoint)fromCenter
                              fromScale:(CGFloat)fromScale
                               toCenter:(CGPoint)toCenter;
+/// 热启动 pending（目标 scene 尚未前台激活）：在 task.layer 上固定动画组首帧
+/// （fromCenter/fromScale/首帧 alpha），独立 key `lcos.launch.task.hold`，fillMode=Both、
+/// beginTime 远未来，不设 token/delegate；模型保持全屏。正式起播或取消时撤掉，绝不残留。
++ (void)holdHotLaunchStartForTask:(UIView *)task
+                       fromCenter:(CGPoint)fromCenter
+                        fromScale:(CGFloat)fromScale
+                         toCenter:(CGPoint)toCenter;
+/// 热启动 pending 恢复后、正式安装动画组之前调用一次：保留 active 与 landingObserver，
+/// 把时间轴重锚到 now（tapTime=now，beginTime=now+FirstFrameDelay），避免旧点击锚过期。
++ (void)rebaseHotLaunchTimelineForPendingResume;
 /// 落地回调的接收者（shell 每次 presentTask 设置）；时间轴对象弱持有。
 + (void)setLandingObserver:(nullable id<LCOSLaunchLandingObserver>)observer;
 /// 立刻撤掉（启动失败、被新一次启动顶掉、超时、进后台）。
