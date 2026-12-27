@@ -25,6 +25,8 @@
 /// 参考 iOS 26：模糊几乎在点击那一瞬就到位（约 0.1 秒），并且**不压暗**——
 /// 我们以前那层深色材质让背景发灰发闷，就是这个"不通透"。
 - (void)setBackdropBlurProgress:(CGFloat)progress animated:(BOOL)animated duration:(NSTimeInterval)duration;
+/// v1.0.205：与卡片 beginTime 对齐的延迟版本；delay=0 等同旧入口。
+- (void)setBackdropBlurProgress:(CGFloat)progress animated:(BOOL)animated duration:(NSTimeInterval)duration delay:(NSTimeInterval)delay;
 /// 应用图标在所有页里的矩形（换算到 view 坐标）；找不到返回 CGRectZero。
 - (CGRect)iconFrameForAppModel:(LCOSAppModel *)appModel inView:(UIView *)view;
 /// 回桌面图标跟随卡片（v1.0.204）：用 Edge 按卡片与页面轨迹采样好的关键帧驱动当前页
@@ -33,8 +35,17 @@
                         animation:(CAKeyframeAnimation *)animation
                       landingTime:(CFTimeInterval)landingTime
                     totalDuration:(CFTimeInterval)totalDuration;
+/// 启动图标跟随卡片（v1.0.205）：直接在当前页真实图标上放大，不缩小、不回弹。
+- (BOOL)playLaunchFollowForAppModel:(LCOSAppModel *)appModel
+                          animation:(CAKeyframeAnimation *)animation
+                        landingTime:(CFTimeInterval)landingTime
+                      totalDuration:(CFTimeInterval)totalDuration;
 /// 复位所有图标本体的回桌面动画、层级、阴影与原图（回桌面计算图标矩形前、隐藏桌面/重建图标前调用）。
 - (void)resetHomeIconAnimations;
+/// 只清回桌面跟飞，保留启动跟飞（启动交接隐藏桌面时用）。
+- (void)resetHomeIconAnimationsPreservingLaunchFollow;
+/// 复位启动跟飞与它的浮起层级（取消/超时/回桌面/切后台/动画落地后调用）。
+- (void)resetLaunchIconAnimations;
 /// 应用图标在当前页的矩形（换算到 view 坐标）；当前页没有它返回 CGRectZero。
 - (CGRect)iconFrameForAppModel:(LCOSAppModel *)appModel onCurrentPageInView:(UIView *)view;
 
