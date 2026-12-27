@@ -22,7 +22,6 @@
 #import "LCOSLaunchTimeline.h"
 #import "LCOSLaunchProbe.h"
 #import "LCOSLayout.h"
-#import "LCOSHighResIcon.h"
 #import <QuartzCore/QuartzCore.h>
 #import <math.h>
 
@@ -750,10 +749,8 @@ static CGFloat LCOSGestureProgressForScale(CGFloat scale, CGFloat cardScale) {
         CGAffineTransform original = self.taskState ? [self.taskState[@"transform"] CGAffineTransformValue] : CGAffineTransformIdentity;
         CGPoint originalCenter = self.taskState ? [self.taskState[@"center"] CGPointValue] : self.activeTask.center;
         CGFloat originalAlpha = self.taskState ? [self.taskState[@"alpha"] doubleValue] : 1;
-        // v1.0.204：手势取消＝回到全屏，客窗口圆角写回 0 并等回执（有上限）；
-        // 宿主图层从不裁切（恒 0），不再从 taskState 恢复一个不存在的 radius 字段。
-        [self requestGuestCornerRadius:0.0 forTask:self.activeTask
-                                reason:@"edge-cancel" timeout:0.04];
+        // v1.0.205：手势取消＝先弹回全屏（0.20s），从回弹完成起再等 0.5s 才把
+        // 客窗口圆角切 0；回弹期间的 62 由 edge-begin 写入并保持。
         // v1.0.199：取消回应用同时写 transform/center/alpha；center 回 taskState 里
         // 记录的规范全屏中心（prepareTaskStage 不再记接管瞬间的 S0/C0/A0）。
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
@@ -768,6 +765,10 @@ static CGFloat LCOSGestureProgressForScale(CGFloat scale, CGFloat cardScale) {
             self.navigationBar.transform = CGAffineTransformIdentity;
         } completion:^(BOOL finished) {
             [self cancelTransition];
+            // v1.0.205：回弹完成（全屏落定）后再等 0.5 秒归零；cancelTransition 内部
+            // 的 resetTransition 不会取消这份 pending。
+            [self scheduleGuestCornerRadiusZeroForTask:self.activeTask
+                                               reason:@"edge-cancel" delay:0.5];
             // 手势没走成也要留下"条在这里"的提示：交给 core 的单一调度，1.5 秒后淡出，
             // 而不是自己再排一个没人取消的定时器。
             self.navigationBar.transform = CGAffineTransformIdentity;
@@ -785,7 +786,9 @@ static CGFloat LCOSGestureProgressForScale(CGFloat scale, CGFloat cardScale) {
     // 原生界面（fromLCOS=NO）回的是 LiveContainer，不属于桌面页这一套。
     LCOSLauncherView *launcher = LCOSCore.sharedInstance.launcherView;
     UIView *activeTask = self.activeTask;
-    // 先复位上一轮可能还在播的图标跟随/回弹，保证下面取到的图标本体矩形是静止几何。
+    // 先复位上一轮可能还在播的启动图标跟飞（v1.0.205）+ 回桌面跟飞/回弹，
+    // 保证下面取到的图标本体矩形是静止几何；无回桌面跟飞分支也不会留残影。
+    [LCOSLaunchCoordinator resetLaunchIconFollowWithReason:@"home-follow"];
     [launcher resetHomeIconAnimations];
 
     // 桌面页此刻的比例：先无动画归到 0.93；图标与桌面裁切矩形都在页面动画起播前读，
@@ -862,13 +865,12 @@ static CGFloat LCOSGestureProgressForScale(CGFloat scale, CGFloat cardScale) {
                                                       landingTime:kLCOSHomeTotalDuration
                                                     totalDuration:kLCOSHomeTotalDuration + kLCOSHomeIconBounceDuration];
         if (followStarted) {
-            BOOL highRes = [LCOSHighResIcon cachedIconForBundleIdentifier:homeModel.bundleIdentifier] != nil;
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                @"LCOSShell: home follow icon=%@ from=%.3f landing=%.3f fadeStart=%.3f pageScale=%.3f duration=%.0fms bounce=%.0fms samples=%ld maxCenterErr=%.2f maxWidthErr=%.2f highRes=%d model=%d t=%.3f",
+                @"LCOSShell: home follow icon=%@ from=%.3f landing=%.3f fadeStart=%.3f pageScale=%.3f duration=%.0fms bounce=%.0fms samples=%ld maxCenterErr=%.2f maxWidthErr=%.2f model=%d t=%.3f",
                 NSStringFromCGRect(finalIcon), currentScale, taskLandingScale, followFadeStart,
                 pageScale, kLCOSHomeTotalDuration * 1000.0, kLCOSHomeIconBounceDuration * 1000.0,
                 (long)kLCOSHomeFollowSampleCount, followMaxCenterError, followMaxWidthError,
-                highRes ? 1 : 0, homeModel ? 1 : 0, CACurrentMediaTime()]];
+                homeModel ? 1 : 0, CACurrentMediaTime()]];
             // v1.0.204：图标跟飞期间由桌面图标自己跟卡片（关键帧挂在图标本体层上），这里撤掉
             // 任务上旧动画后只动卡片自己的 transform/center，与图标关键帧同一轮提交。
             // 这段是我们自己在缩任务视图：原生回弹看门狗必须让路，收尾时再放开。
