@@ -1422,6 +1422,8 @@ static uint32_t LCOSBridgeHashString(NSString *text) {
     }
     UIView *task = placement.task;
     if (!self.onActivateTask || !self.onActivateTask(task)) return;
+    // v1.0.204：卡片→全屏的几何变化之前先让客窗口圆角回到 62 并等回执。
+    if (self.onTaskWillPresent) self.onTaskWillPresent(task);
     [self prepareForTaskActivation];
     [self animateOtherCardsOutForActivation:placement];
     // 这一张的标签在卡片放大时留在原地会浮在半空，一并收掉。
