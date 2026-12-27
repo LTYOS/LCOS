@@ -8,6 +8,7 @@
 #import "LCOSAppModel.h"
 #import "LCOSLogManager.h"
 #import "LCOSLayout.h"
+#import "LCOSLocalTextShadow.h"
 #import <QuartzCore/QuartzCore.h>
 
 // 一个 appModel 在网格里最多对应一个图标；实例相同或 bundleIdentifier 相同都算命中。
@@ -33,9 +34,14 @@ static BOOL LCOSAppIconMatchesModel(LCOSAppIconView *icon, LCOSAppModel *appMode
 @property (nonatomic, assign) NSUInteger homeFloatingOriginalIndex;
 /// 跟飞代次：totalDuration 后的 z-order 恢复只对最新一代生效。
 @property (nonatomic, assign) NSUInteger homeZOrderGeneration;
+/// 启动跟飞临时抬到页首的真实图标与 z-order 代次（与回桌面跟飞独立）。
+@property (nonatomic, weak) LCOSAppIconView *launchFloatingIcon;
+@property (nonatomic, assign) NSUInteger launchFloatingOriginalIndex;
+@property (nonatomic, assign) NSUInteger launchZOrderGeneration;
 - (CGRect)iconFrameForAppModel:(LCOSAppModel *)appModel page:(UIView *)pageView inView:(UIView *)view;
 - (LCOSAppIconView *)iconViewForAppModel:(LCOSAppModel *)appModel;
 - (void)restoreHomeFloatingIcon;
+- (void)restoreLaunchFloatingIcon;
 @end
 
 @implementation LCOSGrid
@@ -132,6 +138,7 @@ static BOOL LCOSAppIconMatchesModel(LCOSAppIconView *icon, LCOSAppModel *appMode
     }
 
     [self layoutPagesIfNeeded:YES];
+    // scrollToPage:animated:NO 内部已按第 0 页重算局部文字阴影，这里不再重复刷新。
     [self scrollToPage:0 animated:NO];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOSGrid: loaded %lu apps in %ld pages", (unsigned long)apps.count, (long)totalPages]];
 }
@@ -161,6 +168,7 @@ static BOOL LCOSAppIconMatchesModel(LCOSAppIconView *icon, LCOSAppModel *appMode
     for (UIView *page in self.pages) {
         for (UIView *icon in page.subviews) [icon setNeedsLayout];
     }
+    [self refreshLocalTextShadows];
     [[LCOSLogManager sharedManager] forceLog:@"LCOSGrid: live layout applied without rebuilding icons"];
 }
 
@@ -168,6 +176,27 @@ static BOOL LCOSAppIconMatchesModel(LCOSAppIconView *icon, LCOSAppModel *appMode
     [super layoutSubviews];
     self.scrollView.frame = self.bounds;
     [self layoutPagesIfNeeded:NO];
+    [self refreshLocalTextShadows];
+}
+
+// v1.0.205：只对当前页图标标签采样壁纸局部亮度并切换文字阴影；离屏页标签保留原状，
+// 翻到该页时再重算，避免把别页的阴影写到当前页或反过来。
+- (void)refreshLocalTextShadows {
+    if (self.pages.count == 0) return;
+    UIWindow *window = self.window;
+    if (!window) return;
+    NSInteger pageIndex = MAX(0, MIN((NSInteger)self.pages.count - 1, self.currentPage));
+    UIView *pageView = self.pages[(NSUInteger)pageIndex];
+    for (UIView *subview in pageView.subviews) {
+        if (![subview isKindOfClass:LCOSAppIconView.class]) continue;
+        LCOSAppIconView *icon = (LCOSAppIconView *)subview;
+        [icon layoutIfNeeded];
+        CGRect labelRect = [icon nameLabelFrameInView:window];
+        CGFloat luma = [LCOSLocalTextShadow averageLumaForScreenRect:labelRect
+                                                              window:window
+                                                       wallpaperView:self.wallpaperView];
+        [icon updateLocalTextShadowForLuma:luma screenRect:labelRect];
+    }
 }
 
 - (void)layoutPagesIfNeeded:(BOOL)force {
@@ -211,6 +240,7 @@ static BOOL LCOSAppIconMatchesModel(LCOSAppIconView *icon, LCOSAppModel *appMode
     self.pageControl.currentPageIndicatorTintColor = UIColor.whiteColor;
     self.pageControl.pageIndicatorTintColor = [UIColor colorWithWhite:1.0 alpha:0.35];
     self.scrollView.contentSize = CGSizeMake(width * self.pages.count, height);
+    [self refreshLocalTextShadows];
 }
 
 // 图标矩形：LCOSAppIconView 是 pageView 的直接子视图，appModel 就是判断依据。
@@ -308,7 +338,81 @@ static BOOL LCOSAppIconMatchesModel(LCOSAppIconView *icon, LCOSAppModel *appMode
     return YES;
 }
 
+- (void)restoreLaunchFloatingIcon {
+    LCOSAppIconView *icon = self.launchFloatingIcon;
+    self.launchFloatingIcon = nil;
+    if (!icon) return;
+    UIView *page = icon.superview;
+    if (!page) return;
+    NSUInteger count = page.subviews.count;
+    if (count == 0) return;
+    NSUInteger index = MIN(self.launchFloatingOriginalIndex, count - 1);
+    if ([page.subviews indexOfObject:icon] != index) {
+        [page insertSubview:icon atIndex:index];
+    }
+}
+
+// 启动图标跟随卡片（v1.0.205）：和回桌面跟飞一样只动当前页真实图标，
+// 但使用独立浮起状态，启动交接隐藏桌面时可以保留它而不被回桌面清理误撤。
+- (BOOL)playLaunchFollowForAppModel:(LCOSAppModel *)appModel
+                          animation:(CAKeyframeAnimation *)animation
+                        landingTime:(CFTimeInterval)landingTime
+                      totalDuration:(CFTimeInterval)totalDuration {
+    LCOSAppIconView *icon = [self iconViewForAppModel:appModel];
+    if (!icon || !animation || !icon.superview) return NO;
+    [self restoreLaunchFloatingIcon];
+    [self restoreHomeFloatingIcon];
+    UIView *page = icon.superview;
+    NSUInteger originalIndex = [page.subviews indexOfObject:icon];
+    if (originalIndex == NSNotFound) return NO;
+    self.launchZOrderGeneration += 1;
+    NSUInteger generation = self.launchZOrderGeneration;
+    self.launchFloatingIcon = icon;
+    self.launchFloatingOriginalIndex = originalIndex;
+    [page bringSubviewToFront:icon];
+    [icon playLaunchFollowWithAnimation:animation landingTime:landingTime];
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(MAX(0.0, totalDuration) * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        LCOSGrid *strongSelf = weakSelf;
+        if (!strongSelf || strongSelf.launchZOrderGeneration != generation) return;
+        [strongSelf restoreLaunchFloatingIcon];
+    });
+    return YES;
+}
+
+- (void)resetLaunchIconAnimations {
+    self.launchZOrderGeneration += 1;
+    [self restoreLaunchFloatingIcon];
+    for (UIView *page in self.pages) {
+        for (UIView *subview in page.subviews) {
+            if ([subview isKindOfClass:LCOSAppIconView.class]) {
+                [(LCOSAppIconView *)subview resetLaunchAnimation];
+            }
+        }
+    }
+}
+
 - (void)resetHomeIconAnimations {
+    self.homeZOrderGeneration += 1;
+    [self restoreHomeFloatingIcon];
+    self.launchZOrderGeneration += 1;
+    [self restoreLaunchFloatingIcon];
+    for (UIView *page in self.pages) {
+        for (UIView *subview in page.subviews) {
+            if ([subview isKindOfClass:LCOSAppIconView.class]) {
+                LCOSAppIconView *icon = (LCOSAppIconView *)subview;
+                [icon resetHomeAnimation];
+                [icon resetLaunchAnimation];
+            }
+        }
+    }
+}
+
+// 启动交接（hideLauncherForLaunchHandoff）专用：只清回桌面跟飞，保留正在进行的
+// 启动跟飞与它的 z-order/代次。
+- (void)resetHomeIconAnimationsPreservingLaunchFollow {
     self.homeZOrderGeneration += 1;
     [self restoreHomeFloatingIcon];
     for (UIView *page in self.pages) {
@@ -324,6 +428,7 @@ static BOOL LCOSAppIconMatchesModel(LCOSAppIconView *icon, LCOSAppModel *appMode
     if (page < 0 || page >= self.pages.count) return;
     self.currentPage = page;
     [self.scrollView setContentOffset:CGPointMake(page * self.bounds.size.width, 0) animated:animated];
+    if (!animated) [self refreshLocalTextShadows];
 }
 
 - (void)scrollViewDidScroll:(UIScrollView *)scrollView {
@@ -336,6 +441,11 @@ static BOOL LCOSAppIconMatchesModel(LCOSAppIconView *icon, LCOSAppModel *appMode
 
 - (void)scrollViewDidEndDecelerating:(UIScrollView *)scrollView {
     [self scrollViewDidScroll:scrollView];
+    [self refreshLocalTextShadows];
+}
+
+- (void)scrollViewDidEndDragging:(UIScrollView *)scrollView willDecelerate:(BOOL)decelerate {
+    if (!decelerate) [self refreshLocalTextShadows];
 }
 
 - (void)scrollViewDidEndScrollingAnimation:(UIScrollView *)scrollView {

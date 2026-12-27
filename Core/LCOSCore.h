@@ -45,8 +45,12 @@ FOUNDATION_EXPORT CGFloat const LCOSDesktopPageScale;
 /// 应用/后台 LCOSDesktopPageScale（0.93）、拖动中最低也收到它。壁纸不参与缩放。
 /// animated 时走 ease-out。
 - (void)setDesktopPageScale:(CGFloat)scale animated:(BOOL)animated duration:(NSTimeInterval)duration;
+/// v1.0.205：与卡片 beginTime 对齐的延迟版本；delay=0 等同旧入口。
+- (void)setDesktopPageScale:(CGFloat)scale animated:(BOOL)animated duration:(NSTimeInterval)duration delay:(NSTimeInterval)delay;
 /// 打开应用 / 进后台时整页失焦的程度（0 清晰、1 全模糊）。只模糊、不压暗。
 - (void)setDesktopBackdropBlurProgress:(CGFloat)progress animated:(BOOL)animated duration:(NSTimeInterval)duration;
+/// v1.0.205：与卡片 beginTime 对齐的延迟版本；delay=0 等同旧入口。
+- (void)setDesktopBackdropBlurProgress:(CGFloat)progress animated:(BOOL)animated duration:(NSTimeInterval)duration delay:(NSTimeInterval)delay;
 /// 后台呈现时把桌面显示出来（仍在任务窗口之下），让背景层模糊到的就是桌面页本身。
 /// 只改视图可见性，不动 isLauncherVisible 与持久化状态。
 - (void)showDesktopBehindBackground;

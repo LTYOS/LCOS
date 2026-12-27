@@ -1,64 +1,59 @@
-# LCOS v1.0.204
+# LCOS v1.0.205
 
-主题：**客应用全屏落定后客窗口圆角切 0（卡片/过渡期保持 62；离开全屏入口预写 62 并等客进程回执、宿主有上限等待，超时记日志后继续，取消/拒绝写回 0）；热启动 pending 重锚去掉额外 50ms（`beginTime=now`）；回桌面改由真实桌面图标从 t=0 跟随卡片飞回图标位，t=0.28s 落 0.94 倍图标位后 0.13s 回弹到 1.0，并预生成 5× 屏宽高清图标。** 保留冷热启动 0.34s 时间轴、卡片 440×956、桌面页 0.93→1.0 与模糊、0.12s 揭盖淡出、窗口层级、presentTask 顺序与无图标回桌面路径。
+主题：**全屏落定与 `edge-cancel` 回弹后延迟 0.5 秒再把客窗口圆角写 0（`edge-rejected` 仍立即写 0）；冷/热/控制中心 pending 三路启动均由真实桌面图标在卡片下层与卡片同时间轴直接放大，不缩小、不回弹、不飞回，卡片 alpha 到 1 即撤；桌面页缩放、模糊与 cover handoff 对齐卡片 `beginTime`；图标名称按标签局部壁纸亮度（64×64 线性亮度网格，阈值 0.30）只在亮处加黑色文字阴影；整体删除回桌面高清图标链。** 保留冷热启动 0.34s 时间轴、卡片 440×956、桌面页 0.93→1.0 与模糊、0.12s 揭盖淡出、窗口层级、presentTask 顺序、回桌面 0.28s 跟飞＋0.13s 回弹与无图标路径。
 
-## 1. 根因（具体文件/方法）
+## 1. 根因与需求
 
-- **全屏客应用圆角仍是 62，与物理屏弧线不一致、边缘漏光**
-  - 圆角从 v1.0.172 起只由客进程窗口裁切，`Core/LCOSAppearanceBridge.m` 的 `LCOSHostSetGuestCornerRadius` 在点击/`presentTask` 时写 62；v1.0.200 起客侧读盘并重试。但全屏落定后没有任何一处改成 0，全屏应用四角一直是 62 圆角，物理屏本身的弧线之外露出宿主/桌面底色，观感是圆角过大、边缘漏光。
-  - 修复：契约改为“卡片及过渡期 62、全屏落定 0”。宿主新增 `-requestGuestCornerRadius:forTask:reason:timeout:`（`Background/LCOSShellController.m`）：优先用 appearance 当前 guest，否则按 task 找 guest；无 guest 记 skipped 返回 NO；timeout≤0 只写不等。客进程 `LCOSGuestCornerApplier` 对窗口及 `rootViewController.view` 设 continuous 圆角与 `masksToBounds=(radius>0.5)`，有窗口后写回执 `appearance.cornerack`（`<target> <radius> <stamp> <now>`，仅新 stamp）。宿主 `LCOSHostWaitForGuestCornerAck` 每 2ms 轮询，校验 target 相等、radius±0.51、stamp±0.0006，到上限一半重发通知一次；超时只记日志并继续，不阻塞手势。全屏落定（`fullscreen-reveal`、`fullscreen-hot`、`expose-<reason>`、`switcher-return`）与手势取消（`edge-cancel`）写 0 等回执（上限 0.04s）；离开全屏的起手（`edge-begin`/`edge-begin-hot`/`edge-begin-revealed`、`switcher-present`）写回 62 等回执（0.04/0.06s）；`present` 写 62 不等；`edge-rejected` 拒绝分支写回 0 不等；`prepareTaskStage` 不再把 radius 记入 `taskState`，宿主任务层恒不裁切。
-- **控制中心返回后快速热启动仍慢/看不到缩放**
-  - v1.0.203 已给热启动 pending 挂 task 首帧 hold，并在 scene 激活恢复时重锚时间轴；但 `Core/LCOSLaunchCoordinator.m -rebaseHotLaunchTimelineForPendingResume` 写的是 `tapTime=now; beginTime=now+FirstFrameDelay`（额外 50ms），恢复后时间轴起点仍比首帧时刻晚 50ms，真机上表现为恢复后停顿感仍在。
-  - 修复：重锚改为 `tapTime=now; beginTime=now`，去掉额外 50ms；hold、observer、禁隐式事务与撤 hold 顺序不变。
-- **回桌面图标收尾与卡片脱节，且桌面图标清晰度不足**
-  - v1.0.203 的 settle 关键帧先让图标（独立副本观感）预放大 1.05、等卡片淡出中段再缩回 0.94 并回弹；真机上 B 功能已恢复，但图标不是真实桌面图标，飞行过程与卡片位置/宽度的对应关系是估的，观感仍不自然。另外桌面一直用 LCAppInfo 原图，放大显示时偏糊。
-  - 修复（`Background/LCOSShellController+Edge.m`、`UI/LCOSAppIconView.m`、`UI/LCOSGrid.m`、`UI/LCOSLauncherView.m`）：删除 settle 关键帧/预放大/覆盖判定与旧 key，改为 `LCOSBuildHomeFollowAnimation` 生成 96 段采样关键帧：0–0.28s 内每帧按卡片 easeInOut 解析轨迹与桌面页 easeOut 现行比例计算真实桌面图标的 layer transform，使其视觉中心=卡片中心、视觉宽度=卡片宽度；落点 `taskLandingScale=homeIconScale*0.94`，页面 1.0、模糊 0；0.28–0.41s 图标 0.13s easeOut 回弹到 identity。卡片淡出起点由 2000 步扫描“图标方块完整落入桌面页可见区”（容差 0.25pt，未满足取 0.98）决定。`LCOSAppIconView` 的 `tileView.clipsToBounds=NO`，飞行期间名称标签插到 `tileView` 下、阴影隐藏、取高清缓存图，落地后 `restoreHomeIconChrome`。新增 `Core/LCOSHighResIcon.h/.m`：复用 LiveContainer 已装的 IconServices swizzle（调 `+[UIImage generateIconForBundleURL:style:hasBorder:]` 入口触发，不重复交换），按 HomeScreen 描述符 `scale=UIScreen.scale×5` 请求；结果须 ≥max(480px, 原图宽px×1.5) 才收，NSCache countLimit=2，同 bundle 不并发；启动后（仅 fromLCOS，非起播关键路径）`prepareForAppModel:` 在工具队列异步生成，桌面空闲 1s `warmUpWithBundlePath:` 只预热一次 swizzle；入口缺失/未装上记一次 unavailable；未就绪/失败回退原图。
+- **A 全屏圆角归零太突然**
+  - v1.0.204 已做到“卡片与过渡期 62、全屏落定 0”，但 `fullscreen-reveal`、`fullscreen-hot`、`expose-<reason>`、`switcher-return` 落地时立即写 0，`edge-cancel` 取消回桌面时也立即写 0 再回弹。全屏刚完成或手势松手回弹刚开始，客窗口四角就变方角，观感生硬；主人要求全屏落定及回弹后延迟 0.5 秒再归零。
+  - 修复（`Background/LCOSShellController.m`、`Background/LCOSShellController+Private.h`、`Background/LCOSShellController+Edge.m`）：新增带代次与任务身份的延迟归零 pending，全屏落定统一 0.5s；`edge-cancel` 先完成 0.20s 回弹，再从回弹完成起等 0.5s；`edge-rejected` 拒绝分支仍立即写 0。任一新的圆角写入、手势、出场、回桌面、切后台或任务退出都会取消旧 pending，到点还要复核任务仍在运行、当前 active、可见、非出场/非手势/非后台页且桌面不可见，不满足则只记 `skipped`。
+- **B 启动时真实桌面图标没有随卡片放大**
+  - v1.0.204 只有卡片自身从图标位放大，真实桌面图标仍静止在桌面；冷启动交接时桌面隐藏/cover 快照盖住真实图标，热启动交接又会清掉回桌面图标动画。主人要求启动时真实图标随卡片直接放大，全程不缩小、不回弹、不飞回，且不再需要高清。
+  - 修复（`Core/LCOSLaunchCoordinator.h/.m`、`UI/LCOSAppIconView.h/.m`、`UI/LCOSGrid.h/.m`、`UI/LCOSLauncherView.h/.m`、`UI/LCOSLaunchCoverWindow.h/.m`、`Core/LCOSCore+Lifecycle.m`、`Core/LCOSCore+Window.m`、`Core/LCOSCore.h`）：时间轴记录本轮启动目标 `followModel`/`pendingResume`；在 `hot-tap`（点击即起）、`cold-kickoff`（冷启动起播）和 `hot-start`/`hot-resume`（热启动落地/恢复）调用 `startLaunchIconFollowForModel:animatePage:reason:`。以当前页真实图标的 `fromCenter/fromScale` 和 `timeline.beginTime` 生成 61 个值/keyTimes（60 段、0.34s、线性插值、`fillMode=Both`、`removedOnCompletion=YES`）的 `transform` 关键帧，逐帧反算桌面页缩放后的缩放与位移，使图标视觉中心=卡片中心、视觉宽度=卡片宽度。冷/热启动同时按 `beginTime` 延迟推送页面 0.93 缩放、模糊与 cover handoff。图标挂 `lcos.launch.icon.follow` key，名称标签插到图标本体层下、图标阴影隐藏；卡片 alpha 到 1 时 `resetLaunchIconFollowWithReason:@"card-opaque"` 撤动画并恢复标签/阴影/层级及 cover 快照层。冷启动 `desktopInHostWindow` 时临时隐藏 cover 快照露出真实桌面；隐藏桌面只清回桌面动画、保留启动跟飞；找不到 launcher window 或当前页图标时记 `skipped` 并走原卡片路径。
+- **C 图标名称没有按局部背景判断阴影**
+  - v1.0.204 名称标签无阴影（`shadowColor=nil`、layer 阴影 0），亮壁纸上白字发虚；按整张壁纸平均亮度判断又不适用于深浅混合壁纸。主人要求按名称标签所在的局部区域判断，暗处不加阴影。
+  - 修复（新增 `UI/LCOSLocalTextShadow.h/.m`，改 `UI/LCOSAppIconView.h/.m`、`UI/LCOSGrid.h/.m`、`UI/LCOSLauncherView.h/.m`）：壁纸按 `ScaleAspectFill` 画进 64×64 sRGB 网格并缓存，逐格做 sRGB 反伽马后按 Rec.709 求线性亮度；标签屏幕矩形外扩 2pt 映射到壁纸当前 bounds 求网格平均亮度，阈值 0.30。亮处用 `NSAttributedString` 的 `NSShadowAttributeName`（黑色 alpha 0.6、blur 2.5pt、offset (0,1)），同时关闭 `label.shadowColor` 与 layer 阴影，只保留一种阴影实现；暗处恢复普通 `text`。只在状态变化/首次求值时写属性；当前页布局、切页结束、换壁纸（并失效缓存）、页缩放回到 1.0 时刷新，离屏页翻到后再算。
+- **D 回桌面高清图标链未生效且不再需要**
+  - v1.0.204 新增的 `LCOSHighResIcon` 在真机日志中被最小像素门槛拒绝（`source=180px result=180px min=480px ready=0`，回桌面 `highRes=0`），主人反馈仍模糊且不再需要高清。本版整体删除回桌面高清图标链，回桌面只用真实桌面图标 `appModel.icon`。
 
-## 2. 日志其他问题（本版判据）
+## 2. 改动与删除清单
 
-- 第二份日志缺 `hot` 段：真机回报中第二份日志未覆盖热启动 pending 段，无法据此判断恢复后时间轴是否仍晚 50ms 或 hold 是否残留；本版按第一份日志的 pending 段 + 旧 `newBegin=oldBegin+…+50ms` 逻辑修正，后续需补一份完整冷 + 热启动日志（含控制中心返回）核对。
-- 圆角判据：`LCOS Appearance: host set guest corner radius=... guest=... stamp=... t=`、`host corner ack reason=... radius=... guest=... wait=...ms polls=... stamp=...`、`host corner ack timeout reason=... radius=... guest=... timeout=...ms polls=...`、`guest corner ack radius=... target=... stamp=... windows=...`、`guest corner ack write FAILED`、`guest corner request skipped (no guest)`、`edge begin rejected (no verified task stage)`。正常应看到落定后 `radius=0.0` 的 ack，切回卡片/手势起手写 `radius=62.0`；超时行可见但不应卡住手势。
-- 回桌面跟飞：`LCOSShell: home follow icon=... from=... landing=... fadeStart=... pageScale=... duration=280ms bounce=130ms samples=96 maxCenterErr=... maxWidthErr=... highRes=%d model=%d t=`、`LCOS Launcher: home icon follow landing=... bounce=... total=... found=%d t=...`；不再出现 `home icon settle`、旧 `home icon anim`/`home icon bounce`。无图标仍 `home shrink center ...`。
-- 高清图标：`LCOS Icon: high-res bundle=... source=...px target=...px result=...px ready=1 t=`、`high-res rejected ... min=... ready=0`、`high-res FAILED ... ready=0 [reason=services]`、`services swizzle installed=%d bundle=... t=`、`installed=0 ... reason=no-entry`。
-- 热启动：`LCOS Launch: hot appearance timeline rebased pending=... oldBegin=... newBegin=...` 的 `newBegin` 应与恢复时刻一致，不再固定多 50ms；`hot launch hold installed` / `discarded` / `task animation armed` / `started ... late=... presented scale=...` 保留。
+- **A 圆角延迟**
+  - `Background/LCOSShellController.m`：新增 `-scheduleGuestCornerRadiusZeroForTask:reason:delay:`、`-cancelScheduledGuestCornerZero`、`cornerZeroGeneration`/弱引用；`-requestGuestCornerRadius:forTask:reason:timeout:` 每次写入先取消旧 pending；全屏落定（`fullscreen-reveal`、`fullscreen-hot`、`expose-<reason>`、`switcher-return`）统一 `delay:0.5`；`edge-cancel` 在 0.20s 回弹完成后 `delay:0.5`；`edge-rejected` 立即写 0。
+  - 新增日志：`guest corner zero scheduled radius=0 delay=%.2fs reason=%@`、`guest corner zero skipped reason=%@ (%@)`、`guest corner zero apply radius=0 reason=%@ delay=%.2fs`。
+- **B 启动真实图标跟飞**
+  - `Core/LCOSLaunchCoordinator.m`：新增 `startLaunchIconFollowForModel:animatePage:reason:` 与 `resetLaunchIconFollowWithReason:`，接入 `hot-tap`、`cold-kickoff`、`hot-start`、`hot-resume`；`beginDesktopHandoffVisuals` 以 `delay=MAX(0, beginTime-now)` 推迟桌面页缩放、模糊和 cover handoff；冷启动 `desktopInHostWindow` 时调用 `setHandoffBackdropHidden:YES`，reset 时恢复。
+  - `UI/LCOSLaunchCoverWindow.h/.m`：新增 `startHandoffVisualsIfNeededWithDelay:` 与 `setHandoffBackdropHidden:`；封面快照层的桌面页缩放/模糊延后到卡片 `beginTime`；删除旧无延迟 `startHandoffVisualsIfNeeded` 入口，统一只保留延迟版本。
+  - `UI/LCOSAppIconView.h/.m`：新增启动图标跟飞播放/复位接口，记录浮起状态、代次与 key `lcos.launch.icon.follow`；`restoreHomeIconChrome` 改为回桌面/启动共用的 `restoreFollowChromeIfNeeded`。
+  - `UI/LCOSGrid.h/.m`、`UI/LCOSLauncherView.h/.m`：新增按应用定位当前页图标、播放启动跟飞与复位接口；在隐藏桌面时保留启动跟飞、只清回桌面动画。
+  - `Core/LCOSCore.h`、`Core/LCOSCore+Lifecycle.m`、`Core/LCOSCore+Window.m`：`resetLaunchIconFollowWithReason:` 接入启动跟飞复位点（回桌面/后台/新出场/失败/隐藏桌面），隐藏桌面改用保留启动跟飞的复位路径。
+  - 新增日志：`LCOS Launch: launch icon follow start reason=... pageStart=... animatePage=... iconSide=... from=... to=1.000 alphaDone=... delayToOpaque=... begin=...`、`launch icon follow reset reason=... active=... coverHidden=...`、`launch icon follow skipped reason=... (no launcher window|icon not on current page)`、`LCOS Launcher: launch icon follow landing=... total=... found=%d pageScale=...`、`LCOS Launch: cover backdrop hidden=%d reason=launch-icon-follow`、`LCOS Launch: desktop handoff ... delay=...ms`、`LCOS Launch: cover handoff ... delay=...ms`。
+- **C 局部文字阴影**
+  - 新增 `UI/LCOSLocalTextShadow.h/.m`（64×64 亮度网格、`ScaleAspectFill` 裁切、sRGB 反伽马、Rec.709 线性亮度、标签外扩 2pt、阈值 0.30）。
+  - `UI/LCOSAppIconView.h/.m`：新增 `updateLocalTextShadowForLuma:screenRect:`，用 `NSShadowAttributeName` 实现亮处阴影，并关闭 UILabel/layer 阴影；新增日志 `LCOS AppIcon: local shadow app=%@ luma=%.3f shadow=%d rect=%@`。
+  - `UI/LCOSGrid.h/.m`、`UI/LCOSLauncherView.h/.m`：新增局部阴影刷新触发点，覆盖网格布局、布局设置、切页结束、换壁纸与页缩放回到 1.0。
+- **D 删除高清图标链**
+  - 删除 `Core/LCOSHighResIcon.h`、`Core/LCOSHighResIcon.m`。
+  - 删除 `LCOSLaunchCoordinator` 对 `LCOSHighResIcon` 的 import、启动后 `prepareForAppModel:` 与桌面空闲 1s `warmUpWithBundlePath:` 预热。
+  - 删除 `UI/LCOSAppIconView` 的高清取图分支与 `restoreHomeIconChrome`；删除 `UI/LCOSGrid`、`Background/LCOSShellController+Edge` 的高清缓存查询与 `highRes=%d` 日志。
+  - 删除清单：`Core/LCOSHighResIcon.h/.m`、`LCOSHighResIcon` 全部调用与预热、`UI/LCOSAppIconView` 高清取缓存图分支、`restoreHomeIconChrome`、`UI/LCOSLaunchCoverWindow` 旧无延迟 `startHandoffVisualsIfNeeded` 入口、`LCOS Launcher: home follow ... highRes=%d` 字段、`LCOS Icon: high-res ...` / `LCOS HighRes ...` 日志；`LCOSShell: home follow icon=...` 不再有 `highRes` 字段。
+- **未改项**：冷/热启动 0.34s 时间轴、卡片 440×956、0.12s 揭盖淡出、落地 hold、桌面页 0.93→1.0、后台卡片/页面曲线、无图标中心收缩、回桌面 0.28s 跟飞＋0.13s 回弹、`edge-rejected` 立即 0；不提前揭盖、不建占位卡。
+- **文档同步**：`docs/INDEX.md`、`docs/01-architecture.md`、`docs/02-mechanisms.md`、`docs/03-lessons.md`、`docs/05-history.md`；`docs/03-lessons.md` 压缩为 14,292 bytes（不超过上一版 14,327 bytes）。
+- 版本：`RELEASE_VERSION` 更新为 1.0.205；`RELEASE_NOTES.md` 整文件替换为本正文。改动文件：`RELEASE_VERSION`、`RELEASE_NOTES.md`、`Background/LCOSShellController+Edge.m`、`Background/LCOSShellController+Private.h`、`Background/LCOSShellController.m`、`Core/LCOSCore+Lifecycle.m`、`Core/LCOSCore+Window.m`、`Core/LCOSCore.h`、`Core/LCOSLaunchCoordinator.h`、`Core/LCOSLaunchCoordinator.m`、`UI/LCOSAppIconView.h`、`UI/LCOSAppIconView.m`、`UI/LCOSGrid.h`、`UI/LCOSGrid.m`、`UI/LCOSLaunchCoverWindow.h`、`UI/LCOSLaunchCoverWindow.m`、`UI/LCOSLauncherView.h`、`UI/LCOSLauncherView.m`、`UI/LCOSLocalTextShadow.h`（新增）、`UI/LCOSLocalTextShadow.m`（新增）；删除 `Core/LCOSHighResIcon.h`、`Core/LCOSHighResIcon.m`。
 
-## 3. 方案
+## 3. 判据日志
 
-- **A：全屏 0 圆角 + 客进程回执**
-  - `Core/LCOSAppearanceBridge.h/.m`：新增 `LCOSHostWaitForGuestCornerAck(stamp, guest, radius, timeout, reason)`；客侧 `LCOSGuestCornerApplier` 增加 `writeCornerAckIfNeededForRadius:windows:`（仅当 `cornerStamp>0 && cornerStamp>ackedStamp` 写 `"<target> <radius> <stamp> <now>\n"`，写失败不记 ackedStamp）。
-  - `Background/LCOSShellController.m`：新增 `-requestGuestCornerRadius:forTask:reason:timeout:`；`present`（62，timeout 0）、`fullscreen-reveal`/`fullscreen-hot`/`expose-<reason>`/`switcher-return`/`edge-cancel`（0，0.04）、`switcher-present`（62，0.04）接入；`prepareTaskStage` 删除 `taskState[@"radius"]`。
-  - `Background/LCOSShellController+Edge.m`：`edge-begin`/`edge-begin-hot`/`edge-begin-revealed` 写 62 等回执（0.06s）；`edge-rejected` 拒绝分支在日志后先写回 0 再 `resetTransition`；`edge-cancel` 先写 0 等回执再 0.20s 复原。
-  - `UI/LCOSLauncherView.m`：点击时 `LCOSHostSetGuestCornerRadius` 预写 62（不等）。
-  - 删除：`taskState[@"radius"]` 读写、旧“宿主任务层裁切”残留与过时注释。
-- **B：热启动 pending 重锚去 50ms**
-  - `Core/LCOSLaunchCoordinator.m -rebaseHotLaunchTimelineForPendingResume`：`timeline.tapTime=now; timeline.beginTime=now;`，日志保留 `oldBegin/newBegin`。
-- **C：真实桌面图标跟飞 + 高清图标**
-  - `Background/LCOSShellController+Edge.m`：`finishTransitionHome:YES` 取当前页图标矩形与 `clipFull`，构造 `LCOSBuildHomeFollowAnimation`（96 段 + identity，98 values/keyTimes、97 timingFunctions，duration 0.41，fillMode Both，removedOnCompletion YES），自检段中点中心/宽度误差；调用 `playHomeFollowForAppModel:animation:landingTime:totalDuration:`，同时页面 1.0/模糊 0（0.28s）；0.28s 后撤 transform hold 并 `returnHome`；无图标/失败走原中心收缩路径。`finishTransitionHome:NO` 先等 `edge-cancel` 圆角回执再 0.20s 复原。
-  - `UI/LCOSAppIconView.h/.m`：新增 `playHomeFollowWithAnimation:landingTime:`、`resetHomeAnimation`、`iconBodyFrame`；`tileView` 只包图标与高亮，`clipsToBounds=NO`，飞行期间换高清图、标签下插、阴影隐藏，落地 `restoreHomeIconChrome`；删除旧 settle/shrink/bounce 常量、方法与 `allowPop`。
-  - `UI/LCOSGrid.h/.m`：新增 `iconViewForAppModel:`（仅当前页）、`playHomeFollowForAppModel:animation:landingTime:totalDuration:`、`resetHomeIconAnimations`，按代次临时置顶并在 0.41s 后插回原 index；删除旧 settle/shrink/bounce 路由与 `LCOSHomeIconPopHiddenByCard`/`LCOSPointInsideRoundedRect`/`LCOSRoundedRectContainsRect`/`LCOSRectPoppedAwayFromCenter`。
-  - `UI/LCOSLauncherView.h/.m`：新增 `playHomeFollowForAppModel:animation:landingTime:totalDuration:`（返回 BOOL）与 `resetHomeIconAnimations`；删除旧 settle 路由与旧日志。
-  - `Core/LCOSHighResIcon.h/.m`（新增）：`+prepareForAppModel:`、`+cachedIconForBundleIdentifier:`、`+warmUpWithBundlePath:`；`kLCOSHighResIconScaleFactor=5.0`、`kLCOSHighResIconBasePoints=60.0`、`kLCOSHighResIconMinPixels=480.0`；串行队列 `com.ltyos.lcos.highresicon`（utility），结果不足最小像素不入缓存；`Background/LCOSShellController+Edge.m` 与 `UI/LCOSAppIconView.m` 取缓存图并记 `highRes=%d`。`Core/LCOSLaunchCoordinator.m` 在 fromLCOS 启动后 `prepareForAppModel:`、桌面空闲 1s `warmUpWithBundlePath:`。
-  - 删除清单：`LCOSHomeIconPopScale`/`LCOSHomeIconPopDuration`/`LCOSHomeIconShrinkDuration`/`LCOSHomeIconShrinkStartOfFade`/`LCOSHomeIconBounceDuration`/`LCOSHomeIconSettleHoldEnd`/`LCOSHomeIconSettleTotalDuration`、`playHomeSettle...`/`playHomeShrink...`/`playHomeBounce...`、key `lcos.home.icon.settle`/`lcos.home.icon.shrink`/`lcos.home.icon.bounce`、旧 `home icon settle/anim/bounce` 日志、`allowPop` 与四角/弹出判定函数、`taskState[@"radius"]`、热启动重锚额外 `FirstFrameDelay`；`Core/LCOSHighResIcon.m` 五个无调用死类/形状（`LCOSHRFakeBundle`/`LCOSHRFakeAppRecord`/`LCOSHRFakeBundleIcon`/`LCOSHighResIconRecordProviderShape`/`LCOSHighResIconIFBundleShape`）及 `LCOSHighResIconBundleIconShape` 的 `-url`/`-makeResourceProviderOrignal` 声明。
-- **清理与文档**：同步 `docs/INDEX.md`、`docs/01-architecture.md`、`docs/02-mechanisms.md`、`docs/03-lessons.md`、`docs/05-history.md`（本版真机状态 `[待真机验证]`）。
+- **A 圆角**：正常全屏落定先见 `guest corner zero scheduled radius=0 delay=0.50s reason=fullscreen-...`，0.5s 后见 `guest corner zero apply radius=0 reason=fullscreen-... delay=0.50s`，随后才是 `host corner ack ... radius=0.0`；落地后 0.5s 内客窗口应保持 62。`edge-cancel` 应看到 0.20s 回弹期间不再立即归零，回弹完成后 0.5s 才 apply；`edge-rejected` 仍立即写 0。若中途新手势/新出场/回桌面/切后台/任务退出，应只看到旧 pending 被取消或 `guest corner zero skipped reason=... (...)`，不出现迟到的 0 覆盖当前契约。
+- **B 启动跟飞**：三段路径分别应见 `launch icon follow start reason=hot-tap`（点击即起）、`cold-kickoff`（冷启动起播）、`hot-start` 或 `hot-resume`（热启动落地/恢复）；日志带 `pageStart`、`animatePage`、`iconSide`、`from`、`to=1.000`、`alphaDone`、`delayToOpaque`、`begin`。卡片 alpha 到 1 时应见 `launch icon follow reset reason=card-opaque`，随后 `LCOS Launcher: launch icon follow landing=...`。冷启动交接应有 `LCOS Launch: cover backdrop hidden=1 reason=launch-icon-follow`，reset 时 `hidden=0`。`desktop handoff ... delay=...ms` 与 `cover handoff ... delay=...ms` 的 delay 应与 `beginTime-now` 一致（不再固定 0）；当前页无图标/找不到窗口应有 `skipped`。
+- **C 局部阴影**：每个图标应有 `LCOS AppIcon: local shadow app=... luma=... shadow=%d rect=...`；`luma≥0.30` 时 `shadow=1`，否则 `shadow=0`。换壁纸、切页、页缩放回到 1.0 应重新打印该行；换壁纸前会先失效亮度网格缓存，不应沿用上一张壁纸值。
+- **D 高清清理**：源码与日志中不再出现 `LCOSHighResIcon`、`high-res`、`highRes=`；`LCOSShell: home follow` 只保留 `icon/from/landing/fadeStart/pageScale/duration/bounce/samples/maxCenterErr/maxWidthErr/model`。
 
-## 4. 建议：有没有更好替代方案
+## 4. 真机验收点（`[待真机验证]`）
 
-- 圆角不在宿主裁切：宿主任务层一直不裁切，圆角只归客窗口一个所有者，避免出现宿主 0/客 62 或反之的两套圆角打架；全屏落定 0 与卡片 62 都由客进程自己落窗，宿主只负责在几何改变前确认回执，超时计时上限保证手势不被卡死。
-- 等回执不用无上限轮询：轮询只等 40/60ms（每 2ms 一次、过半重发一次通知），超时记日志后继续；真机若出现手势起点发涩，可再考虑把回执等待改成异步、几何延迟一帧起手，但本版不做。
-- 跟飞不用“副本+近似缩放”：直接改真实图标的 layer transform，以解析出的卡片中心/宽度为唯一目标，每帧自检误差写日志；这样桌面页缩放与模糊退去同一时钟推进，图标在页面缩放后的视觉位置仍严格等于卡片。代价是只对当前页可见图标生效，当前页找不到仍走中心收缩。
-- 高清图标不阻塞起播：生成放在工具队列，缓存上限 2，只有达标结果入缓存；不重复安装 IconServices swizzle，只复用 LiveContainer 的入口；失败/未就绪立刻回退原图，起播路径只多一次 O(1) 判断。
-- 不把全屏 0 圆角做成客进程 ~0.08s 过渡动画：本版先直接切，若真机在落地瞬间看到可见跳变，再按计划只在客进程加短过渡遮掉，不在宿主另做一套。
-
-## 5. 其他建议与真机验证
-
-- 版本：v1.0.204。改动文件：`RELEASE_VERSION`、`RELEASE_NOTES.md`、`Background/LCOSBackgroundView.h/.m`、`Background/LCOSShellController+Edge.m`、`Background/LCOSShellController+Private.h`、`Background/LCOSShellController.m`、`Core/LCOSAppearanceBridge.h/.m`、`Core/LCOSHighResIcon.h/.m`（新增）、`Core/LCOSLaunchCoordinator.h/.m`、`UI/LCOSAppIconView.h/.m`、`UI/LCOSGrid.h/.m`、`UI/LCOSLaunchTimeline.h`、`UI/LCOSLauncherView.h/.m`、`docs/INDEX.md`、`docs/01-architecture.md`、`docs/02-mechanisms.md`、`docs/03-lessons.md`、`docs/05-history.md`。
-- 真机验收点：
-  1. **A 全屏圆角 0**：冷启动、热启动、后台点卡回应用、露出式兜底落地后，客应用四角只有物理屏弧线、无 62 圆角露底/漏光；点卡/起手/回桌面过渡与卡片仍是 62 圆角。日志有对应 `host corner ack reason=... radius=0.0` 与起手 `radius=62.0`，不再有全屏后 `radius=62.0` 的残留。
-  2. **A 手势与拒绝分支**：边缘手势起手前见 `radius=62.0` 回执；取不到可信 stage 时 `edge begin rejected (no verified task stage)` 后立即写 0，应用仍全屏 0 圆角不残留 62。
-  3. **B 热启动 pending**：控制中心返回快速热启动，日志顺序 `hot appearance pending` → `hot launch hold installed` → `hot appearance resumed after scene activated` → `hot appearance timeline rebased ... oldBegin=... newBegin=...`（`newBegin` 与恢复时刻一致，不再晚 50ms）→ `task animation armed` → `task animation started ... presented scale` 非 1.000；恢复即起播、可见从图标放大、无停顿感。
-  4. **C 回桌面真实图标跟飞**：60fps 录屏逐帧量当前页真实图标的视觉中心/宽度，与卡片误差 ≤2pt；t=0.28s 卡片与图标同到 0.94 倍图标位、页面 1.0、模糊 0；0.28–0.41s 图标 0.13s easeOut 回弹到 1.0；无裁切/重影/残留，名称标签不缩放，飞行中图标阴影消失、落地恢复。日志 `home follow ... maxCenterErr/maxWidthErr` 接近 0、`highRes=1`。
-  5. **C 高清图标**：桌面图标在放大/跟飞时明显更清晰；日志 `LCOS Icon: high-res ... ready=1` 或 `services swizzle installed=1`；若入口不可用/失败应看到 `installed=0 ... reason=no-entry` 或 `high-res FAILED ... reason=services`，图标回退原图且不影响启动。
-  6. **C 边界**：当前页找不到该应用图标仍走 `home shrink center`（中心收缩、不回弹）；跟飞期间换页/隐藏桌面/点击应用/再启动，图标动画与层级能复位（`resetHomeIconAnimations`），不残留缩放或置顶。
-  7. **不回归**：冷启动带/不带启动图、正常热启动（无 pending 无 hold/rebase）、后台卡片、应用内横滑、回桌面后再次打开，既有表现不回归；注意观察圆角回执等待是否造成手势起点卡顿、全屏切 0 是否有可见跳变（如出现需按计划在客进程加短过渡）。
-- 未修改项：v1.0.202 式“未激活就直接起播”、冷启动与已激活热启动的 0.05s 首帧空档、卡片 440×956、桌面页 0.93→1.0 EaseOut、无图标回桌面路径、56.4ms 主线程抖动；不提前揭盖、不建占位卡。
-- 真机回报前统一标记 `[待真机验证]`，不写 `[已真机验证]`。
+1. **A 全屏落定**：冷启动、热启动、露出式兜底落地后，全屏应用四角先保持 62 圆角约 0.5s，再归零只留物理屏弧线，切换不生硬、无漏光；日志能看到 `scheduled ... delay=0.50s` 与 0.5s 后的 `apply ... radius=0`，且 `host corner ack` 的 0 恰好出现在 apply 之后。
+2. **A 手势回弹与拒绝**：边缘滑出后取消回弹，回弹期间四角保持 62，回弹结束后再延迟 0.5s 归零；`edge-rejected` 仍立即 0，不残留 62。回弹中切后台/回桌面/再次点击应用，不出现迟到归零把当前卡片或新任务写方。
+3. **B 启动真实图标**：冷启动、普通热启动、控制中心返回 pending 热启动三种路径，真实桌面图标从点击/恢复开始就在卡片下层随卡片同时间轴放大，全程不缩小、不回弹、不飞回；卡片变不透明后图标复位、名称标签与阴影恢复、无残留缩放/置顶。冷启动交接时不再看到 cover 快照盖住真实图标；桌面页 0.93、模糊、cover handoff 与卡片同一 `beginTime`，不提前也不拖后。
+4. **B 边界**：当前页找不到该应用图标时仍走原卡片路径（有 `skipped` 日志）；启动跟飞期间切页、隐藏桌面、回桌面、再点其他应用，图标动画与层级能复位；重置后 `cover backdrop hidden=0`。
+5. **C 局部文字阴影**：在浅色/亮壁纸上的图标名称出现黑色柔边阴影，暗色壁纸不加阴影；同一张深浅混合壁纸上，亮处图标有阴影、暗处没有。换壁纸、切页、页缩放回 1.0 后阴影随局部亮度刷新；空白壁纸/无效区域不加阴影；文字仍单行截断、布局与字号不变。
+6. **D 高清删除无回归**：回桌面只用真实桌面图标，跟飞与 0.13s 回弹表现不回归；代码不再引用 `LCOSHighResIcon`，启动路径不再异步预热或查询高清缓存，日志无 `highRes` 字段。
+7. **不回归**：冷启动带/不带启动图、普通热启动（无 pending）、后台卡片、应用内横滑、回桌面后再次打开、无图标回桌面路径均保持既有表现；圆角延迟不造成手势起点发涩或新任务被旧 pending 写 0。真机回报前统一标记 `[待真机验证]`，不写 `[已真机验证]`。

@@ -1,0 +1,27 @@
+#pragma once
+
+#import <UIKit/UIKit.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+/// 局部文字阴影亮度判据（v1.0.205）：标签区域壁纸线性平均亮度 ≥ 0.30 判为偏亮。
+FOUNDATION_EXPORT const CGFloat kLCOSLocalTextShadowLumaThreshold;
+
+/// 壁纸局部亮度采样：壁纸按 ScaleAspectFill 裁成 64×64 的 sRGB 网格，逐格转线性亮度后缓存。
+@interface LCOSLocalTextShadow : NSObject
+
+/// 壁纸更换/清除后调用；下次采样时按新壁纸重建 64×64 亮度网格。
++ (void)invalidateCachedWallpaper;
+
+/// 取标签屏幕矩形（自动向外扩 2pt）内壁纸的平均线性亮度（0..1）。
+/// 无壁纸、无窗口、矩形无效或清除壁纸时返回 0。
++ (CGFloat)averageLumaForScreenRect:(CGRect)screenRect
+                             window:(nullable UIWindow *)window
+                      wallpaperView:(nullable UIImageView *)wallpaperView;
+
+/// 局部平均亮度是否达到需要黑色柔边阴影的阈值。
++ (BOOL)needsShadowForLuma:(CGFloat)luma;
+
+@end
+
+NS_ASSUME_NONNULL_END

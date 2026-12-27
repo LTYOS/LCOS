@@ -16,6 +16,7 @@
 #import "LCOSVirtualWindowCoordinator.h"
 #import "LCOSAppearanceBridge.h"
 #import "LCOSWallpaper.h"
+#import "LCOSLocalTextShadow.h"
 
 // 桌面这层模糊的半径：只在这个文件里用（后台背景就是它，见下面的注释）。
 static const CGFloat kLCOSDesktopBlurRadius = 26.0;
@@ -83,6 +84,7 @@ static const CGFloat kLCOSDesktopBlurRadius = 26.0;
     [[LCOSLogManager sharedManager] forceLog:@"LCOS Launcher: grid allocation stage"];
     self.grid = [[LCOSGrid alloc] initWithFrame:self.pageContainer.bounds];
     self.grid.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    self.grid.wallpaperView = self.wallpaperView;
     __weak typeof(self) weakLauncher = self;
     self.grid.onAppTapped = ^(LCOSAppModel *appModel) {
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Launcher: app tapped - %@", appModel.displayName]];
@@ -144,6 +146,9 @@ static const CGFloat kLCOSDesktopBlurRadius = 26.0;
     UIImage *img = [[LCOSWallpaper shared] currentWallpaper];
     self.wallpaperView.image = img;
     self.wallpaperView.backgroundColor = img ? nil : [UIColor systemBackgroundColor];
+    // 壁纸换了：清掉 64×64 亮度缓存，按新壁纸重算标签局部阴影（清空壁纸则关阴影）。
+    [LCOSLocalTextShadow invalidateCachedWallpaper];
+    if (self.grid) [self.grid refreshLocalTextShadows];
 }
 
 - (void)viewDidLayoutSubviews {
@@ -215,8 +220,32 @@ static const CGFloat kLCOSDesktopBlurRadius = 26.0;
     return found;
 }
 
+- (BOOL)playLaunchFollowForAppModel:(LCOSAppModel *)appModel
+                          animation:(CAKeyframeAnimation *)animation
+                        landingTime:(CFTimeInterval)landingTime
+                      totalDuration:(CFTimeInterval)totalDuration {
+    LCOSGrid *grid = self.grid;
+    BOOL found = NO;
+    if (appModel && animation && grid) {
+        found = [grid playLaunchFollowForAppModel:appModel animation:animation
+                                      landingTime:landingTime totalDuration:totalDuration];
+    }
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Launcher: launch icon follow landing=%.0fms total=%.0fms found=%d pageScale=%.3f t=%.3f",
+        landingTime * 1000.0, totalDuration * 1000.0, found, self.pageScale, CACurrentMediaTime()]];
+    return found;
+}
+
 - (void)resetHomeIconAnimations {
     [self.grid resetHomeIconAnimations];
+}
+
+- (void)resetHomeIconAnimationsPreservingLaunchFollow {
+    [self.grid resetHomeIconAnimationsPreservingLaunchFollow];
+}
+
+- (void)resetLaunchIconAnimations {
+    [self.grid resetLaunchIconAnimations];
 }
 
 // 整页失焦用的模糊层：挂在最上面，盖住壁纸、图标、dock；不接收触摸。
@@ -247,12 +276,16 @@ static const CGFloat kLCOSDesktopBlurRadius = 26.0;
 }
 
 - (void)setBackdropBlurProgress:(CGFloat)progress animated:(BOOL)animated duration:(NSTimeInterval)duration {
+    [self setBackdropBlurProgress:progress animated:animated duration:duration delay:0];
+}
+
+- (void)setBackdropBlurProgress:(CGFloat)progress animated:(BOOL)animated duration:(NSTimeInterval)duration delay:(NSTimeInterval)delay {
     CGFloat clamped = MAX(0.0, MIN(1.0, progress));
     self.backdropBlurProgress = clamped;
     UIVisualEffectView *blur = self.backdropBlurView;
     if (!blur) return;
     if (animated && duration > 0.001) {
-        [UIView animateWithDuration:duration delay:0
+        [UIView animateWithDuration:duration delay:MAX(0.0, delay)
              options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
                           animations:^{ blur.alpha = clamped; }
                           completion:nil];
@@ -263,11 +296,16 @@ static const CGFloat kLCOSDesktopBlurRadius = 26.0;
 
 - (void)updatePageScale:(CGFloat)scale {
     CGFloat clamped = MAX(0.5, MIN(1.0, scale));
+    BOOL wasFullPage = fabs(_pageScale - 1.0) < 0.002;
     _pageScale = clamped;
     UIView *container = self.pageContainer;
     if (!container) return;
     // 容器本身就是全屏，绕自己的中心缩放等于绕屏幕中心缩放。
     container.transform = CGAffineTransformMakeScale(clamped, clamped);
+    // 回到 1.0（差值 <0.002）后标签屏幕位置才与桌面静止态一致，重算局部文字阴影。
+    if (!wasFullPage && fabs(clamped - 1.0) < 0.002) {
+        [self.grid refreshLocalTextShadows];
+    }
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
