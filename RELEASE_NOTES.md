@@ -23,7 +23,7 @@
   - 新增日志：`guest corner zero scheduled radius=0 delay=%.2fs reason=%@`、`guest corner zero skipped reason=%@ (%@)`、`guest corner zero apply radius=0 reason=%@ delay=%.2fs`。
 - **B 启动真实图标跟飞**
   - `Core/LCOSLaunchCoordinator.m`：新增 `startLaunchIconFollowForModel:animatePage:reason:` 与 `resetLaunchIconFollowWithReason:`，接入 `hot-tap`、`cold-kickoff`、`hot-start`、`hot-resume`；`beginDesktopHandoffVisuals` 以 `delay=MAX(0, beginTime-now)` 推迟桌面页缩放、模糊和 cover handoff；冷启动 `desktopInHostWindow` 时调用 `setHandoffBackdropHidden:YES`，reset 时恢复。
-  - `UI/LCOSLaunchCoverWindow.h/.m`：新增 `startHandoffVisualsIfNeededWithDelay:` 与 `setHandoffBackdropHidden:`；封面快照层的桌面页缩放/模糊延后到卡片 `beginTime`。
+  - `UI/LCOSLaunchCoverWindow.h/.m`：新增 `startHandoffVisualsIfNeededWithDelay:` 与 `setHandoffBackdropHidden:`；封面快照层的桌面页缩放/模糊延后到卡片 `beginTime`；删除旧无延迟 `startHandoffVisualsIfNeeded` 入口，统一只保留延迟版本。
   - `UI/LCOSAppIconView.h/.m`：新增启动图标跟飞播放/复位接口，记录浮起状态、代次与 key `lcos.launch.icon.follow`；`restoreHomeIconChrome` 改为回桌面/启动共用的 `restoreFollowChromeIfNeeded`。
   - `UI/LCOSGrid.h/.m`、`UI/LCOSLauncherView.h/.m`：新增按应用定位当前页图标、播放启动跟飞与复位接口；在隐藏桌面时保留启动跟飞、只清回桌面动画。
   - `Core/LCOSCore.h`、`Core/LCOSCore+Lifecycle.m`、`Core/LCOSCore+Window.m`：`resetLaunchIconFollowWithReason:` 接入启动跟飞复位点（回桌面/后台/新出场/失败/隐藏桌面），隐藏桌面改用保留启动跟飞的复位路径。
@@ -36,7 +36,7 @@
   - 删除 `Core/LCOSHighResIcon.h`、`Core/LCOSHighResIcon.m`。
   - 删除 `LCOSLaunchCoordinator` 对 `LCOSHighResIcon` 的 import、启动后 `prepareForAppModel:` 与桌面空闲 1s `warmUpWithBundlePath:` 预热。
   - 删除 `UI/LCOSAppIconView` 的高清取图分支与 `restoreHomeIconChrome`；删除 `UI/LCOSGrid`、`Background/LCOSShellController+Edge` 的高清缓存查询与 `highRes=%d` 日志。
-  - 删除清单：`Core/LCOSHighResIcon.h/.m`、`LCOSHighResIcon` 全部调用与预热、`UI/LCOSAppIconView` 高清取缓存图分支、`restoreHomeIconChrome`、`LCOS Launcher: home follow ... highRes=%d` 字段、`LCOS Icon: high-res ...` / `LCOS HighRes ...` 日志；`LCOSShell: home follow icon=...` 不再有 `highRes` 字段。
+  - 删除清单：`Core/LCOSHighResIcon.h/.m`、`LCOSHighResIcon` 全部调用与预热、`UI/LCOSAppIconView` 高清取缓存图分支、`restoreHomeIconChrome`、`UI/LCOSLaunchCoverWindow` 旧无延迟 `startHandoffVisualsIfNeeded` 入口、`LCOS Launcher: home follow ... highRes=%d` 字段、`LCOS Icon: high-res ...` / `LCOS HighRes ...` 日志；`LCOSShell: home follow icon=...` 不再有 `highRes` 字段。
 - **未改项**：冷/热启动 0.34s 时间轴、卡片 440×956、0.12s 揭盖淡出、落地 hold、桌面页 0.93→1.0、后台卡片/页面曲线、无图标中心收缩、回桌面 0.28s 跟飞＋0.13s 回弹、`edge-rejected` 立即 0；不提前揭盖、不建占位卡。
 - **文档同步**：`docs/INDEX.md`、`docs/01-architecture.md`、`docs/02-mechanisms.md`、`docs/03-lessons.md`、`docs/05-history.md`；`docs/03-lessons.md` 压缩为 14,292 bytes（不超过上一版 14,327 bytes）。
 - 版本：`RELEASE_VERSION` 更新为 1.0.205；`RELEASE_NOTES.md` 整文件替换为本正文。改动文件：`RELEASE_VERSION`、`RELEASE_NOTES.md`、`Background/LCOSShellController+Edge.m`、`Background/LCOSShellController+Private.h`、`Background/LCOSShellController.m`、`Core/LCOSCore+Lifecycle.m`、`Core/LCOSCore+Window.m`、`Core/LCOSCore.h`、`Core/LCOSLaunchCoordinator.h`、`Core/LCOSLaunchCoordinator.m`、`UI/LCOSAppIconView.h`、`UI/LCOSAppIconView.m`、`UI/LCOSGrid.h`、`UI/LCOSGrid.m`、`UI/LCOSLaunchCoverWindow.h`、`UI/LCOSLaunchCoverWindow.m`、`UI/LCOSLauncherView.h`、`UI/LCOSLauncherView.m`、`UI/LCOSLocalTextShadow.h`（新增）、`UI/LCOSLocalTextShadow.m`（新增）；删除 `Core/LCOSHighResIcon.h`、`Core/LCOSHighResIcon.m`。
