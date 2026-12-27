@@ -149,6 +149,10 @@
 /// 日志前缀：LCOSShell / NativeShell。
 - (NSString *)name;
 - (LCOSTaskRegistry *)tasks;
+/// v1.0.204：把圆角写到任务对应的客进程窗口，并在 timeout>0 时等客进程回执
+/// （有上限，超时/无线索时记录后返回 NO，调用方继续，不能卡住手势）。
+- (BOOL)requestGuestCornerRadius:(CGFloat)radius forTask:(UIView *)task
+                          reason:(NSString *)reason timeout:(CFTimeInterval)timeout;
 /// 边缘手势与转场（实现在 +Edge）。热区几何不在这里，永远留在 overlay 原位。
 - (void)handleEdge:(UIPanGestureRecognizer *)gesture;
 - (void)armEdgeTransition;
