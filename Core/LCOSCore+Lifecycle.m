@@ -321,6 +321,7 @@
 - (BOOL)hideLauncher {
     if (!self.isLauncherVisible || self.launcherTransitionActive) return NO;
     self.launcherTransitionActive = YES;
+    [LCOSLaunchCoordinator resetLaunchIconFollowWithReason:@"hide-launcher"];
     [self.launcherView resetHomeIconAnimations];
     [self setLauncherRoundedCorners:YES];
     
@@ -345,7 +346,8 @@
 - (BOOL)hideLauncherForLaunchHandoff {
     if (!self.isLauncherVisible) return NO;
     self.launcherDismissActive = NO;
-    [self.launcherView resetHomeIconAnimations];
+    // 启动交接只清回桌面跟飞，保留正在进行的启动图标跟飞（v1.0.205）。
+    [self.launcherView resetHomeIconAnimationsPreservingLaunchFollow];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"LCOSCore: hideLauncher (launch handoff) t=%.3f", CACurrentMediaTime()]];
     [self finishHidingLauncherPreservingState:YES];
