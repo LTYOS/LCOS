@@ -333,10 +333,6 @@ static const CGFloat kLCOSCoverBlurRadius = 26.0;
         curtain.opaqueBase ? @"opaque" : @"transparent", CACurrentMediaTime()]];
 }
 
-- (void)startHandoffVisualsIfNeeded {
-    [self startHandoffVisualsIfNeededWithDelay:0];
-}
-
 - (void)startHandoffVisualsIfNeededWithDelay:(CFTimeInterval)delay {
     if (!self.prepared || self.handoffVisualsStarted) return;
     self.handoffVisualsStarted = YES;
