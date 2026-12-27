@@ -466,10 +466,17 @@ static void LCOSLaunchStepClear(void) {
 //   - 回调只认安装时发的 LCOSLaunchAnimationToken（身份 + generation + cold），旧组/旧 token
 //     的 start/stop 一律丢弃并记日志；主动撤销前先失效 token；
 //   - 只有 finished=YES 才算落地；finished=NO 只记日志丢弃，未落地由壳层 4s 兜底露出。
+// v1.0.203：热启动 pending（目标 scene 未激活）时，task 上先只挂动画组首帧 hold
+// （独立 key、远未来 beginTime、无 token/delegate，不参与落地回调）；scene 激活后
+// 时间轴按恢复时刻重锚（tapTime=now、beginTime=now+FirstFrameDelay），再用正式组
+// 原子替换 hold。冷启动与正常热启动路径不变。
 // 时长、最小卡片、淡入段都在 UI/LCOSLaunchTimeline.h：冷卡、热 task、桌面页缩放、回桌面
 // 落地只认那一个真源。这里只留采样密度。
 static const NSInteger kLCOSCurtainSteps = 30;   // 11ms 一个采样，比 120Hz 还密
 static NSString *const LCOSLaunchTaskAnimationKey = @"lcos.launch.task.group";
+// 热启动 pending：目标 scene 未激活时先把 task 固定在动画组首帧；它与正式动画组分两个 key，
+// 恢复/取消/新点击时按各自职责撤掉，绝不把 hold 当正式动画回调落地。
+static NSString *const LCOSLaunchTaskHoldKey = @"lcos.launch.task.hold";
 
 /// 一组 CA 关键帧（三个 keyPath 共用同一组 keyTimes / duration / beginTime）。
 /// opacity 走行程淡入曲线（冷卡与热 task 同一套）；removedOnCompletion=YES 让撤组后只剩模型终点。
@@ -586,6 +593,14 @@ static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fr
 }
 
 - (void)beginTap {
+    // 旧一轮若是热启动 pending，task.layer 上还挂着首帧 hold；reset 会丢掉 task 引用，
+    // 这里先按旧 task 撤掉，避免新点击/兜底重起后旧 task 永远停在 hold 首帧。
+    UIView *oldTask = (self.active && !self.cold) ? self.task : nil;
+    if (oldTask && [oldTask.layer animationForKey:LCOSLaunchTaskHoldKey]) {
+        [oldTask.layer removeAnimationForKey:LCOSLaunchTaskHoldKey];
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Launch: hot launch hold discarded t=%.3f", CACurrentMediaTime()]];
+    }
     [self reset];
     self.active = YES;
     self.tapTime = CACurrentMediaTime();
@@ -652,17 +667,20 @@ static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fr
                                                        token);
     if (!group) {
         [self invalidateTokenWithReason:@"group-build-failed"];
+        [task.layer removeAnimationForKey:LCOSLaunchTaskHoldKey];
         return;
     }
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
+    // 先把 pending 首帧 hold 撤掉，再写模型、挂正式组：同一事务内完成，不露空帧。
+    [task.layer removeAnimationForKey:LCOSLaunchTaskHoldKey];
     // 模型恒全屏：动画组自带 beginTime/fillMode；removedOnCompletion=YES，任何时刻撤组
     // 或动画自然结束后，图层只剩全屏终点。
     task.layer.transform = CATransform3DIdentity;
     task.layer.position = self.toCenter;
     task.layer.opacity = 1.0f;
-    [CATransaction commit];
     [task.layer addAnimation:group forKey:LCOSLaunchTaskAnimationKey];
+    [CATransaction commit];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"LCOS Launch: task animation armed from=%@ scale=%.3f to=%@ begin=%.3f total=%.2fs gen=%lu t=%.3f",
         NSStringFromCGPoint(self.fromCenter), self.fromScale, NSStringFromCGPoint(self.toCenter),
@@ -985,6 +1003,8 @@ static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fr
     LCOSLaunchTimelineState *timeline = [LCOSLaunchTimelineState sharedState];
     CFTimeInterval now = CACurrentMediaTime();
     // 点击回调一定先到；万一没有 anchor（例如原生入口/兜底），就现场起一条。
+    // 0.8 秒门槛只是非 pending 兜底；pending 恢复时 Shell 会先 rebase 时间轴，
+    // tapTime 重置为 now、beginTime=now+FirstFrameDelay，不会在装上动画组时就已经过期。
     if (!timeline.active || timeline.cold || timeline.beginTime <= 0 || now - timeline.tapTime > 0.8) {
         [timeline beginTap];
         timeline.cold = NO;
@@ -995,6 +1015,64 @@ static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fr
     timeline.fromScale = fromScale;
     timeline.toCenter = toCenter;
     [timeline startHotAnimation];
+}
+
++ (void)holdHotLaunchStartForTask:(UIView *)task
+                       fromCenter:(CGPoint)fromCenter
+                        fromScale:(CGFloat)fromScale
+                         toCenter:(CGPoint)toCenter {
+    if (LCOSLaunchVisualsDisabled || !task) return;
+    LCOSLaunchTimelineState *timeline = [LCOSLaunchTimelineState sharedState];
+    if (!timeline.active || timeline.cold || timeline.beginTime <= 0) {
+        // scene 未激活时走到这里说明没有可用点击锚（正常点击路径一定会先 noteLaunchTap）。
+        // 就地起一条热启动时间轴，等 scene 激活时再 rebase 正式起播；不能拿过期锚硬等。
+        [timeline beginTap];
+        timeline.cold = NO;
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Launch: hot launch hold timeline without anchor begin=%.3f t=%.3f",
+            timeline.beginTime, CACurrentMediaTime()]];
+    }
+    timeline.task = task;
+    timeline.landed = NO;
+    timeline.fromCenter = fromCenter;
+    timeline.fromScale = fromScale;
+    timeline.toCenter = toCenter;
+    // 远未来 beginTime + fillMode=Both：hold 只显示动画组第 0 帧，不会自己往前走；
+    // 不放 delegate/token，不参与落地回调。等恢复时整条 timeline 重锚再装正式组。
+    CFTimeInterval holdBegin = CACurrentMediaTime() + 1.0e7;
+    CAAnimationGroup *hold = LCOSLaunchAnimationGroup(fromCenter, fromScale, toCenter,
+                                                       timeline.duration, kLCOSCurtainSteps,
+                                                       holdBegin, nil);
+    if (!hold) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Launch: hot launch hold build failed from=%@ scale=%.3f t=%.3f",
+            NSStringFromCGPoint(fromCenter), fromScale, CACurrentMediaTime()]];
+        return;
+    }
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    [task.layer removeAnimationForKey:LCOSLaunchTaskHoldKey];
+    [task.layer addAnimation:hold forKey:LCOSLaunchTaskHoldKey];
+    [CATransaction commit];
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Launch: hot launch hold installed from=%@ scale=%.3f to=%@ begin=%.3f t=%.3f",
+        NSStringFromCGPoint(fromCenter), fromScale, NSStringFromCGPoint(toCenter),
+        holdBegin, CACurrentMediaTime()]];
+}
+
++ (void)rebaseHotLaunchTimelineForPendingResume {
+    LCOSLaunchTimelineState *timeline = [LCOSLaunchTimelineState sharedState];
+    if (!timeline.active || timeline.cold) return;
+    CFTimeInterval now = CACurrentMediaTime();
+    CFTimeInterval oldBegin = timeline.beginTime;
+    CFTimeInterval pendingMs = oldBegin > 0 ? MAX(0.0, now - oldBegin) * 1000.0 : -1.0;
+    // 只重锚热启动时间轴：保留 active、cold=NO、landingObserver 与 task/几何，
+    // 让正式动画组从新的 now+FirstFrameDelay 起播，不再沿用点击那一刻的旧锚。
+    timeline.tapTime = now;
+    timeline.beginTime = now + LCOSLaunchTimelineFirstFrameDelay;
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Launch: hot appearance timeline rebased pending=%.0fms oldBegin=%.3f newBegin=%.3f t=%.3f",
+        pendingMs, oldBegin, timeline.beginTime, now]];
 }
 
 + (void)setLandingObserver:(nullable id<LCOSLaunchLandingObserver>)observer {
@@ -1017,7 +1095,10 @@ static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fr
     [timeline invalidateTokenWithReason:@"cancel-launch-curtain"];
     LCOSLaunchCurtain *curtain = timeline.curtain;
     UIView *task = timeline.task;
-    if (task) [task.layer removeAnimationForKey:LCOSLaunchTaskAnimationKey];
+    if (task) {
+        [task.layer removeAnimationForKey:LCOSLaunchTaskHoldKey];
+        [task.layer removeAnimationForKey:LCOSLaunchTaskAnimationKey];
+    }
     if (curtain) {
         [curtain.layer removeAllAnimations];
         [LCOSLaunchCoverWindow destroyCoverIfContainingCurtain:curtain];
