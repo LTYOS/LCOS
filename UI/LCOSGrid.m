@@ -8,6 +8,7 @@
 #import "LCOSAppModel.h"
 #import "LCOSLogManager.h"
 #import "LCOSLayout.h"
+#import <QuartzCore/QuartzCore.h>
 
 // 一个 appModel 在网格里最多对应一个图标；实例相同或 bundleIdentifier 相同都算命中。
 static BOOL LCOSAppIconMatchesModel(LCOSAppIconView *icon, LCOSAppModel *appModel) {
@@ -27,8 +28,14 @@ static BOOL LCOSAppIconMatchesModel(LCOSAppIconView *icon, LCOSAppModel *appMode
 @property (nonatomic, copy, readwrite, nullable) NSArray<LCOSAppModel *> *allApps;
 @property (nonatomic, assign) CGSize lastLayoutSize;
 @property (nonatomic, copy) NSDictionary<NSString *, NSNumber *> *lastLayoutValues;
+/// 回桌面跟飞时被临时提到页首的图标，以及它在原页里的子视图下标。
+@property (nonatomic, weak) LCOSAppIconView *homeFloatingIcon;
+@property (nonatomic, assign) NSUInteger homeFloatingOriginalIndex;
+/// 跟飞代次：totalDuration 后的 z-order 恢复只对最新一代生效。
+@property (nonatomic, assign) NSUInteger homeZOrderGeneration;
 - (CGRect)iconFrameForAppModel:(LCOSAppModel *)appModel page:(UIView *)pageView inView:(UIView *)view;
 - (LCOSAppIconView *)iconViewForAppModel:(LCOSAppModel *)appModel;
+- (void)restoreHomeFloatingIcon;
 @end
 
 @implementation LCOSGrid
@@ -243,34 +250,67 @@ static BOOL LCOSAppIconMatchesModel(LCOSAppIconView *icon, LCOSAppModel *appMode
     return [self iconFrameForAppModel:appModel page:pageView inView:view];
 }
 
-// 一个 appModel 在网格里最多对应一个 LCOSAppIconView；找不到返回 nil。
+// 只找当前页的图标：回桌面跟飞只认屏幕上那颗真实图标，别页同名图标不参与。
 - (LCOSAppIconView *)iconViewForAppModel:(LCOSAppModel *)appModel {
-    if (!appModel) return nil;
-    for (UIView *page in self.pages) {
-        for (UIView *subview in page.subviews) {
-            if (![subview isKindOfClass:LCOSAppIconView.class]) continue;
-            LCOSAppIconView *icon = (LCOSAppIconView *)subview;
-            if (LCOSAppIconMatchesModel(icon, appModel)) return icon;
-        }
+    if (!appModel || self.pages.count == 0) return nil;
+    NSInteger page = MAX(0, MIN((NSInteger)self.pages.count - 1, self.currentPage));
+    UIView *pageView = self.pages[(NSUInteger)page];
+    for (UIView *subview in pageView.subviews) {
+        if (![subview isKindOfClass:LCOSAppIconView.class]) continue;
+        LCOSAppIconView *icon = (LCOSAppIconView *)subview;
+        if (LCOSAppIconMatchesModel(icon, appModel)) return icon;
     }
     return nil;
 }
 
-// 回桌面图标本体的动画：真正的缩放挂在 LCOSAppIconView 的 tileView.layer 上，
-// 远边锚定与时间轴都由图标视图自己算；这里只负责按 appModel 找到那一颗。
-- (void)playHomeSettleForAppModel:(LCOSAppModel *)appModel
-                     landingScale:(CGFloat)landingScale
-                fadeStartFraction:(CGFloat)fadeStartFraction
-                     cardDuration:(CFTimeInterval)cardDuration
-                         allowPop:(BOOL)allowPop {
+// 把上一轮被提到页首的图标放回原下标（同页子视图只多不少：setApps 重建前会先 reset）。
+- (void)restoreHomeFloatingIcon {
+    LCOSAppIconView *icon = self.homeFloatingIcon;
+    self.homeFloatingIcon = nil;
+    if (!icon) return;
+    UIView *page = icon.superview;
+    if (!page) return;
+    NSUInteger count = page.subviews.count;
+    if (count == 0) return;
+    NSUInteger index = MIN(self.homeFloatingOriginalIndex, count - 1);
+    if ([page.subviews indexOfObject:icon] != index) {
+        [page insertSubview:icon atIndex:index];
+    }
+}
+
+// 回桌面图标跟随卡片（v1.0.204）：关键帧由 Edge 按卡片与页面轨迹采样好后传入，
+// 本方法只负责找当前页图标、临时抬升 z-order、播放、到总时长后按代次恢复 z-order。
+- (BOOL)playHomeFollowForAppModel:(LCOSAppModel *)appModel
+                        animation:(CAKeyframeAnimation *)animation
+                      landingTime:(CFTimeInterval)landingTime
+                    totalDuration:(CFTimeInterval)totalDuration {
     LCOSAppIconView *icon = [self iconViewForAppModel:appModel];
-    [icon playHomeSettleWithLandingScale:landingScale
-                      fadeStartFraction:fadeStartFraction
-                          cardDuration:cardDuration
-                               allowPop:allowPop];
+    if (!icon || !animation || !icon.superview) return NO;
+    // 上一轮跟飞若还占着页首（例如连点两次回桌面），先放回原位再抬当前图标。
+    [self restoreHomeFloatingIcon];
+    UIView *page = icon.superview;
+    NSUInteger originalIndex = [page.subviews indexOfObject:icon];
+    if (originalIndex == NSNotFound) return NO;
+    self.homeZOrderGeneration += 1;
+    NSUInteger generation = self.homeZOrderGeneration;
+    self.homeFloatingIcon = icon;
+    self.homeFloatingOriginalIndex = originalIndex;
+    [page bringSubviewToFront:icon];
+    [icon playHomeFollowWithAnimation:animation landingTime:landingTime];
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(MAX(0.0, totalDuration) * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        LCOSGrid *strongSelf = weakSelf;
+        if (!strongSelf || strongSelf.homeZOrderGeneration != generation) return;
+        [strongSelf restoreHomeFloatingIcon];
+    });
+    return YES;
 }
 
 - (void)resetHomeIconAnimations {
+    self.homeZOrderGeneration += 1;
+    [self restoreHomeFloatingIcon];
     for (UIView *page in self.pages) {
         for (UIView *subview in page.subviews) {
             if ([subview isKindOfClass:LCOSAppIconView.class]) {
