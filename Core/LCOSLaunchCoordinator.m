@@ -13,6 +13,7 @@
 #import "LCOSLaunchTimeline.h"
 #import "LCOSLauncherView.h"
 #import "LCOSLayout.h"
+#import "LCOSHighResIcon.h"
 #import <QuartzCore/QuartzCore.h>
 #import <objc/message.h>
 
@@ -170,6 +171,9 @@ static CFTimeInterval LCOSLaunchRequestTime = 0;
     if (![app prepareLaunch]) return;
     NSString *uuid = app.containerFolderName;
     BOOL fromLCOS = app.launchFromLCOSDesktop;
+    // v1.0.204：应用启动后在后台生成回桌面跟飞用的高清图标（不阻塞起播）。
+    // 只在从 LCOS 桌面打开时生成：回桌面才需要真实桌面图标跟飞。
+    if (fromLCOS) [LCOSHighResIcon prepareForAppModel:app];
     BOOL multitask = [self shouldUseMultitask:app];
     BOOL virtualLaunch = multitask && fromLCOS;
     NSInteger windowMode = -1;
@@ -468,8 +472,9 @@ static void LCOSLaunchStepClear(void) {
 //   - 只有 finished=YES 才算落地；finished=NO 只记日志丢弃，未落地由壳层 4s 兜底露出。
 // v1.0.203：热启动 pending（目标 scene 未激活）时，task 上先只挂动画组首帧 hold
 // （独立 key、远未来 beginTime、无 token/delegate，不参与落地回调）；scene 激活后
-// 时间轴按恢复时刻重锚（tapTime=now、beginTime=now+FirstFrameDelay），再用正式组
-// 原子替换 hold。冷启动与正常热启动路径不变。
+// 时间轴按恢复时刻重锚，再用正式组原子替换 hold。
+// v1.0.204：pending 恢复重锚时 beginTime 直接用 now（hold 已占住首帧，不再多留
+// FirstFrameDelay 的 50ms）；冷启动与正常热启动的 50ms 起点缓冲不变。
 // 时长、最小卡片、淡入段都在 UI/LCOSLaunchTimeline.h：冷卡、热 task、桌面页缩放、回桌面
 // 落地只认那一个真源。这里只留采样密度。
 static const NSInteger kLCOSCurtainSteps = 30;   // 11ms 一个采样，比 120Hz 还密
@@ -1004,7 +1009,8 @@ static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fr
     CFTimeInterval now = CACurrentMediaTime();
     // 点击回调一定先到；万一没有 anchor（例如原生入口/兜底），就现场起一条。
     // 0.8 秒门槛只是非 pending 兜底；pending 恢复时 Shell 会先 rebase 时间轴，
-    // tapTime 重置为 now、beginTime=now+FirstFrameDelay，不会在装上动画组时就已经过期。
+    // tapTime 重置为 now、beginTime=now（hold 已占首帧，不再加 FirstFrameDelay），
+    // 不会在装上动画组时就已经过期。
     if (!timeline.active || timeline.cold || timeline.beginTime <= 0 || now - timeline.tapTime > 0.8) {
         [timeline beginTap];
         timeline.cold = NO;
@@ -1067,9 +1073,10 @@ static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fr
     CFTimeInterval oldBegin = timeline.beginTime;
     CFTimeInterval pendingMs = oldBegin > 0 ? MAX(0.0, now - oldBegin) * 1000.0 : -1.0;
     // 只重锚热启动时间轴：保留 active、cold=NO、landingObserver 与 task/几何，
-    // 让正式动画组从新的 now+FirstFrameDelay 起播，不再沿用点击那一刻的旧锚。
+    // v1.0.204：pending 期间首帧 hold 已经占住屏幕，恢复后的正式动画组直接从 now 起播；
+    // 不再额外留 FirstFrameDelay（hold 已经替掉了这段首帧缓冲），也不再沿用点击那一刻的旧锚。
     timeline.tapTime = now;
-    timeline.beginTime = now + LCOSLaunchTimelineFirstFrameDelay;
+    timeline.beginTime = now;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"LCOS Launch: hot appearance timeline rebased pending=%.0fms oldBegin=%.3f newBegin=%.3f t=%.3f",
         pendingMs, oldBegin, timeline.beginTime, now]];
@@ -1149,6 +1156,17 @@ static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fr
         if (!strongLauncher || !strongLauncher.isViewLoaded || !strongLauncher.view.window) return;
         [self prewarmLaunchImagesForLauncher:strongLauncher];
     });
+    // v1.0.204：桌面空闲 1.0s 后预热高清图标服务（只装一次 swizzle，不碰图标就像原样）。
+    static BOOL highResIconWarmupScheduled = NO;
+    if (!highResIconWarmupScheduled) {
+        highResIconWarmupScheduled = YES;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            LCOSLauncherView *strongLauncher = weakLauncher;
+            if (!strongLauncher || !strongLauncher.isViewLoaded) return;
+            LCOSAppModel *firstApp = strongLauncher.grid.allApps.firstObject;
+            [LCOSHighResIcon warmUpWithBundlePath:firstApp.bundlePath];
+        });
+    }
 }
 
 + (void)prewarmLaunchCoverWindowForLauncher:(LCOSLauncherView *)launcher attempts:(NSInteger)attempts {
