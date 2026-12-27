@@ -26,15 +26,14 @@
 - (void)setBackdropBlurProgress:(CGFloat)progress animated:(BOOL)animated duration:(NSTimeInterval)duration;
 /// 应用图标在所有页里的矩形（换算到 view 坐标）；找不到返回 CGRectZero。
 - (CGRect)iconFrameForAppModel:(LCOSAppModel *)appModel inView:(UIView *)view;
-/// 回桌面图标本体的收缩动画（远边锚定、名称不动、CA 关键帧）。
+/// 回桌面图标本体的收尾动画（单一 settle 关键帧：淡出中段缩到落点比例并回中心，再回弹到 1.0；
+/// 远边预放大只在不透明段内、名称不动）。
 /// landingScale 是图标自身落点比例（如 0.94）；allowPop 只在卡片全程盖住放大后的图标时为 YES。
-- (void)playHomeShrinkForAppModel:(LCOSAppModel *)appModel
+- (void)playHomeSettleForAppModel:(LCOSAppModel *)appModel
                      landingScale:(CGFloat)landingScale
-              shrinkStartFraction:(CGFloat)shrinkStartFraction
-                         duration:(CFTimeInterval)duration
+                fadeStartFraction:(CGFloat)fadeStartFraction
+                     cardDuration:(CFTimeInterval)cardDuration
                          allowPop:(BOOL)allowPop;
-/// 回桌面落地后图标本体的回弹（0.94 → 1.0，单向，0.13 秒 ease-out）。
-- (void)playHomeBounceForAppModel:(LCOSAppModel *)appModel fromScale:(CGFloat)fromScale;
 /// 复位所有图标本体的回桌面动画与缩放（回桌面计算图标矩形前、隐藏桌面/重建图标前调用）。
 - (void)resetHomeIconAnimations;
 /// 应用图标在当前页的矩形（换算到 view 坐标）；当前页没有它返回 CGRectZero。

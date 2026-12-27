@@ -121,28 +121,32 @@ static BOOL LCOSHomeIconPopHiddenByCard(CGRect finalIcon,
     return YES;
 }
 
-// 回桌面 = 起播反向，**一条**曲线，总 0.28 秒：
+// 回桌面 = 起播反向，**一条**曲线，总 0.28 秒（任务缩放/桌面页/模糊/alpha 曲线不变）：
 //
 //   t=0     alpha 1，全屏，桌面页 0.93、模糊 1
 //   0–0.04s 图标本体只在卡片完全盖住它时做一次不可见的远边放大（1.0 → 1.05）；
-//           卡片盖不住（边缘/起手已很小）就跳过放大，直接中心缩到 0.94
-//   t≈0.7   alpha 1，缩到最小卡片（scale 0.25）——从这一档才开始淡
-//   t=0.28  alpha 0，缩到图标大小，图标本体同时从 1.05 缩到 0.94（名称标签不动）
-//   完成帧  图标本体从 0.94 长回 1.0（0.13 秒 ease-out），撤任务层，回桌面
+//           卡片盖不住（边缘/起手已很小）就跳过放大，保持 1.0
+//   t≈0.6–0.7 alpha 1，缩到最小卡片——从这一档才开始淡
+//   holdEnd 卡片淡出到中段（alpha≈0.5）时图标本体才开始可见收缩（1.05 → 0.94，0.10 秒 easeInOut，回中心）
+//   t=0.28  alpha 0，任务缩到图标位置并落地回桌面；图标收尾不跟任务一起结束，跨过落地继续播
+//   holdEnd+0.10s 图标到 0.94；holdEnd+0.23s 图标从 0.94 回弹到 1.0（0.13 秒 easeOut），名称标签全程不动
 //
 // v1.0.185 是两段 UIView（0.18 ease-in 到最小卡片 + 0.10 ease-out 到图标，alpha
 // 只淡到 0.25 再拍成 0）：两段速度在接缝处差 4 倍，最后 0.10 秒卡几乎不动、
 // 又在落地那一帧被拍掉——真机上就是"卡在图标大小停一下"。现在一整段走完，
 // alpha 单独挂一条关键帧（1 → 1 → 0，起点按行程反算），落点回到 0.94 倍图标；
-// 图标本体自己挂一条 CA 关键帧（远边放大 → 淡出起点缩回 → 落地回弹），名称不参与缩放。
+// v1.0.203 起图标本体只挂一条 settle 关键帧（预放大 → 保持到淡出中段 → 缩回 0.94 → 回弹到 1.0），
+// 不再等任务落地 completion 才起播回弹（那会让回弹比任务落地晚 324–356ms）。
 static NSString *const kLCOSHomeFadeKey = @"lcos.home.fade";
 static const CGFloat kLCOSHomeLandingScale = 0.94;
 
 // 回桌面总时长：桌面页缩放与背景模糊都用这同一个时长，落地那一帧三者同时到位。
 static const CFTimeInterval kLCOSHomeTotalDuration = 0.28;
 
-// 淡出起点：缩放走 easeInOut，要找"缩到最小卡片"的那一瞬间只能按行程反推。
-// 写死 0.7 之类的常数换个起点比例就会错，这里直接扫一遍同一条曲线。
+// 淡出起点：按 easeInOutCubic（LCOSLaunchTimelineEased）扫行程找"缩到最小卡片"的瞬间。
+// 注意 UIView 实际走的是 bezier easeInOut（kCAMediaTimingFunctionEaseInEaseOut），两者并不同曲线：
+// 真实淡出起点时卡片 scale≈0.279–0.307，不是 0.25。本版不改算法，这个近似值只用于 alpha 淡出起点
+// 与 allowPop 门槛（不参与卡片/图标几何）；后续若统一曲线要同时改图标收尾起点与真机验收。
 static CGFloat LCOSHomeFadeStartFraction(CGFloat fromScale, CGFloat toScale) {
     if (toScale >= LCOSLaunchTimelineMinCardScale) return 1.0;      // 落点还在最小卡片之上：没有淡出段
     if (fromScale <= LCOSLaunchTimelineMinCardScale + 0.001) return 0.0;  // 起手就已经很小：整段淡出
@@ -693,11 +697,12 @@ static CGFloat LCOSGestureProgressForScale(CGFloat scale, CGFloat cardScale) {
         //（以前只有走到本分支才透明，没进过后台时四角仍露宿主黑方角）。
         // 这段是我们自己在缩任务视图：原生回弹看门狗必须让路，收尾时再放开。
         [[LCOSVirtualWindowCoordinator shared] beginHostTransformHold];
-        // 图标本体的关键帧与任务同刻起播：t=0.28 任务落到图标位时它也正好停在 0.94。
-        [launcher playHomeShrinkForAppModel:homeModel
+        // 图标本体只挂一条 settle 关键帧：淡出中段开始缩、0.10 秒到 0.94、0.13 秒回弹到 1.0；
+        // 收尾跨过 t=0.28 的任务落地继续播，新一次打开/隐藏桌面由复位入口撤掉。
+        [launcher playHomeSettleForAppModel:homeModel
                                landingScale:iconLandingScale
-                        shrinkStartFraction:shrinkStartFraction
-                                   duration:kLCOSHomeTotalDuration
+                          fadeStartFraction:shrinkStartFraction
+                               cardDuration:kLCOSHomeTotalDuration
                                    allowPop:allowPop];
         UIView *fadingTask = self.activeTask;
         [UIView animateWithDuration:kLCOSHomeTotalDuration delay:0
@@ -712,8 +717,7 @@ static CGFloat LCOSGestureProgressForScale(CGFloat scale, CGFloat cardScale) {
             [fadingTask.layer removeAnimationForKey:kLCOSHomeFadeKey];
             [[LCOSVirtualWindowCoordinator shared] endHostTransformHold];
             [self returnHome];
-            // 图标落地：停在 0.94，从同一个 0.94 长回 1.0（单向，0.13 秒 ease-out）。
-            if (homeModel) [launcher playHomeBounceForAppModel:homeModel fromScale:iconLandingScale];
+            // 图标的上一条 settle 收尾仍挂在图标层上继续播到 1.0，不在这里另起回弹。
         }];
         // alpha 单独一条关键帧：实心缩到最小卡片那一档才开始淡，落地那一帧正好 0。
         LCOSInstallHomeAlphaFade(fadingTask, shrinkStartFraction, kLCOSHomeTotalDuration);

@@ -18,10 +18,11 @@ static const CGFloat kLCOSIconPressAlpha = 0.30;
 
 FOUNDATION_EXPORT CGFloat const LCOSHomeIconPopScale = 1.05;
 FOUNDATION_EXPORT CFTimeInterval const LCOSHomeIconPopDuration = 0.04;
+FOUNDATION_EXPORT CFTimeInterval const LCOSHomeIconShrinkDuration = 0.10;
 FOUNDATION_EXPORT CFTimeInterval const LCOSHomeIconBounceDuration = 0.13;
+FOUNDATION_EXPORT CGFloat const LCOSHomeIconShrinkStartOfFade = 0.5;
 
-static NSString *const kLCOSHomeIconShrinkKey = @"lcos.home.icon.shrink";
-static NSString *const kLCOSHomeIconBounceKey = @"lcos.home.icon.bounce";
+static NSString *const kLCOSHomeIconSettleKey = @"lcos.home.icon.settle";
 
 // 纯缩放 + 可选平移。anchorOffset 是图标中心到"远边"向量的反方向（远角相对中心的偏移）：
 // 缩放 s 时把中心挪 (1-s)*anchorOffset，远角就固定不动、只朝屏幕中心长/缩。
@@ -33,6 +34,17 @@ static CATransform3D LCOSHomeIconTransform(CGFloat scale, CGPoint anchorOffset) 
     t.m41 = (1.0 - scale) * anchorOffset.x;
     t.m42 = (1.0 - scale) * anchorOffset.y;
     return t;
+}
+
+FOUNDATION_EXPORT CFTimeInterval LCOSHomeIconSettleHoldEnd(CGFloat fadeStartFraction, CFTimeInterval cardDuration) {
+    CGFloat fadeStart = MAX(0.0, MIN(1.0, fadeStartFraction));
+    CGFloat holdFraction = fadeStart + LCOSHomeIconShrinkStartOfFade * (1.0 - fadeStart);
+    return MAX(0.0, cardDuration) * holdFraction;
+}
+
+FOUNDATION_EXPORT CFTimeInterval LCOSHomeIconSettleTotalDuration(CGFloat fadeStartFraction, CFTimeInterval cardDuration) {
+    return LCOSHomeIconSettleHoldEnd(fadeStartFraction, cardDuration) +
+        LCOSHomeIconShrinkDuration + LCOSHomeIconBounceDuration;
 }
 
 @interface LCOSAppIconView ()
@@ -127,89 +139,69 @@ static CATransform3D LCOSHomeIconTransform(CGFloat scale, CGPoint anchorOffset) 
                        center.y >= screenCenter.y ? halfH : -halfH);
 }
 
-- (void)playHomeShrinkWithLandingScale:(CGFloat)landingScale
-                   shrinkStartFraction:(CGFloat)shrinkStartFraction
-                              duration:(CFTimeInterval)duration
-                              allowPop:(BOOL)allowPop {
+- (void)playHomeSettleWithLandingScale:(CGFloat)landingScale
+                    fadeStartFraction:(CGFloat)fadeStartFraction
+                        cardDuration:(CFTimeInterval)cardDuration
+                             allowPop:(BOOL)allowPop {
     UIView *tile = self.tileView;
-    if (!tile || duration <= 0.0) return;
+    if (!tile || cardDuration <= 0.0) return;
     CGFloat endScale = MAX(0.01, landingScale);
-    CGFloat fadeStart = MAX(0.0, MIN(1.0, shrinkStartFraction));
-    CGFloat popFraction = LCOSHomeIconPopDuration / duration;
+    CGFloat fadeStart = MAX(0.0, MIN(1.0, fadeStartFraction));
+    CGFloat popFraction = LCOSHomeIconPopDuration / cardDuration;
     // 放大只允许发生在 0.04 秒内、且淡出不能在这之前开始；否则用户会看到 1.0→1.05。
     allowPop = allowPop && popFraction < 0.999 && popFraction <= fadeStart;
 
+    CFTimeInterval holdEnd = LCOSHomeIconSettleHoldEnd(fadeStart, cardDuration);
+    CFTimeInterval shrinkEnd = holdEnd + LCOSHomeIconShrinkDuration;
+    CFTimeInterval total = shrinkEnd + LCOSHomeIconBounceDuration;
+    if (total <= 0.0) return;
+
     CGPoint anchor = allowPop ? [self homeAnchorOffset] : CGPointZero;
-    CATransform3D endTransform = LCOSHomeIconTransform(endScale, CGPointZero);
+    CATransform3D startTransform = LCOSHomeIconTransform(1.0, anchor);
+    CATransform3D landingTransform = LCOSHomeIconTransform(endScale, CGPointZero);
+    CAMediaTimingFunction *linear = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear];
+    CAMediaTimingFunction *easeInOut = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+    CAMediaTimingFunction *easeOut = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
     CAKeyframeAnimation *anim = [CAKeyframeAnimation animationWithKeyPath:@"transform"];
-    anim.duration = duration;
+    anim.duration = total;
     anim.fillMode = kCAFillModeBoth;
     anim.removedOnCompletion = YES;
 
     if (allowPop) {
         CATransform3D popped = LCOSHomeIconTransform(LCOSHomeIconPopScale, anchor);
-        CAMediaTimingFunction *easeOut = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
-        if (fadeStart > popFraction + 0.001 && fadeStart < 0.999) {
-            anim.keyTimes = @[@0.0, @(popFraction), @(fadeStart), @1.0];
-            anim.values = @[
-                [NSValue valueWithCATransform3D:LCOSHomeIconTransform(1.0, anchor)],
-                [NSValue valueWithCATransform3D:popped],
-                [NSValue valueWithCATransform3D:popped],
-                [NSValue valueWithCATransform3D:endTransform],
-            ];
-            anim.timingFunctions = @[
-                easeOut,
-                [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear],
-                easeOut,
-            ];
-        } else {
-            anim.keyTimes = @[@0.0, @(popFraction), @1.0];
-            anim.values = @[
-                [NSValue valueWithCATransform3D:LCOSHomeIconTransform(1.0, anchor)],
-                [NSValue valueWithCATransform3D:popped],
-                [NSValue valueWithCATransform3D:endTransform],
-            ];
-            anim.timingFunctions = @[easeOut, easeOut];
-        }
-    } else {
-        anim.keyTimes = @[@0.0, @1.0];
-        anim.values = @[
-            [NSValue valueWithCATransform3D:LCOSHomeIconTransform(1.0, CGPointZero)],
-            [NSValue valueWithCATransform3D:endTransform],
+        // 0→0.04s 远边预放大；保持到卡片淡出中段；0.10s 缩回 0.94 并回中心；0.13s 回弹到 1.0。
+        anim.keyTimes = @[
+            @0.0,
+            @(LCOSHomeIconPopDuration / total),
+            @(holdEnd / total),
+            @(shrinkEnd / total),
+            @1.0,
         ];
-        anim.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+        anim.values = @[
+            [NSValue valueWithCATransform3D:startTransform],
+            [NSValue valueWithCATransform3D:popped],
+            [NSValue valueWithCATransform3D:popped],
+            [NSValue valueWithCATransform3D:landingTransform],
+            [NSValue valueWithCATransform3D:CATransform3DIdentity],
+        ];
+        anim.timingFunctions = @[easeOut, linear, easeInOut, easeOut];
+    } else {
+        // 1.0 保持到淡出中段；0.10s 缩回 0.94 并回中心；0.13s 回弹到 1.0。
+        anim.keyTimes = @[@0.0, @(holdEnd / total), @(shrinkEnd / total), @1.0];
+        anim.values = @[
+            [NSValue valueWithCATransform3D:startTransform],
+            [NSValue valueWithCATransform3D:startTransform],
+            [NSValue valueWithCATransform3D:landingTransform],
+            [NSValue valueWithCATransform3D:CATransform3DIdentity],
+        ];
+        anim.timingFunctions = @[linear, easeInOut, easeOut];
     }
 
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    [tile.layer removeAnimationForKey:kLCOSHomeIconShrinkKey];
-    [tile.layer removeAnimationForKey:kLCOSHomeIconBounceKey];
-    tile.layer.transform = endTransform;
-    [tile.layer addAnimation:anim forKey:kLCOSHomeIconShrinkKey];
-    [CATransaction commit];
-}
-
-- (void)playHomeBounceFromScale:(CGFloat)fromScale {
-    UIView *tile = self.tileView;
-    if (!tile) return;
-    CGFloat startScale = (fromScale > 0.0 && fromScale < 1.0) ? fromScale : 1.0;
-    CAKeyframeAnimation *bounce = [CAKeyframeAnimation animationWithKeyPath:@"transform"];
-    bounce.values = @[
-        [NSValue valueWithCATransform3D:LCOSHomeIconTransform(startScale, CGPointZero)],
-        [NSValue valueWithCATransform3D:CATransform3DIdentity],
-    ];
-    bounce.keyTimes = @[@0.0, @1.0];
-    bounce.duration = LCOSHomeIconBounceDuration;
-    bounce.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
-    bounce.fillMode = kCAFillModeBoth;
-    bounce.removedOnCompletion = YES;
-
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    [tile.layer removeAnimationForKey:kLCOSHomeIconShrinkKey];
-    [tile.layer removeAnimationForKey:kLCOSHomeIconBounceKey];
+    [tile.layer removeAnimationForKey:kLCOSHomeIconSettleKey];
     tile.layer.transform = CATransform3DIdentity;
-    [tile.layer addAnimation:bounce forKey:kLCOSHomeIconBounceKey];
+    [tile.layer addAnimation:anim forKey:kLCOSHomeIconSettleKey];
     [CATransaction commit];
 }
 
@@ -218,8 +210,7 @@ static CATransform3D LCOSHomeIconTransform(CGFloat scale, CGPoint anchorOffset) 
     if (!tile) return;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    [tile.layer removeAnimationForKey:kLCOSHomeIconShrinkKey];
-    [tile.layer removeAnimationForKey:kLCOSHomeIconBounceKey];
+    [tile.layer removeAnimationForKey:kLCOSHomeIconSettleKey];
     tile.layer.transform = CATransform3DIdentity;
     [CATransaction commit];
 }

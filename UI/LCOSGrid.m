@@ -258,21 +258,16 @@ static BOOL LCOSAppIconMatchesModel(LCOSAppIconView *icon, LCOSAppModel *appMode
 
 // 回桌面图标本体的动画：真正的缩放挂在 LCOSAppIconView 的 tileView.layer 上，
 // 远边锚定与时间轴都由图标视图自己算；这里只负责按 appModel 找到那一颗。
-- (void)playHomeShrinkForAppModel:(LCOSAppModel *)appModel
+- (void)playHomeSettleForAppModel:(LCOSAppModel *)appModel
                      landingScale:(CGFloat)landingScale
-              shrinkStartFraction:(CGFloat)shrinkStartFraction
-                         duration:(CFTimeInterval)duration
+                fadeStartFraction:(CGFloat)fadeStartFraction
+                     cardDuration:(CFTimeInterval)cardDuration
                          allowPop:(BOOL)allowPop {
     LCOSAppIconView *icon = [self iconViewForAppModel:appModel];
-    [icon playHomeShrinkWithLandingScale:landingScale
-                     shrinkStartFraction:shrinkStartFraction
-                                duration:duration
-                                allowPop:allowPop];
-}
-
-- (void)playHomeBounceForAppModel:(LCOSAppModel *)appModel fromScale:(CGFloat)fromScale {
-    LCOSAppIconView *icon = [self iconViewForAppModel:appModel];
-    [icon playHomeBounceFromScale:fromScale];
+    [icon playHomeSettleWithLandingScale:landingScale
+                      fadeStartFraction:fadeStartFraction
+                          cardDuration:cardDuration
+                               allowPop:allowPop];
 }
 
 - (void)resetHomeIconAnimations {
