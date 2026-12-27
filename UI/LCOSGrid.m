@@ -190,7 +190,7 @@ static BOOL LCOSAppIconMatchesModel(LCOSAppIconView *icon, LCOSAppModel *appMode
     for (UIView *subview in pageView.subviews) {
         if (![subview isKindOfClass:LCOSAppIconView.class]) continue;
         LCOSAppIconView *icon = (LCOSAppIconView *)subview;
-        if (icon.needsLayout) [icon layoutIfNeeded];
+        [icon layoutIfNeeded];
         CGRect labelRect = [icon nameLabelFrameInView:window];
         CGFloat luma = [LCOSLocalTextShadow averageLumaForScreenRect:labelRect
                                                               window:window
