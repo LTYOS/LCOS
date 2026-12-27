@@ -15,6 +15,7 @@
 #import "LCOSTaskRegistry.h"
 #import "LCOSBackgroundView.h"
 #import "LCOSLauncherView.h"
+#import "LCOSGrid.h"
 #import "LCOSAppIconView.h"
 #import "LCOSAppearanceBridge.h"
 #import "LCOSVirtualWindowCoordinator.h"
