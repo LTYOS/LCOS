@@ -153,6 +153,12 @@
 /// （有上限，超时/无线索时记录后返回 NO，调用方继续，不能卡住手势）。
 - (BOOL)requestGuestCornerRadius:(CGFloat)radius forTask:(UIView *)task
                           reason:(NSString *)reason timeout:(CFTimeInterval)timeout;
+/// v1.0.205：全屏落地后的圆角归零统一延迟 0.5 秒；新请求/显式出口会取消上一份 pending。
+- (void)scheduleGuestCornerRadiusZeroForTask:(UIView *)task
+                                     reason:(NSString *)reason delay:(CFTimeInterval)delay;
+- (void)cancelScheduledGuestCornerZero;
+@property (nonatomic, assign) NSUInteger cornerZeroGeneration;
+@property (nonatomic, weak) UIView *cornerZeroTask;
 /// 边缘手势与转场（实现在 +Edge）。热区几何不在这里，永远留在 overlay 原位。
 - (void)handleEdge:(UIPanGestureRecognizer *)gesture;
 - (void)armEdgeTransition;
