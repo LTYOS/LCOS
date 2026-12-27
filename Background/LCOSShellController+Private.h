@@ -123,7 +123,7 @@
 - (void)removeAppearanceCurtain;
 - (void)resetAppearanceState;
 - (void)clearAppearanceSceneRetry;
-- (void)startHotAppearanceIfSceneReadyForTask:(UIView *)task;
+- (void)startHotAppearanceIfSceneReadyForTask:(UIView *)task resumedFromPending:(BOOL)resumedFromPending;
 - (void)pollAppearanceFirstFrameForTask:(UIView *)task deadline:(CFTimeInterval)deadline polls:(NSUInteger)polls;
 /// 任务视图是不是已经落成整个父视图（440×956）。
 - (BOOL)appearanceTaskGeometryIsFullscreen:(UIView *)task;
