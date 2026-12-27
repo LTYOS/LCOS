@@ -47,8 +47,23 @@ NS_ASSUME_NONNULL_BEGIN
                       landingTime:(CFTimeInterval)landingTime
                     totalDuration:(CFTimeInterval)totalDuration;
 
+/// 启动图标跟随卡片（v1.0.205）：只找当前页真实图标，独立于回桌面跟飞地抬升 z-order 并播放。
+- (BOOL)playLaunchFollowForAppModel:(LCOSAppModel *)appModel
+                          animation:(CAKeyframeAnimation *)animation
+                        landingTime:(CFTimeInterval)landingTime
+                      totalDuration:(CFTimeInterval)totalDuration;
+
 /// 复位所有图标的回桌面动画、图片、标签层级与临时 z-order（回桌面计算图标矩形前、移除旧页建新页前调用）。
 - (void)resetHomeIconAnimations;
+/// 只清回桌面跟飞，保留启动跟飞。
+- (void)resetHomeIconAnimationsPreservingLaunchFollow;
+/// 复位启动跟飞、启动浮起层级与代次。
+- (void)resetLaunchIconAnimations;
+
+/// 局部文字阴影采样用的桌面壁纸视图（v1.0.205）；Launcher 在创建 grid 后设置。
+@property (nonatomic, weak, nullable) UIImageView *wallpaperView;
+/// 按当前页图标标签位置重算局部文字阴影（壁纸变更、布局、切页/滚动结束、页缩放回到 1.0 时调用）。
+- (void)refreshLocalTextShadows;
 
 @end
 
