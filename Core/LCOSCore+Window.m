@@ -221,20 +221,25 @@ CGFloat const LCOSDesktopPageScale = 0.93;
 // 桌面页缩放：图标、页面指示器、dock 是同一个页面，绕屏幕中心等比缩放；
 // 壁纸在页面容器外，不跟着缩。拖动中不带动画（每帧直接写），收尾走 ease-out。
 - (void)setDesktopPageScale:(CGFloat)scale animated:(BOOL)animated duration:(NSTimeInterval)duration {
+    [self setDesktopPageScale:scale animated:animated duration:duration delay:0];
+}
+
+- (void)setDesktopPageScale:(CGFloat)scale animated:(BOOL)animated duration:(NSTimeInterval)duration delay:(NSTimeInterval)delay {
     LCOSLauncherView *launcher = self.launcherView;
     if (!launcher || !launcher.isViewLoaded) return;
     CGFloat clamped = MAX(0.5, MIN(1.0, scale));
+    CFTimeInterval clampedDelay = MAX(0.0, delay);
     static CGFloat LCOSLastLoggedPageScale = -1;
     // animated 的一次过渡照记；拖动里同一档位（手势每帧都回调、值只在小数点后抖）
     // 变化不到 0.02 就不再记——v1.0.169 的日志里一次拖动刷了 12 条 page scale。
     if (animated || fabs(clamped - LCOSLastLoggedPageScale) > 0.02) {
         LCOSLastLoggedPageScale = clamped;
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"LCOS Desktop: page scale=%.3f animated=%d t=%.3f", clamped,
-            animated ? 1 : 0, CACurrentMediaTime()]];
+            @"LCOS Desktop: page scale=%.3f animated=%d delay=%.0fms t=%.3f", clamped,
+            animated ? 1 : 0, clampedDelay * 1000.0, CACurrentMediaTime()]];
     }
     if (animated && duration > 0.001) {
-        [UIView animateWithDuration:duration delay:0
+        [UIView animateWithDuration:duration delay:clampedDelay
              options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
                           animations:^{ [launcher updatePageScale:clamped]; }
                           completion:nil];
@@ -245,9 +250,13 @@ CGFloat const LCOSDesktopPageScale = 0.93;
 
 // 整页失焦：调用方只管给进度（0 清晰 / 1 全模糊），模糊层与时长由桌面自己管。
 - (void)setDesktopBackdropBlurProgress:(CGFloat)progress animated:(BOOL)animated duration:(NSTimeInterval)duration {
+    [self setDesktopBackdropBlurProgress:progress animated:animated duration:duration delay:0];
+}
+
+- (void)setDesktopBackdropBlurProgress:(CGFloat)progress animated:(BOOL)animated duration:(NSTimeInterval)duration delay:(NSTimeInterval)delay {
     LCOSLauncherView *launcher = self.launcherView;
     if (!launcher || !launcher.isViewLoaded) return;
-    [launcher setBackdropBlurProgress:progress animated:animated duration:duration];
+    [launcher setBackdropBlurProgress:progress animated:animated duration:duration delay:delay];
 }
 
 // 后台背景 = 桌面页本身的模糊。应用在前台时桌面是 hidden 的，进后台必须把它显示回来，
