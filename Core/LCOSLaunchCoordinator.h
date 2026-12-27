@@ -64,7 +64,8 @@ NS_ASSUME_NONNULL_BEGIN
                         fromScale:(CGFloat)fromScale
                          toCenter:(CGPoint)toCenter;
 /// 热启动 pending 恢复后、正式安装动画组之前调用一次：保留 active 与 landingObserver，
-/// 把时间轴重锚到 now（tapTime=now，beginTime=now+FirstFrameDelay），避免旧点击锚过期。
+/// 把时间轴重锚到 now（tapTime=now，beginTime=now），避免旧点击锚过期；
+/// pending 期间首帧 hold 已占屏，恢复后不再额外留 FirstFrameDelay。
 + (void)rebaseHotLaunchTimelineForPendingResume;
 /// 落地回调的接收者（shell 每次 presentTask 设置）；时间轴对象弱持有。
 + (void)setLandingObserver:(nullable id<LCOSLaunchLandingObserver>)observer;

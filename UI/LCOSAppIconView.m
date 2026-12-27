@@ -7,6 +7,7 @@
 #import "LCOSAppModel.h"
 #import "LCOSLogManager.h"
 #import "LCOSLayout.h"
+#import "LCOSHighResIcon.h"
 
 // 按下 60ms 压到 30% 黑，松开 60ms 恢复。起播不再等这段（点击那一刻就起播）。
 // v1.0.183 起卡里没有图标了：按下去变暗的就只有桌面上这颗图标本人，
@@ -16,45 +17,22 @@
 // 没建出卡的那条路（没有窗口、没有容器 UUID）仍然靠这里给出反馈。
 static const CGFloat kLCOSIconPressAlpha = 0.30;
 
-FOUNDATION_EXPORT CGFloat const LCOSHomeIconPopScale = 1.05;
-FOUNDATION_EXPORT CFTimeInterval const LCOSHomeIconPopDuration = 0.04;
-FOUNDATION_EXPORT CFTimeInterval const LCOSHomeIconShrinkDuration = 0.10;
-FOUNDATION_EXPORT CFTimeInterval const LCOSHomeIconBounceDuration = 0.13;
-FOUNDATION_EXPORT CGFloat const LCOSHomeIconShrinkStartOfFade = 0.5;
-
-static NSString *const kLCOSHomeIconSettleKey = @"lcos.home.icon.settle";
-
-// 纯缩放 + 可选平移。anchorOffset 是图标中心到"远边"向量的反方向（远角相对中心的偏移）：
-// 缩放 s 时把中心挪 (1-s)*anchorOffset，远角就固定不动、只朝屏幕中心长/缩。
-// anchorOffset=CGPointZero 即绕图标本体中心缩放。
-static CATransform3D LCOSHomeIconTransform(CGFloat scale, CGPoint anchorOffset) {
-    CATransform3D t = CATransform3DIdentity;
-    t.m11 = scale;
-    t.m22 = scale;
-    t.m41 = (1.0 - scale) * anchorOffset.x;
-    t.m42 = (1.0 - scale) * anchorOffset.y;
-    return t;
-}
-
-FOUNDATION_EXPORT CFTimeInterval LCOSHomeIconSettleHoldEnd(CGFloat fadeStartFraction, CFTimeInterval cardDuration) {
-    CGFloat fadeStart = MAX(0.0, MIN(1.0, fadeStartFraction));
-    CGFloat holdFraction = fadeStart + LCOSHomeIconShrinkStartOfFade * (1.0 - fadeStart);
-    return MAX(0.0, cardDuration) * holdFraction;
-}
-
-FOUNDATION_EXPORT CFTimeInterval LCOSHomeIconSettleTotalDuration(CGFloat fadeStartFraction, CFTimeInterval cardDuration) {
-    return LCOSHomeIconSettleHoldEnd(fadeStartFraction, cardDuration) +
-        LCOSHomeIconShrinkDuration + LCOSHomeIconBounceDuration;
-}
+// 回桌面跟飞期间：大图标阶段阴影会按比例放大，先隐藏，落地时恢复常驻值。
+static const CGFloat kLCOSHomeIconRestingShadowOpacity = 0.25;
+static NSString *const kLCOSHomeIconFollowKey = @"lcos.home.icon.follow";
 
 @interface LCOSAppIconView ()
 
 @property (nonatomic, strong) UIImageView *iconImageView;
 @property (nonatomic, strong) UILabel *nameLabel;
 @property (nonatomic, strong) UIView *highlightView;
-/// 只装图标本体与按压层：回桌面只缩它，名称标签留在外面不缩放。
+/// 只装图标本体与按压层：回桌面只动它，名称标签留在外面不缩放。
 /// 回桌面关键帧挂在 tile.layer.transform 上，layout 只写 bounds+center、绝不写 frame。
 @property (nonatomic, strong) UIView *tileView;
+/// 跟飞代次：landing 时刻的标签/阴影恢复只对最新一代生效，reset 或再次播放即作废。
+@property (nonatomic, assign) NSUInteger homeFollowGeneration;
+
+- (void)restoreHomeIconChrome;
 
 @end
 
@@ -121,98 +99,58 @@ FOUNDATION_EXPORT CFTimeInterval LCOSHomeIconSettleTotalDuration(CGFloat fadeSta
     return CGRectMake(tile.center.x - w / 2.0, tile.center.y - h / 2.0, w, h);
 }
 
-#pragma mark - 回桌面缩放
+#pragma mark - 回桌面跟随卡片
 
-// 远角相对本体中心的偏移：图标在屏幕中心右边就固定右远角，在下边就固定下远角。
-// 方向与 +Edge.m 的卡片包住检查同一规则（用屏幕中心比对图标本体中心）。
-- (CGPoint)homeAnchorOffset {
+- (void)playHomeFollowWithAnimation:(CAKeyframeAnimation *)animation
+                        landingTime:(CFTimeInterval)landingTime {
     UIView *tile = self.tileView;
-    UIWindow *window = self.window;
-    if (!tile || !window) return CGPointZero;
-    CGPoint screenCenter = [self convertPoint:CGPointMake(CGRectGetMidX(window.bounds),
-                                                         CGRectGetMidY(window.bounds))
-                                     fromView:window];
-    CGPoint center = tile.center;
-    CGFloat halfW = tile.bounds.size.width / 2.0;
-    CGFloat halfH = tile.bounds.size.height / 2.0;
-    return CGPointMake(center.x >= screenCenter.x ? halfW : -halfW,
-                       center.y >= screenCenter.y ? halfH : -halfH);
-}
-
-- (void)playHomeSettleWithLandingScale:(CGFloat)landingScale
-                    fadeStartFraction:(CGFloat)fadeStartFraction
-                        cardDuration:(CFTimeInterval)cardDuration
-                             allowPop:(BOOL)allowPop {
-    UIView *tile = self.tileView;
-    if (!tile || cardDuration <= 0.0) return;
-    CGFloat endScale = MAX(0.01, landingScale);
-    CGFloat fadeStart = MAX(0.0, MIN(1.0, fadeStartFraction));
-    CGFloat popFraction = LCOSHomeIconPopDuration / cardDuration;
-    // 放大只允许发生在 0.04 秒内、且淡出不能在这之前开始；否则用户会看到 1.0→1.05。
-    allowPop = allowPop && popFraction < 0.999 && popFraction <= fadeStart;
-
-    CFTimeInterval holdEnd = LCOSHomeIconSettleHoldEnd(fadeStart, cardDuration);
-    CFTimeInterval shrinkEnd = holdEnd + LCOSHomeIconShrinkDuration;
-    CFTimeInterval total = shrinkEnd + LCOSHomeIconBounceDuration;
-    if (total <= 0.0) return;
-
-    CGPoint anchor = allowPop ? [self homeAnchorOffset] : CGPointZero;
-    CATransform3D startTransform = LCOSHomeIconTransform(1.0, anchor);
-    CATransform3D landingTransform = LCOSHomeIconTransform(endScale, CGPointZero);
-    CAMediaTimingFunction *linear = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear];
-    CAMediaTimingFunction *easeInOut = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
-    CAMediaTimingFunction *easeOut = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
-    CAKeyframeAnimation *anim = [CAKeyframeAnimation animationWithKeyPath:@"transform"];
-    anim.duration = total;
-    anim.fillMode = kCAFillModeBoth;
-    anim.removedOnCompletion = YES;
-
-    if (allowPop) {
-        CATransform3D popped = LCOSHomeIconTransform(LCOSHomeIconPopScale, anchor);
-        // 0→0.04s 远边预放大；保持到卡片淡出中段；0.10s 缩回 0.94 并回中心；0.13s 回弹到 1.0。
-        anim.keyTimes = @[
-            @0.0,
-            @(LCOSHomeIconPopDuration / total),
-            @(holdEnd / total),
-            @(shrinkEnd / total),
-            @1.0,
-        ];
-        anim.values = @[
-            [NSValue valueWithCATransform3D:startTransform],
-            [NSValue valueWithCATransform3D:popped],
-            [NSValue valueWithCATransform3D:popped],
-            [NSValue valueWithCATransform3D:landingTransform],
-            [NSValue valueWithCATransform3D:CATransform3DIdentity],
-        ];
-        anim.timingFunctions = @[easeOut, linear, easeInOut, easeOut];
-    } else {
-        // 1.0 保持到淡出中段；0.10s 缩回 0.94 并回中心；0.13s 回弹到 1.0。
-        anim.keyTimes = @[@0.0, @(holdEnd / total), @(shrinkEnd / total), @1.0];
-        anim.values = @[
-            [NSValue valueWithCATransform3D:startTransform],
-            [NSValue valueWithCATransform3D:startTransform],
-            [NSValue valueWithCATransform3D:landingTransform],
-            [NSValue valueWithCATransform3D:CATransform3DIdentity],
-        ];
-        anim.timingFunctions = @[linear, easeInOut, easeOut];
+    if (!tile || !animation) return;
+    self.homeFollowGeneration += 1;
+    NSUInteger generation = self.homeFollowGeneration;
+    UIImage *highRes = [LCOSHighResIcon cachedIconForBundleIdentifier:self.appModel.bundleIdentifier];
+    self.iconImageView.image = highRes ?: self.appModel.icon;
+    // 大图标阶段：名称标签压到图标本体层下，避免小字浮在大图标上；
+    // 阴影按比例放大会很脏，先隐藏，落地（landingTime）再恢复。
+    if (self.nameLabel.superview == self) {
+        [self insertSubview:self.nameLabel belowSubview:tile];
     }
+    self.iconImageView.layer.shadowOpacity = 0.0;
 
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    [tile.layer removeAnimationForKey:kLCOSHomeIconSettleKey];
+    [tile.layer removeAnimationForKey:kLCOSHomeIconFollowKey];
     tile.layer.transform = CATransform3DIdentity;
-    [tile.layer addAnimation:anim forKey:kLCOSHomeIconSettleKey];
+    [tile.layer addAnimation:animation forKey:kLCOSHomeIconFollowKey];
     [CATransaction commit];
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(MAX(0.0, landingTime) * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        LCOSAppIconView *strongSelf = weakSelf;
+        if (!strongSelf || strongSelf.homeFollowGeneration != generation) return;
+        [strongSelf restoreHomeIconChrome];
+    });
+}
+
+- (void)restoreHomeIconChrome {
+    if (self.nameLabel.superview == self) {
+        [self bringSubviewToFront:self.nameLabel];
+    }
+    self.iconImageView.layer.shadowOpacity = kLCOSHomeIconRestingShadowOpacity;
 }
 
 - (void)resetHomeAnimation {
+    self.homeFollowGeneration += 1;
     UIView *tile = self.tileView;
-    if (!tile) return;
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    [tile.layer removeAnimationForKey:kLCOSHomeIconSettleKey];
-    tile.layer.transform = CATransform3DIdentity;
-    [CATransaction commit];
+    if (tile) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        [tile.layer removeAnimationForKey:kLCOSHomeIconFollowKey];
+        tile.layer.transform = CATransform3DIdentity;
+        [CATransaction commit];
+    }
+    self.iconImageView.image = self.appModel.icon;
+    [self restoreHomeIconChrome];
 }
 
 #pragma mark - 按压反馈

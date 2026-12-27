@@ -29,8 +29,9 @@
 //  不再有 finished=NO 的续接帧。手势在出场中途接管时，按两段手势曲线反解当前
 //  presentation 的进度 p0，从 S0 继续拖动。
 //  v1.0.203：热启动若目标 scene 未激活而 pending，task 上先挂首帧 hold；
-//  scene 激活恢复时时间基准重锚到恢复时刻（tapTime=now，beginTime=now+FirstFrameDelay），
-//  不再沿用点击那一刻的旧锚；冷启动与正常热启动仍以点击为基准。
+//  scene 激活恢复时时间基准重锚到恢复时刻，不再沿用点击那一刻的旧锚。
+//  v1.0.204：pending 恢复重锚后 beginTime=now（hold 已经替掉首帧等待，不再额外
+//  加 FirstFrameDelay）；冷启动与正常热启动仍以点击为基准（点击+FirstFrameDelay）。
 //
 //  回桌面是同一条轴反过来（总 0.28 秒，见 LCOSShellController+Edge.m）：
 //  alpha 1 一路缩到最小卡片，再缩到图标大小、同时 alpha 1 → 0。

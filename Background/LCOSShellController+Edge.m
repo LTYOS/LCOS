@@ -15,12 +15,14 @@
 #import "LCOSTaskRegistry.h"
 #import "LCOSBackgroundView.h"
 #import "LCOSLauncherView.h"
+#import "LCOSGrid.h"
 #import "LCOSAppIconView.h"
 #import "LCOSAppearanceBridge.h"
 #import "LCOSVirtualWindowCoordinator.h"
 #import "LCOSLaunchTimeline.h"
 #import "LCOSLaunchProbe.h"
 #import "LCOSLayout.h"
+#import "LCOSHighResIcon.h"
 #import <QuartzCore/QuartzCore.h>
 #import <math.h>
 
@@ -42,111 +44,243 @@ static CGRect LCOSRectScaledAboutCenter(CGRect rect, CGPoint center, CGFloat sca
                       rect.size.width * scale, rect.size.height * scale);
 }
 
-// 回桌面开头图标本体做的远边放大：离屏幕中心更远的边固定不动，只朝屏幕中心放大。
-// 方向规则与 LCOSAppIconView 的 homeAnchorOffset 一致（图标中心相对屏幕中心）。
-static CGRect LCOSRectPoppedAwayFromCenter(CGRect rect, CGPoint center, CGFloat scale) {
-    if (CGRectIsEmpty(rect) || scale <= 0.0) return rect;
-    BOOL farRight = CGRectGetMidX(rect) >= center.x;
-    BOOL farBottom = CGRectGetMidY(rect) >= center.y;
-    CGFloat w = rect.size.width * scale;
-    CGFloat h = rect.size.height * scale;
-    return CGRectMake(farRight ? CGRectGetMaxX(rect) - w : CGRectGetMinX(rect),
-                      farBottom ? CGRectGetMaxY(rect) - h : CGRectGetMinY(rect),
-                      w, h);
-}
-
-static BOOL LCOSPointInsideRoundedRect(CGPoint point, CGRect rect, CGFloat radius) {
-    const CGFloat eps = 0.001;
-    CGFloat minX = CGRectGetMinX(rect), maxX = CGRectGetMaxX(rect);
-    CGFloat minY = CGRectGetMinY(rect), maxY = CGRectGetMaxY(rect);
-    if (point.x < minX - eps || point.x > maxX + eps ||
-        point.y < minY - eps || point.y > maxY + eps) return NO;
-    radius = MIN(radius, MIN(rect.size.width, rect.size.height) / 2.0);
-    if (radius <= eps) return YES;
-    CGFloat cx = point.x;
-    if (cx < minX + radius) cx = minX + radius;
-    else if (cx > maxX - radius) cx = maxX - radius;
-    CGFloat cy = point.y;
-    if (cy < minY + radius) cy = minY + radius;
-    else if (cy > maxY - radius) cy = maxY - radius;
-    CGFloat dx = point.x - cx, dy = point.y - cy;
-    return dx * dx + dy * dy <= radius * radius + eps;
-}
-
-// 圆角矩形是凸集：内矩形四角都在里面，整块就在里面。
-static BOOL LCOSRoundedRectContainsRect(CGRect outer, CGFloat radius, CGRect inner) {
-    if (CGRectIsEmpty(inner)) return NO;
-    return LCOSPointInsideRoundedRect(CGPointMake(CGRectGetMinX(inner), CGRectGetMinY(inner)), outer, radius) &&
-           LCOSPointInsideRoundedRect(CGPointMake(CGRectGetMaxX(inner), CGRectGetMinY(inner)), outer, radius) &&
-           LCOSPointInsideRoundedRect(CGPointMake(CGRectGetMinX(inner), CGRectGetMaxY(inner)), outer, radius) &&
-           LCOSPointInsideRoundedRect(CGPointMake(CGRectGetMaxX(inner), CGRectGetMaxY(inner)), outer, radius);
-}
-
-// 卡片在 0–0.04 秒的放大期间是否始终完全盖住放大后的图标（决定开头的 1.0→1.05 会不会被看到）。
-//  - 图标：桌面页此刻在 pageScale、0.04 秒内长回 1.0；不依赖桌面 easeOut 曲线，
-//    取两端（当前 pageScale 与 1.0）各按远锚放大 1.05 的并集当包络，任何中间帧都在里面。
-//  - 卡片：起点缩放/中心到落点缩放/中心之间线性推进；UIView easeInOut 在 0.04 秒走的
-//    比例小于线性比例，检查起点与线性上界两个端点，中间每一帧都在两端之间。
-//  - 圆角：视觉圆角由客进程 62 提供，按 LCOSDisplayCornerRadius() × 卡片缩放算。
-static BOOL LCOSHomeIconPopHiddenByCard(CGRect finalIcon,
-                                       CGFloat pageScale,
-                                       CGPoint pageCenter,
-                                       CGSize cardBoundsSize,
-                                       CGFloat startScale,
-                                       CGPoint startCenter,
-                                       CGPoint endCenter,
-                                       CGFloat endScale,
-                                       CFTimeInterval totalDuration,
-                                       CFTimeInterval popDuration) {
-    if (CGRectIsEmpty(finalIcon) || totalDuration <= 0.0 || popDuration <= 0.0 ||
-        popDuration >= totalDuration) return NO;
-    CGFloat page = MAX(0.01, MIN(1.0, pageScale));
-    CGRect iconNow = LCOSRectScaledAboutCenter(finalIcon, pageCenter, page);
-    CGRect envelope = CGRectUnion(
-        LCOSRectPoppedAwayFromCenter(iconNow, pageCenter, LCOSHomeIconPopScale),
-        LCOSRectPoppedAwayFromCenter(finalIcon, pageCenter, LCOSHomeIconPopScale));
-    CGFloat progresses[2] = { 0.0, (CGFloat)(popDuration / totalDuration) };
-    for (NSInteger i = 0; i < 2; i++) {
-        CGFloat progress = progresses[i];
-        CGFloat cardScale = startScale + (endScale - startScale) * progress;
-        if (cardScale <= 0.01) return NO;
-        CGPoint cardCenter = CGPointMake(startCenter.x + (endCenter.x - startCenter.x) * progress,
-                                         startCenter.y + (endCenter.y - startCenter.y) * progress);
-        CGSize cardSize = CGSizeMake(cardBoundsSize.width * cardScale, cardBoundsSize.height * cardScale);
-        CGRect cardRect = CGRectMake(cardCenter.x - cardSize.width / 2.0,
-                                     cardCenter.y - cardSize.height / 2.0,
-                                     cardSize.width, cardSize.height);
-        if (!LCOSRoundedRectContainsRect(cardRect, LCOSDisplayCornerRadius() * cardScale, envelope)) return NO;
-    }
-    return YES;
-}
-
 // 回桌面 = 起播反向，**一条**曲线，总 0.28 秒（任务缩放/桌面页/模糊/alpha 曲线不变）：
 //
-//   t=0     alpha 1，全屏，桌面页 0.93、模糊 1
-//   0–0.04s 图标本体只在卡片完全盖住它时做一次不可见的远边放大（1.0 → 1.05）；
-//           卡片盖不住（边缘/起手已很小）就跳过放大，保持 1.0
-//   t≈0.6–0.7 alpha 1，缩到最小卡片——从这一档才开始淡
-//   holdEnd 卡片淡出到中段（alpha≈0.5）时图标本体才开始可见收缩（1.05 → 0.94，0.10 秒 easeInOut，回中心）
-//   t=0.28  alpha 0，任务缩到图标位置并落地回桌面；图标收尾不跟任务一起结束，跨过落地继续播
-//   holdEnd+0.10s 图标到 0.94；holdEnd+0.23s 图标从 0.94 回弹到 1.0（0.13 秒 easeOut），名称标签全程不动
+//   t=0     卡片全屏（或手势当前缩放）、桌面页 0.93、模糊 1；真实桌面图标本体同时缩放到
+//           卡片当前几何（中心=卡片中心、宽度=卡片宽度），被不透明卡片完全盖住
+//   0–0.28s 图标本体按采样关键帧逐帧跟随卡片缩放/位移，同时补偿桌面页 0.93→1.0 的 easeOut：
+//           每帧视觉中心=卡片中心、视觉宽度=卡片宽度；名称标签不缩放并压在图标本体层下
+//   t≈0.08s 图标方块完整落在桌面页可见矩形内的时刻，卡片 alpha 从 1 线性淡出（不再等缩到最小卡片）
+//   t=0.28s 卡片落到 0.94 倍图标位、alpha 0，桌面页 1.0、模糊 0；图标在目标位置 0.94
+//   t=0.28–0.41s 图标 0.13 秒 easeOut 从 0.94 回弹到 1.0；名称标签/阴影在 0.28s 恢复，
+//           图标临时抬升的 z-order 在 0.41s 恢复
 //
-// v1.0.185 是两段 UIView（0.18 ease-in 到最小卡片 + 0.10 ease-out 到图标，alpha
-// 只淡到 0.25 再拍成 0）：两段速度在接缝处差 4 倍，最后 0.10 秒卡几乎不动、
-// 又在落地那一帧被拍掉——真机上就是"卡在图标大小停一下"。现在一整段走完，
-// alpha 单独挂一条关键帧（1 → 1 → 0，起点按行程反算），落点回到 0.94 倍图标；
-// v1.0.203 起图标本体只挂一条 settle 关键帧（预放大 → 保持到淡出中段 → 缩回 0.94 → 回弹到 1.0），
-// 不再等任务落地 completion 才起播回弹（那会让回弹比任务落地晚 324–356ms）。
+// v1.0.185 的两段 UIView 与 v1.0.203 的 settle 关键帧（预放大/远边锚定/allowPop）都已删掉：
+// v1.0.204 起图标始终跟随卡片，卡片淡出起点由图标不再被桌面页裁切决定；找不到当前页图标
+// 仍走无图标路径（中心收敛、不回弹）。
 static NSString *const kLCOSHomeFadeKey = @"lcos.home.fade";
 static const CGFloat kLCOSHomeLandingScale = 0.94;
 
-// 回桌面总时长：桌面页缩放与背景模糊都用这同一个时长，落地那一帧三者同时到位。
+// 回桌面总时长：桌面页缩放、背景模糊、卡片落地与图标跟飞都用这同一个时长；
+// 图标回弹跨过落地再走 0.13 秒。
 static const CFTimeInterval kLCOSHomeTotalDuration = 0.28;
+static const CFTimeInterval kLCOSHomeIconBounceDuration = 0.13;
 
-// 淡出起点：按 easeInOutCubic（LCOSLaunchTimelineEased）扫行程找"缩到最小卡片"的瞬间。
+// 图标跟飞关键帧采样数：0.28 秒切成 96 段（约 2.9ms/段），
+// 自检时用段中点核对卡片解析轨迹与采样插值重建后的图标视觉中心/宽度误差。
+static const NSInteger kLCOSHomeFollowSampleCount = 96;
+// 图标方块完整落在桌面页可见矩形内的判定容差（pt）。
+static const CGFloat kLCOSHomeContainTolerance = 0.25;
+
+typedef struct {
+    CGFloat x1;
+    CGFloat y1;
+    CGFloat x2;
+    CGFloat y2;
+} LCOSBezierEase;
+
+// 从 CAMediaTimingFunction 取 cubic-bezier 控制点（UIView 的 easeInOut / easeOut 实际走的曲线）。
+static LCOSBezierEase LCOSBezierEaseFromTimingFunction(CAMediaTimingFunction *function) {
+    LCOSBezierEase ease = { 0.0, 0.0, 1.0, 1.0 };
+    if (!function) return ease;
+    float p1[2] = { 0.0f, 0.0f };
+    float p2[2] = { 1.0f, 1.0f };
+    [function getControlPointAtIndex:1 values:p1];
+    [function getControlPointAtIndex:2 values:p2];
+    ease.x1 = p1[0];
+    ease.y1 = p1[1];
+    ease.x2 = p2[0];
+    ease.y2 = p2[1];
+    return ease;
+}
+
+// 给定归一化时间 t，按 cubic-bezier(x1,y1,x2,y2) 求进度：先二分 x(s)=t，再算 y(s)。
+static CGFloat LCOSBezierValue(LCOSBezierEase ease, CGFloat t) {
+    if (t <= 0.0) return 0.0;
+    if (t >= 1.0) return 1.0;
+    CGFloat lo = 0.0;
+    CGFloat hi = 1.0;
+    for (NSInteger i = 0; i < 40; i++) {
+        CGFloat mid = (lo + hi) * 0.5;
+        CGFloat u = 1.0 - mid;
+        CGFloat x = 3.0 * u * u * mid * ease.x1 + 3.0 * u * mid * mid * ease.x2 + mid * mid * mid;
+        if (x < t) lo = mid; else hi = mid;
+    }
+    CGFloat s = (lo + hi) * 0.5;
+    CGFloat u = 1.0 - s;
+    return 3.0 * u * u * s * ease.y1 + 3.0 * u * s * s * ease.y2 + s * s * s;
+}
+
+// 回桌面某一帧的图标视觉状态：卡片解析轨迹 + 桌面页缩放 p 下图标本体需要的 CA transform
+// （tile.layer.transform = [a, 0, 0, a, tx, ty]，挂在图标本体的中心上）。
+typedef struct {
+    CGFloat cardScale;
+    CGPoint cardCenter;
+    CGFloat cardWidth;
+    CGFloat pageScale;
+    CGFloat iconScale;
+    CGFloat tx;
+    CGFloat ty;
+} LCOSHomeFollowVisual;
+
+static CATransform3D LCOSHomeFollowTransform(LCOSHomeFollowVisual visual) {
+    CATransform3D t = CATransform3DIdentity;
+    t.m11 = visual.iconScale;
+    t.m22 = visual.iconScale;
+    t.m41 = visual.tx;
+    t.m42 = visual.ty;
+    return t;
+}
+
+// u∈[0,1] 是 0.28 秒落地段的归一化时间：
+// - 卡片走 UIView easeInOut：scale 从 startScale 到 taskLandingScale，center 从 startCenter 到图标中心；
+// - 桌面页走 easeOut：p 从 pageScale 到 1.0；
+// - 图标本体在 pageContainer 坐标里用 transform 缩放 a、平移 tx/ty，
+//   使页缩放 p 之后的视觉中心=cardCenter、视觉宽度=cardWidth。
+static LCOSHomeFollowVisual LCOSHomeFollowVisualAt(CGFloat u,
+                                                    CGRect finalIcon,
+                                                    CGPoint startCenter,
+                                                    CGFloat startScale,
+                                                    CGFloat pageScale,
+                                                    CGPoint pageCenter,
+                                                    CGSize taskBoundsSize,
+                                                    CGFloat taskLandingScale,
+                                                    LCOSBezierEase cardEase,
+                                                    LCOSBezierEase pageEase) {
+    CGFloat clamped = MAX(0.0, MIN(1.0, u));
+    CGFloat cardProgress = LCOSBezierValue(cardEase, clamped);
+    CGFloat pageProgress = LCOSBezierValue(pageEase, clamped);
+    CGPoint iconCenter = CGPointMake(CGRectGetMidX(finalIcon), CGRectGetMidY(finalIcon));
+    CGFloat iconSide = MAX(1.0, finalIcon.size.width);
+    LCOSHomeFollowVisual visual;
+    visual.cardScale = startScale + (taskLandingScale - startScale) * cardProgress;
+    visual.cardCenter = CGPointMake(startCenter.x + (iconCenter.x - startCenter.x) * cardProgress,
+                                    startCenter.y + (iconCenter.y - startCenter.y) * cardProgress);
+    visual.cardWidth = taskBoundsSize.width * visual.cardScale;
+    visual.pageScale = MAX(0.01, pageScale + (1.0 - pageScale) * pageProgress);
+    visual.iconScale = visual.cardWidth / (visual.pageScale * iconSide);
+    visual.tx = (visual.cardCenter.x - pageCenter.x) / visual.pageScale - (iconCenter.x - pageCenter.x);
+    visual.ty = (visual.cardCenter.y - pageCenter.y) / visual.pageScale - (iconCenter.y - pageCenter.y);
+    return visual;
+}
+
+// 生成图标跟飞的 CA 关键帧：
+// - 0.28 秒内 96 段跟飞采样（每段 linear）+ 终点 identity（0.13 秒 easeOut 回弹 0.94→1.0）；
+// - 同时算出卡片淡出起点（图标方块首次完整落在桌面页可见矩形内的 u，未满足取 0.98）；
+// - 同时用段中点核对解析轨迹与采样插值重建的图标视觉中心/宽度，输出最大误差（判据日志用）。
+static CAKeyframeAnimation *LCOSBuildHomeFollowAnimation(CGRect finalIcon,
+                                                         CGPoint startCenter,
+                                                         CGFloat startScale,
+                                                         CGFloat pageScale,
+                                                         CGPoint pageCenter,
+                                                         CGSize taskBoundsSize,
+                                                         CGFloat taskLandingScale,
+                                                         CGRect clipFull,
+                                                         CFTimeInterval *outFadeStartFraction,
+                                                         CGFloat *outMaxCenterError,
+                                                         CGFloat *outMaxWidthError) {
+    if (CGRectIsEmpty(finalIcon) || taskBoundsSize.width < 1.0 || taskBoundsSize.height < 1.0) return nil;
+    if (outFadeStartFraction) *outFadeStartFraction = 0.98;
+    if (outMaxCenterError) *outMaxCenterError = 0.0;
+    if (outMaxWidthError) *outMaxWidthError = 0.0;
+
+    CAMediaTimingFunction *inOutFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+    CAMediaTimingFunction *outFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+    LCOSBezierEase cardEase = LCOSBezierEaseFromTimingFunction(inOutFunction);
+    LCOSBezierEase pageEase = LCOSBezierEaseFromTimingFunction(outFunction);
+    NSInteger sampleCount = MAX(2, kLCOSHomeFollowSampleCount);
+    CFTimeInterval totalDuration = kLCOSHomeTotalDuration + kLCOSHomeIconBounceDuration;
+
+    NSMutableArray *values = [NSMutableArray arrayWithCapacity:(NSUInteger)sampleCount + 2];
+    NSMutableArray *keyTimes = [NSMutableArray arrayWithCapacity:(NSUInteger)sampleCount + 2];
+    NSMutableArray *timingFunctions = [NSMutableArray arrayWithCapacity:(NSUInteger)sampleCount + 1];
+    CAMediaTimingFunction *linear = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear];
+    for (NSInteger i = 0; i <= sampleCount; i++) {
+        CGFloat u = (CGFloat)i / (CGFloat)sampleCount;
+        LCOSHomeFollowVisual visual = LCOSHomeFollowVisualAt(u, finalIcon, startCenter, startScale,
+                                                              pageScale, pageCenter, taskBoundsSize,
+                                                              taskLandingScale, cardEase, pageEase);
+        [values addObject:[NSValue valueWithCATransform3D:LCOSHomeFollowTransform(visual)]];
+        [keyTimes addObject:@((u * kLCOSHomeTotalDuration) / totalDuration)];
+    }
+    // 落地后回弹：从 0.94（u=1 的采样值）easeOut 到 identity。
+    [values addObject:[NSValue valueWithCATransform3D:CATransform3DIdentity]];
+    [keyTimes addObject:@1.0];
+    for (NSInteger i = 0; i < sampleCount; i++) [timingFunctions addObject:linear];
+    [timingFunctions addObject:outFunction];
+
+    // 淡出起点：卡片不透明期间，图标视觉方块首次完整落在桌面页可见矩形内（含容差）的时刻。
+    // 未满足时取 0.98（安装 alpha 关键帧时会再 clamp 到 0.98，卡片最后 2% 才淡）。
+    CGFloat fadeStart = 0.98;
+    if (!CGRectIsEmpty(clipFull)) {
+        const NSInteger steps = 2000;
+        for (NSInteger i = 0; i <= steps; i++) {
+            CGFloat u = (CGFloat)i / (CGFloat)steps;
+            LCOSHomeFollowVisual visual = LCOSHomeFollowVisualAt(u, finalIcon, startCenter, startScale,
+                                                                  pageScale, pageCenter, taskBoundsSize,
+                                                                  taskLandingScale, cardEase, pageEase);
+            CGRect iconSquare = CGRectMake(visual.cardCenter.x - visual.cardWidth / 2.0,
+                                           visual.cardCenter.y - visual.cardWidth / 2.0,
+                                           visual.cardWidth, visual.cardWidth);
+            CGRect clip = LCOSRectScaledAboutCenter(clipFull, pageCenter, visual.pageScale);
+            if (CGRectGetMinX(iconSquare) >= CGRectGetMinX(clip) - kLCOSHomeContainTolerance &&
+                CGRectGetMaxX(iconSquare) <= CGRectGetMaxX(clip) + kLCOSHomeContainTolerance &&
+                CGRectGetMinY(iconSquare) >= CGRectGetMinY(clip) - kLCOSHomeContainTolerance &&
+                CGRectGetMaxY(iconSquare) <= CGRectGetMaxY(clip) + kLCOSHomeContainTolerance) {
+                fadeStart = u;
+                break;
+            }
+        }
+    }
+    if (outFadeStartFraction) *outFadeStartFraction = fadeStart;
+
+    // 采样自检：每段中点用相邻两个 transform 线性插值（CA 对 scale+translation 的插值等价于此）
+    // 重建图标视觉中心/宽度，与解析卡片轨迹比较。
+    CGPoint iconCenter = CGPointMake(CGRectGetMidX(finalIcon), CGRectGetMidY(finalIcon));
+    CGFloat iconSide = MAX(1.0, finalIcon.size.width);
+    CGFloat maxCenterError = 0.0;
+    CGFloat maxWidthError = 0.0;
+    for (NSInteger i = 0; i < sampleCount; i++) {
+        CGFloat u0 = (CGFloat)i / (CGFloat)sampleCount;
+        CGFloat u1 = (CGFloat)(i + 1) / (CGFloat)sampleCount;
+        CGFloat um = (u0 + u1) * 0.5;
+        LCOSHomeFollowVisual v0 = LCOSHomeFollowVisualAt(u0, finalIcon, startCenter, startScale,
+                                                          pageScale, pageCenter, taskBoundsSize,
+                                                          taskLandingScale, cardEase, pageEase);
+        LCOSHomeFollowVisual v1 = LCOSHomeFollowVisualAt(u1, finalIcon, startCenter, startScale,
+                                                          pageScale, pageCenter, taskBoundsSize,
+                                                          taskLandingScale, cardEase, pageEase);
+        LCOSHomeFollowVisual vm = LCOSHomeFollowVisualAt(um, finalIcon, startCenter, startScale,
+                                                          pageScale, pageCenter, taskBoundsSize,
+                                                          taskLandingScale, cardEase, pageEase);
+        CGFloat a = (v0.iconScale + v1.iconScale) * 0.5;
+        CGFloat tx = (v0.tx + v1.tx) * 0.5;
+        CGFloat ty = (v0.ty + v1.ty) * 0.5;
+        CGPoint visualCenter = CGPointMake(pageCenter.x + vm.pageScale * ((iconCenter.x + tx) - pageCenter.x),
+                                           pageCenter.y + vm.pageScale * ((iconCenter.y + ty) - pageCenter.y));
+        CGFloat visualWidth = vm.pageScale * a * iconSide;
+        CGFloat centerError = hypot(visualCenter.x - vm.cardCenter.x, visualCenter.y - vm.cardCenter.y);
+        CGFloat widthError = fabs(visualWidth - vm.cardWidth);
+        if (centerError > maxCenterError) maxCenterError = centerError;
+        if (widthError > maxWidthError) maxWidthError = widthError;
+    }
+    if (outMaxCenterError) *outMaxCenterError = maxCenterError;
+    if (outMaxWidthError) *outMaxWidthError = maxWidthError;
+
+    CAKeyframeAnimation *animation = [CAKeyframeAnimation animationWithKeyPath:@"transform"];
+    animation.values = values;
+    animation.keyTimes = keyTimes;
+    animation.timingFunctions = timingFunctions;
+    animation.duration = totalDuration;
+    animation.fillMode = kCAFillModeBoth;
+    animation.removedOnCompletion = YES;
+    return animation;
+}
+
+// 无图标路径的淡出起点：按 easeInOutCubic（LCOSLaunchTimelineEased）扫行程找"缩到最小卡片"的瞬间。
 // 注意 UIView 实际走的是 bezier easeInOut（kCAMediaTimingFunctionEaseInEaseOut），两者并不同曲线：
-// 真实淡出起点时卡片 scale≈0.279–0.307，不是 0.25。本版不改算法，这个近似值只用于 alpha 淡出起点
-// 与 allowPop 门槛（不参与卡片/图标几何）；后续若统一曲线要同时改图标收尾起点与真机验收。
+// 真实淡出起点时卡片 scale≈0.279–0.307，不是 0.25。本版不改算法，这个近似值只用于无图标路径的
+// alpha 淡出起点（不参与卡片/图标几何）；有图标路径的淡出起点由图标不再被桌面页裁切的时刻算出。
 static CGFloat LCOSHomeFadeStartFraction(CGFloat fromScale, CGFloat toScale) {
     if (toScale >= LCOSLaunchTimelineMinCardScale) return 1.0;      // 落点还在最小卡片之上：没有淡出段
     if (fromScale <= LCOSLaunchTimelineMinCardScale + 0.001) return 0.0;  // 起手就已经很小：整段淡出
@@ -248,18 +382,33 @@ static CGFloat LCOSGestureProgressForScale(CGFloat scale, CGFloat cardScale) {
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
                 @"%@: cold launch swipe handoff (revealed fade) task=%@ t=%.3f",
                 self.name, NSStringFromClass(self.activeTask.class), CACurrentMediaTime()]];
+            // v1.0.204：离开全屏、几何要被手势缩成卡片之前，先确认客窗口圆角是 62
+            // （有上限地等回执；normal 路径在起播时就是 62，这里兜底重写一次）。
+            [self requestGuestCornerRadius:LCOSDisplayCornerRadius() forTask:self.activeTask
+                                    reason:@"edge-begin-revealed" timeout:0.06];
             [LCOSLaunchCoordinator invalidateLaunchAnimationWithReason:@"gesture-handoff"];
             [self stopAppearanceFinishProbe];
             [LCOSVirtualWindowCoordinator shared].appearanceZoomActive = NO;
             LCOSLaunchProbeEnd(@"gesture-handoff");
             [self resetAppearanceState];
         } else {
+            // v1.0.204：热出场中途接管：先把圆角确认在 62（等回执，有上限），再采样移交。
+            [self requestGuestCornerRadius:LCOSDisplayCornerRadius() forTask:self.activeTask
+                                    reason:@"edge-begin-hot" timeout:0.06];
             [self handoffHotAppearanceForGesture];
         }
+    } else if (taskOnStage) {
+        // v1.0.204：全屏落定后客窗口圆角是 0；任何边缘手势把应用缩成卡片之前，
+        // 必须在几何变化前写回 62 并等客进程回执（有上限，超时记录后继续）。
+        [self requestGuestCornerRadius:LCOSDisplayCornerRadius() forTask:self.activeTask
+                                reason:@"edge-begin" timeout:0.06];
     }
     [self prepareTaskStage];
     if (self.hasActiveTask && !self.taskState) {
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: edge begin rejected (no verified task stage)", self.name]];
+        // 起手前为过渡预写的 62 不能留在还在全屏的应用上：撤销回全屏契约的 0。
+        [self requestGuestCornerRadius:0.0 forTask:self.activeTask
+                                reason:@"edge-rejected" timeout:0.0];
         [self resetTransition];
         return;
     }
@@ -586,7 +735,8 @@ static CGFloat LCOSGestureProgressForScale(CGFloat scale, CGFloat cardScale) {
     if (scale > self.gestureBaseScale) scale = self.gestureBaseScale;
     self.activeTask.transform = CGAffineTransformMakeScale(scale, scale);
     self.activeTask.alpha = 1;
-    // 圆角只有客进程窗口一个 owner（常驻 62，屏幕上看到的是 62 × 当前缩放）。
+    // 圆角只有客进程窗口一个 owner：卡片/过渡期 62（全屏落定后写回 0，见 requestGuestCornerRadius:），
+    // 屏幕上看到的是 62 × 当前缩放。
     // 以前这里给任务写 sheetRadius + masksToBounds：宿主遮罩裁的是另一个进程的图层，
     // 半径又和 62 对不上，缩小的过程中四个角会露出宿主底色（真机的"四角黑边"）。
     // 条固定在原位：不再跟随应用画面缩放或平移。
@@ -600,8 +750,11 @@ static CGFloat LCOSGestureProgressForScale(CGFloat scale, CGFloat cardScale) {
         CGAffineTransform original = self.taskState ? [self.taskState[@"transform"] CGAffineTransformValue] : CGAffineTransformIdentity;
         CGPoint originalCenter = self.taskState ? [self.taskState[@"center"] CGPointValue] : self.activeTask.center;
         CGFloat originalAlpha = self.taskState ? [self.taskState[@"alpha"] doubleValue] : 1;
-        CGFloat originalRadius = self.taskState ? [self.taskState[@"radius"] doubleValue] : 0;
-        // v1.0.199：取消回应用同时写 transform/center/alpha/圆角；center 回 taskState 里
+        // v1.0.204：手势取消＝回到全屏，客窗口圆角写回 0 并等回执（有上限）；
+        // 宿主图层从不裁切（恒 0），不再从 taskState 恢复一个不存在的 radius 字段。
+        [self requestGuestCornerRadius:0.0 forTask:self.activeTask
+                                reason:@"edge-cancel" timeout:0.04];
+        // v1.0.199：取消回应用同时写 transform/center/alpha；center 回 taskState 里
         // 记录的规范全屏中心（prepareTaskStage 不再记接管瞬间的 S0/C0/A0）。
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
             @"%@: edge cancel return to app center={%.1f,%.1f} transform=%.3f alpha=%.2f t=%.3f",
@@ -611,7 +764,7 @@ static CGFloat LCOSGestureProgressForScale(CGFloat scale, CGFloat cardScale) {
             self.activeTask.transform = original;
             self.activeTask.center = originalCenter;
             self.activeTask.alpha = originalAlpha;
-            self.activeTask.layer.cornerRadius = originalRadius;
+            self.activeTask.layer.cornerRadius = 0;
             self.navigationBar.transform = CGAffineTransformIdentity;
         } completion:^(BOOL finished) {
             [self cancelTransition];
@@ -630,114 +783,132 @@ static CGFloat LCOSGestureProgressForScale(CGFloat scale, CGFloat cardScale) {
     // 应用直接回桌面：桌面从 0.93 长回 100%，和卡片、背景模糊同一条 0.28 秒曲线。
     // 桌面先显示出来（仍在任务层之下），淡出过程中才看得到它在放大。
     // 原生界面（fromLCOS=NO）回的是 LiveContainer，不属于桌面页这一套。
-    // 桌面页此刻的比例：fromLCOS 分支下面先无动画归到 0.93、再动画到 1.0；必须在起播
-    // 动画之前读，updatePageScale: 会把模型值立刻写成 1.0（presentation 仍在起点）。
+    LCOSLauncherView *launcher = LCOSCore.sharedInstance.launcherView;
+    UIView *activeTask = self.activeTask;
+    // 先复位上一轮可能还在播的图标跟随/回弹，保证下面取到的图标本体矩形是静止几何。
+    [launcher resetHomeIconAnimations];
+
+    // 桌面页此刻的比例：先无动画归到 0.93；图标与桌面裁切矩形都在页面动画起播前读，
+    // 不能等 updatePageScale: 把模型值写成 1.0 之后再取。页面随后在同一轮提交里长回 1.0。
     CGFloat pageScale = 1.0;
     if (self.fromLCOS) {
         [[LCOSCore sharedInstance] showDesktopBehindBackground];
         [[LCOSCore sharedInstance] setDesktopPageScale:LCOSDesktopPageScale animated:NO duration:0];
         pageScale = LCOSCore.sharedInstance.launcherView.pageScale;
         if (pageScale < 0.5) pageScale = 1.0;
-        [[LCOSCore sharedInstance] setDesktopPageScale:1.0 animated:YES duration:kLCOSHomeTotalDuration];
-        // 模糊必须和收缩同一条曲线退掉。以前它只在收尾的 -resetTransition 里才归 0，
-        // 也就是卡片已经落到图标之后才「解模糊」——真机上看到的就是
-        // 「卡到图标还在 缩放模糊3，然后桌面才出来」。
-        [[LCOSCore sharedInstance] setDesktopBackdropBlurProgress:0 animated:YES duration:kLCOSHomeTotalDuration];
     }
     // 结构式层级：桌面就在任务层下面，任务缩小、淡出时露出的是桌面页本身。
     // 从当前缩放继续缩，不能先弹回 1.0 再缩（那会先放大一下）。
-    CGFloat currentScale = self.activeTask.transform.a;
-    // 应用回桌面：它在当前页有图标就缩回图标位置，没有就维持原来的中心收缩。
-    LCOSLauncherView *launcher = LCOSCore.sharedInstance.launcherView;
-    // 先复位上一轮可能还在播的图标收缩/回弹，保证下面取到的图标本体矩形是静止几何。
-    [launcher resetHomeIconAnimations];
+    CGFloat currentScale = activeTask ? activeTask.transform.a : 1.0;
+    CGPoint pageCenter = CGPointMake(CGRectGetMidX(self.overlay.bounds), CGRectGetMidY(self.overlay.bounds));
+
+    // 应用回桌面：它在当前页有图标就由真实桌面图标跟飞回图标位，没有就维持原来的中心收缩。
     CGRect homeIcon = CGRectZero;
     LCOSAppModel *homeModel = nil;
-    if (self.fromLCOS && self.activeTask) {
-        homeModel = [self.tasks appModelForTask:self.activeTask];
-        UIView *taskWindow = self.activeTask.window;
+    if (self.fromLCOS && activeTask) {
+        homeModel = [self.tasks appModelForTask:activeTask];
+        UIView *taskWindow = activeTask.window;
         if (homeModel.bundleIdentifier.length && taskWindow && launcher) {
             CGRect iconInWindow = [launcher iconFrameForAppModel:homeModel onCurrentPageInView:taskWindow];
             if (!CGRectIsEmpty(iconInWindow)) {
-                homeIcon = [self.activeTask.superview convertRect:iconInWindow fromView:taskWindow];
+                homeIcon = [activeTask.superview convertRect:iconInWindow fromView:taskWindow];
             }
         }
     }
     // 桌面随后会从 0.93 长回 100%：图标最终的位置要按 100% 反算，卡片才落在
     // 桌面图标真正会停的地方，而不是 0.93 那一帧的位置。
-    CGPoint pageCenter = CGPointMake(CGRectGetMidX(self.overlay.bounds), CGRectGetMidY(self.overlay.bounds));
     CGRect finalIcon = LCOSRectMappedToFullPage(homeIcon, pageCenter, pageScale);
-    CGFloat homeIconScale = (CGRectIsEmpty(finalIcon) || self.activeTask.bounds.size.width < 1)
-        ? 0.0 : finalIcon.size.width / self.activeTask.bounds.size.width;
+    CGFloat homeIconScale = (CGRectIsEmpty(finalIcon) || !activeTask || activeTask.bounds.size.width < 1)
+        ? 0.0 : finalIcon.size.width / activeTask.bounds.size.width;
     BOOL iconShrink = homeIconScale >= 0.05 && homeIconScale <= 0.6;
-    if (iconShrink) {
-        CGPoint iconCenter = CGPointMake(CGRectGetMidX(finalIcon), CGRectGetMidY(finalIcon));
-        // 任务落点 = 0.94 倍图标；图标本体的落点是它自己的 0.94（不是任务/图标尺寸比）。
-        CGFloat taskLandingScale = homeIconScale * kLCOSHomeLandingScale;
-        CGFloat iconLandingScale = kLCOSHomeLandingScale;
-        CGFloat shrinkStartFraction = LCOSHomeFadeStartFraction(currentScale, taskLandingScale);
-        // 开头 0–0.04 秒的远边放大只能在卡片完全盖住放大后的图标时做，不能让人看见：
-        // 1) 淡出起点不早于 0.04 秒（卡片还不透明）；2) 这 0.04 秒内卡片始终完整包住放大后的图标。
-        BOOL allowPop = shrinkStartFraction * kLCOSHomeTotalDuration >= LCOSHomeIconPopDuration;
-        if (allowPop) {
-            allowPop = LCOSHomeIconPopHiddenByCard(finalIcon, pageScale, pageCenter,
-                                                   self.activeTask.bounds.size,
-                                                   currentScale, self.activeTask.center, iconCenter,
-                                                   taskLandingScale, kLCOSHomeTotalDuration,
-                                                   LCOSHomeIconPopDuration);
+
+    // 有图标可落：先按卡片/页面真实轨迹生成图标跟飞关键帧（含淡出起点与采样误差自检）。
+    // 构造只读几何、不启动任何动画，必须在页面动画起播前完成。
+    CAKeyframeAnimation *followAnimation = nil;
+    CGFloat followFadeStart = 0.0;
+    CGFloat followMaxCenterError = 0.0;
+    CGFloat followMaxWidthError = 0.0;
+    CGFloat taskLandingScale = 0.0;
+    CGPoint followIconCenter = CGPointZero;
+    if (iconShrink && activeTask) {
+        followIconCenter = CGPointMake(CGRectGetMidX(finalIcon), CGRectGetMidY(finalIcon));
+        // 任务落点 = 0.94 倍图标；图标本体的落点是它自己的 0.94（与卡片同宽同中心）。
+        taskLandingScale = homeIconScale * kLCOSHomeLandingScale;
+        // 桌面可见区（桌面网格裁切矩形）反算回 100% 满页：网格在页面容器里，此刻模型比例
+        // 仍是起手 pageScale，读出来的矩形就是 0.93 视觉坐标，用同一个映射反算。
+        CGRect clipFull = self.overlay.bounds;
+        UIView *taskWindow = activeTask.window;
+        if (launcher.grid && taskWindow) {
+            CGRect clipInWindow = [activeTask.superview convertRect:[launcher.grid convertRect:launcher.grid.bounds toView:taskWindow]
+                                                           fromView:taskWindow];
+            CGRect mappedClip = LCOSRectMappedToFullPage(clipInWindow, pageCenter, pageScale);
+            if (!CGRectIsEmpty(mappedClip)) clipFull = mappedClip;
         }
-        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"LCOSShell: home shrink icon=%@ scale=%.3f landing=%.3f from=%.3f pageScale=%.3f pop=%d model=%d t=%.3f",
-            NSStringFromCGRect(finalIcon), homeIconScale, taskLandingScale, currentScale, pageScale,
-            allowPop ? 1 : 0, homeModel ? 1 : 0, CACurrentMediaTime()]];
-        // v1.0.182 的"图标副本卡"和 v1.0.185 的两段拆法都已删掉：一份图标、
-        // 一张任务、一条曲线，落地那一帧卡和图标重合。
-        [self.activeTask.layer removeAllAnimations];
-        // v1.0.201：任务视图底色由结构式全屏唯一清空，这里不再临时清
-        //（以前只有走到本分支才透明，没进过后台时四角仍露宿主黑方角）。
-        // 这段是我们自己在缩任务视图：原生回弹看门狗必须让路，收尾时再放开。
-        [[LCOSVirtualWindowCoordinator shared] beginHostTransformHold];
-        // 图标本体只挂一条 settle 关键帧：淡出中段开始缩、0.10 秒到 0.94、0.13 秒回弹到 1.0；
-        // 收尾跨过 t=0.28 的任务落地继续播，新一次打开/隐藏桌面由复位入口撤掉。
-        [launcher playHomeSettleForAppModel:homeModel
-                               landingScale:iconLandingScale
-                          fadeStartFraction:shrinkStartFraction
-                               cardDuration:kLCOSHomeTotalDuration
-                                   allowPop:allowPop];
-        UIView *fadingTask = self.activeTask;
-        [UIView animateWithDuration:kLCOSHomeTotalDuration delay:0
-                            options:UIViewAnimationOptionCurveEaseInOut | UIViewAnimationOptionBeginFromCurrentState
-                         animations:^{
-            fadingTask.transform = CGAffineTransformMakeScale(taskLandingScale, taskLandingScale);
-            fadingTask.center = iconCenter;
-            self.navigationBar.alpha = 0;
-        } completion:^(BOOL finished) {
-            // 先把模型层归零、再撤关键帧：反过来的话会露出一帧 alpha 1。
-            [UIView performWithoutAnimation:^{ fadingTask.alpha = 0.0; }];
-            [fadingTask.layer removeAnimationForKey:kLCOSHomeFadeKey];
-            [[LCOSVirtualWindowCoordinator shared] endHostTransformHold];
-            [self returnHome];
-            // 图标的上一条 settle 收尾仍挂在图标层上继续播到 1.0，不在这里另起回弹。
-        }];
-        // alpha 单独一条关键帧：实心缩到最小卡片那一档才开始淡，落地那一帧正好 0。
-        LCOSInstallHomeAlphaFade(fadingTask, shrinkStartFraction, kLCOSHomeTotalDuration);
-        return;
+        followAnimation = LCOSBuildHomeFollowAnimation(finalIcon, activeTask.center, currentScale,
+                                                       pageScale, pageCenter, activeTask.bounds.size,
+                                                       taskLandingScale, clipFull,
+                                                       &followFadeStart, &followMaxCenterError, &followMaxWidthError);
     }
-    // 没有图标可落（当前页没有这个应用）：落点仍是屏幕中心，但缩放曲线、时长、
-    // 透明度与有图标路径完全一致（v1.0.200）；只是没有图标回弹。
+
+    // 页面缩放与模糊必须和卡片收缩同一条曲线退掉（同一轮提交，动画起点一致）。
+    if (self.fromLCOS) {
+        [[LCOSCore sharedInstance] setDesktopPageScale:1.0 animated:YES duration:kLCOSHomeTotalDuration];
+        [[LCOSCore sharedInstance] setDesktopBackdropBlurProgress:0 animated:YES duration:kLCOSHomeTotalDuration];
+    }
+
+    if (followAnimation && activeTask && launcher) {
+        BOOL followStarted = [launcher playHomeFollowForAppModel:homeModel
+                                                        animation:followAnimation
+                                                      landingTime:kLCOSHomeTotalDuration
+                                                    totalDuration:kLCOSHomeTotalDuration + kLCOSHomeIconBounceDuration];
+        if (followStarted) {
+            BOOL highRes = [LCOSHighResIcon cachedIconForBundleIdentifier:homeModel.bundleIdentifier] != nil;
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"LCOSShell: home follow icon=%@ from=%.3f landing=%.3f fadeStart=%.3f pageScale=%.3f duration=%.0fms bounce=%.0fms samples=%ld maxCenterErr=%.2f maxWidthErr=%.2f highRes=%d model=%d t=%.3f",
+                NSStringFromCGRect(finalIcon), currentScale, taskLandingScale, followFadeStart,
+                pageScale, kLCOSHomeTotalDuration * 1000.0, kLCOSHomeIconBounceDuration * 1000.0,
+                (long)kLCOSHomeFollowSampleCount, followMaxCenterError, followMaxWidthError,
+                highRes ? 1 : 0, homeModel ? 1 : 0, CACurrentMediaTime()]];
+            // v1.0.204：图标跟飞期间由桌面图标自己跟卡片（关键帧挂在图标本体层上），这里撤掉
+            // 任务上旧动画后只动卡片自己的 transform/center，与图标关键帧同一轮提交。
+            // 这段是我们自己在缩任务视图：原生回弹看门狗必须让路，收尾时再放开。
+            [activeTask.layer removeAllAnimations];
+            [[LCOSVirtualWindowCoordinator shared] beginHostTransformHold];
+            UIView *fadingTask = activeTask;
+            [UIView animateWithDuration:kLCOSHomeTotalDuration delay:0
+                                options:UIViewAnimationOptionCurveEaseInOut | UIViewAnimationOptionBeginFromCurrentState
+                             animations:^{
+                fadingTask.transform = CGAffineTransformMakeScale(taskLandingScale, taskLandingScale);
+                fadingTask.center = followIconCenter;
+                self.navigationBar.alpha = 0;
+            } completion:^(BOOL finished) {
+                // 先把模型层归零、再撤关键帧：反过来的话会露出一帧 alpha 1。
+                [UIView performWithoutAnimation:^{ fadingTask.alpha = 0.0; }];
+                [fadingTask.layer removeAnimationForKey:kLCOSHomeFadeKey];
+                [[LCOSVirtualWindowCoordinator shared] endHostTransformHold];
+                [self returnHome];
+                // 图标跟飞关键帧继续播到 0.41s 回弹结束，z-order 由 LCOSGrid 按代次恢复。
+            }];
+            // 卡片 alpha 从图标完整落入桌面可见区的时刻线性淡出，落地那一帧正好 0。
+            LCOSInstallHomeAlphaFade(fadingTask, followFadeStart, kLCOSHomeTotalDuration);
+            return;
+        }
+    }
+    // 没有图标可落（当前页没有这个应用，或当前页找不到图标本体）：落点仍是屏幕中心，
+    // 但缩放曲线、时长、透明度与有图标路径完全一致（v1.0.200）；只是没有图标回弹。
     CGFloat iconSide = [LCOSLayout value:@"iconSize"];
-    CGFloat taskWidth = self.activeTask.bounds.size.width;
+    CGFloat taskWidth = activeTask.bounds.size.width;
     CGFloat endScale = taskWidth > 1.0
         ? MAX(0.05, iconSide / taskWidth * kLCOSHomeLandingScale)
         : currentScale * 0.86;
     if (currentScale > 0.0) endScale = MIN(endScale, currentScale);
-    CGPoint center = CGPointMake(CGRectGetMidX(self.overlay.bounds), CGRectGetMidY(self.overlay.bounds));
+    CGPoint center = pageCenter;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"LCOSShell: home shrink center scale=%.3f from=%.3f iconSide=%.1f center={%.1f,%.1f} t=%.3f",
         endScale, currentScale, iconSide, center.x, center.y, CACurrentMediaTime()]];
-    [self.activeTask.layer removeAllAnimations];
+    [activeTask.layer removeAllAnimations];
     [[LCOSVirtualWindowCoordinator shared] beginHostTransformHold];
-    UIView *fadingTask = self.activeTask;
+    UIView *fadingTask = activeTask;
     [UIView animateWithDuration:kLCOSHomeTotalDuration delay:0
                         options:UIViewAnimationOptionCurveEaseInOut | UIViewAnimationOptionBeginFromCurrentState
                      animations:^{

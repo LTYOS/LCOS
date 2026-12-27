@@ -2,6 +2,7 @@
 
 #import <UIKit/UIKit.h>
 
+@class CAKeyframeAnimation;
 @class LCOSGrid;
 @class LCOSDock;
 @class LCOSAppModel;
@@ -26,15 +27,13 @@
 - (void)setBackdropBlurProgress:(CGFloat)progress animated:(BOOL)animated duration:(NSTimeInterval)duration;
 /// 应用图标在所有页里的矩形（换算到 view 坐标）；找不到返回 CGRectZero。
 - (CGRect)iconFrameForAppModel:(LCOSAppModel *)appModel inView:(UIView *)view;
-/// 回桌面图标本体的收尾动画（单一 settle 关键帧：淡出中段缩到落点比例并回中心，再回弹到 1.0；
-/// 远边预放大只在不透明段内、名称不动）。
-/// landingScale 是图标自身落点比例（如 0.94）；allowPop 只在卡片全程盖住放大后的图标时为 YES。
-- (void)playHomeSettleForAppModel:(LCOSAppModel *)appModel
-                     landingScale:(CGFloat)landingScale
-                fadeStartFraction:(CGFloat)fadeStartFraction
-                     cardDuration:(CFTimeInterval)cardDuration
-                         allowPop:(BOOL)allowPop;
-/// 复位所有图标本体的回桌面动画与缩放（回桌面计算图标矩形前、隐藏桌面/重建图标前调用）。
+/// 回桌面图标跟随卡片（v1.0.204）：用 Edge 按卡片与页面轨迹采样好的关键帧驱动当前页
+/// 真实图标本体；找不到当前页图标返回 NO（调用方走无图标回桌面路径）。
+- (BOOL)playHomeFollowForAppModel:(LCOSAppModel *)appModel
+                        animation:(CAKeyframeAnimation *)animation
+                      landingTime:(CFTimeInterval)landingTime
+                    totalDuration:(CFTimeInterval)totalDuration;
+/// 复位所有图标本体的回桌面动画、层级、阴影与原图（回桌面计算图标矩形前、隐藏桌面/重建图标前调用）。
 - (void)resetHomeIconAnimations;
 /// 应用图标在当前页的矩形（换算到 view 坐标）；当前页没有它返回 CGRectZero。
 - (CGRect)iconFrameForAppModel:(LCOSAppModel *)appModel onCurrentPageInView:(UIView *)view;

@@ -2,6 +2,7 @@
 
 #import <UIKit/UIKit.h>
 
+@class CAKeyframeAnimation;
 @class LCOSAppModel;
 
 NS_ASSUME_NONNULL_BEGIN
@@ -36,19 +37,17 @@ NS_ASSUME_NONNULL_BEGIN
 - (CGRect)iconFrameForAppModel:(LCOSAppModel *)appModel onCurrentPageInView:(UIView *)view;
 
 /**
- 回桌面图标收尾：只给图标本体播一条 settle CA transform 关键帧（远边预放大、名称不动）。
- landingScale 是图标自身的落点比例（如 0.94），不是任务/图标尺寸比；
- fadeStartFraction 是卡片淡出起点占卡片总时长的比例，图标保持到淡出中段（alpha≈0.5）
- 再以 0.10 秒缩到 landingScale 并回中心，最后以 0.13 秒回弹到 1.0；allowPop 只决定是否先做
- 不可见的 1.0→1.05 放大。卡片与桌面仍在原来的 0.28 秒曲线里落地，图标收尾跨过落地继续播。
+ 回桌面图标跟随卡片（v1.0.204）：只找**当前页**的图标本体，用调用方按卡片与页面
+ 轨迹采样好的 CA 关键帧驱动它；同时把它临时提到页面子视图最前（名称标签压到本体下、
+ 阴影隐藏由 LCOSAppIconView 处理），totalDuration 秒后恢复原 z-order。
+ 找不到当前页图标、或图标已不在页上时返回 NO，调用方改走无图标回桌面路径。
  */
-- (void)playHomeSettleForAppModel:(LCOSAppModel *)appModel
-                     landingScale:(CGFloat)landingScale
-                fadeStartFraction:(CGFloat)fadeStartFraction
-                     cardDuration:(CFTimeInterval)cardDuration
-                         allowPop:(BOOL)allowPop;
+- (BOOL)playHomeFollowForAppModel:(LCOSAppModel *)appModel
+                        animation:(CAKeyframeAnimation *)animation
+                      landingTime:(CFTimeInterval)landingTime
+                    totalDuration:(CFTimeInterval)totalDuration;
 
-/// 复位所有图标的回桌面动画与缩放（回桌面计算图标矩形前、移除旧页建新页前调用）。
+/// 复位所有图标的回桌面动画、图片、标签层级与临时 z-order（回桌面计算图标矩形前、移除旧页建新页前调用）。
 - (void)resetHomeIconAnimations;
 
 @end

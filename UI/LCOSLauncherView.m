@@ -193,31 +193,26 @@ static const CGFloat kLCOSDesktopBlurRadius = 26.0;
     return [self.grid iconFrameForAppModel:appModel onCurrentPageInView:view];
 }
 
-// 回桌面图标本体的动画：真正的动作在 LCOSGrid / LCOSAppIconView 里——图标视图归网格
-// 持有，只有它知道图标在哪一页。这里只做路由与判据日志，不在 launcher 里再遍历一遍页面：
-// 同一件事只留一条路径。
-- (void)playHomeSettleForAppModel:(LCOSAppModel *)appModel
-                     landingScale:(CGFloat)landingScale
-                fadeStartFraction:(CGFloat)fadeStartFraction
-                     cardDuration:(CFTimeInterval)cardDuration
-                         allowPop:(BOOL)allowPop {
-    if (!appModel) return;
+// 回桌面图标跟随卡片（v1.0.204）：真正的动作在 LCOSGrid / LCOSAppIconView 里——图标视图归
+// 网格持有，只有它知道图标在哪一页、z-order 怎么恢复。这里只做路由与判据日志，不在
+// launcher 里再遍历一遍页面：同一件事只留一条路径。找不到当前页图标返回 NO 让 Edge 走无图标路径。
+- (BOOL)playHomeFollowForAppModel:(LCOSAppModel *)appModel
+                        animation:(CAKeyframeAnimation *)animation
+                      landingTime:(CFTimeInterval)landingTime
+                    totalDuration:(CFTimeInterval)totalDuration {
     LCOSGrid *grid = self.grid;
-    if (!grid) return;
-    // 判据：这行必须打出来。打出来就说明回桌面真的跑到这一步了，而不是宿主换了个 pid。
-    BOOL found = !CGRectIsEmpty([grid iconFrameForAppModel:appModel inView:self.view]);
-    CFTimeInterval holdEnd = LCOSHomeIconSettleHoldEnd(fadeStartFraction, cardDuration);
-    CFTimeInterval total = LCOSHomeIconSettleTotalDuration(fadeStartFraction, cardDuration);
+    BOOL found = NO;
+    if (appModel && animation && grid) {
+        found = [grid playHomeFollowForAppModel:appModel
+                                      animation:animation
+                                    landingTime:landingTime
+                                  totalDuration:totalDuration];
+    }
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launcher: home icon settle landing=%.3f fadeStart=%.3f holdEnd=%.0fms shrink=%.0fms bounce=%.0fms total=%.0fms pop=%d found=%d t=%.3f",
-        landingScale, fadeStartFraction, holdEnd * 1000.0, LCOSHomeIconShrinkDuration * 1000.0,
-        LCOSHomeIconBounceDuration * 1000.0, total * 1000.0, allowPop ? 1 : 0, found,
-        CACurrentMediaTime()]];
-    [grid playHomeSettleForAppModel:appModel
-                        landingScale:landingScale
-                   fadeStartFraction:fadeStartFraction
-                        cardDuration:cardDuration
-                            allowPop:allowPop];
+        @"LCOS Launcher: home icon follow landing=%.0fms bounce=%.0fms total=%.0fms found=%d t=%.3f",
+        landingTime * 1000.0, MAX(0.0, totalDuration - landingTime) * 1000.0,
+        totalDuration * 1000.0, found, CACurrentMediaTime()]];
+    return found;
 }
 
 - (void)resetHomeIconAnimations {

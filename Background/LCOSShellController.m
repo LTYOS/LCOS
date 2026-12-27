@@ -182,6 +182,31 @@ static void LCOSCollectGuestSceneViews(UIView *task, UIView **outSceneView, UIVi
     return nil;
 }
 
+// v1.0.204：圆角契约"卡片及过渡 62，全屏落定 0"的统一写入口。
+// 目标客进程优先用本次出场记下的标识（出场中），否则按任务模型/pid 现场求。
+// timeout<=0 只写不等（起播预写）；timeout>0 等客进程回执，有上限，超时只记录。
+- (BOOL)requestGuestCornerRadius:(CGFloat)radius forTask:(UIView *)task
+                          reason:(NSString *)reason timeout:(CFTimeInterval)timeout {
+    if (!task) return NO;
+    NSString *guest = nil;
+    if (self.appearanceActive && self.appearanceTask == task && self.appearanceGuestIdentifier.length) {
+        guest = self.appearanceGuestIdentifier;
+    } else {
+        LCOSAppModel *model = [self.tasks appModelForTask:task];
+        guest = [self guestIdentifierForTask:task model:model];
+    }
+    if (!guest.length) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"%@: guest corner request skipped (no guest) radius=%.1f reason=%@ t=%.3f",
+            self.name, radius, reason ?: @"-", CACurrentMediaTime()]];
+        return NO;
+    }
+    CFTimeInterval stamp = LCOSHostSetGuestCornerRadius(radius, guest);
+    if (stamp <= 0) return NO;
+    if (timeout <= 0) return YES;
+    return LCOSHostWaitForGuestCornerAck(stamp, guest, radius, timeout, reason);
+}
+
 // 已经由注册表（presentTaskIfReady）激活过宿主窗口的入口：presentTask 里不再重复激活。
 - (void)presentTaskAlreadyActivated:(UIView *)task {
     self.presentedAfterActivation = YES;
@@ -360,9 +385,8 @@ static void LCOSCollectGuestSceneViews(UIView *task, UIView **outSceneView, UIVi
         self.appearanceAnchor = (cold && tapCurtain.animationBeginTime > 0)
             ? tapCurtain.animationBeginTime : 0;
         [self clearAppearanceSceneRetry];
-        if (self.appearanceGuestIdentifier.length) {
-            LCOSHostSetGuestCornerRadius(LCOSDisplayCornerRadius(), self.appearanceGuestIdentifier);
-        }
+        [self requestGuestCornerRadius:LCOSDisplayCornerRadius() forTask:task
+                                reason:@"present" timeout:0];
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
             @"%@: appearance start cold=%d origin=%@ originScale=%.3f to=%@ card=%d contentReady=%d tap=%.0fms t=%.3f anchor=%.3f",
             self.name, cold ? 1 : 0, NSStringFromCGPoint(startCenter), startScale,
@@ -602,7 +626,7 @@ static NSString *LCOSProbeViewLayerSummary(NSString *name, UIView *view) {
     }
     [self clearAppearanceSceneRetry];
     if (resumedFromPending) {
-        // pending 恢复：先按 now 重锚时间轴，再装正式组；正常热启动不重锚、不 hold。
+        // pending 恢复：先按 now 重锚时间轴（beginTime=now），再装正式组；正常热启动不重锚、不 hold。
         [LCOSLaunchCoordinator rebaseHotLaunchTimelineForPendingResume];
     }
     [LCOSLaunchCoordinator startHotLaunchAnimationForTask:task
@@ -697,6 +721,12 @@ static NSString *LCOSProbeViewLayerSummary(NSString *name, UIView *view) {
             // 结束；这里只清残留的卡/状态，别去结束可能属于新一段出场的探针。
             BOOL stillActive = strongSelf.appearanceActive;
             [strongSelf removeAppearanceCurtain];
+            // v1.0.204：覆盖层撤掉、全屏已稳定，客窗口切到 0 圆角（方形内容铺到物理屏边缘）；
+            // 若手势已接管（stillActive=NO），圆角已由手势路径写回 62，绝不能在这里改 0。
+            if (stillActive) {
+                [strongSelf requestGuestCornerRadius:0.0 forTask:weakTask
+                                              reason:@"fullscreen-reveal" timeout:0.04];
+            }
             [strongSelf resetAppearanceState];
             [LCOSVirtualWindowCoordinator shared].appearanceZoomActive = NO;
             if (stillActive) LCOSLaunchProbeEnd(@"reveal-complete");
@@ -933,6 +963,8 @@ static NSString *LCOSProbeViewLayerSummary(NSString *name, UIView *view) {
         [self removeAppearanceCurtain];
         [self stopAppearanceFinishProbe];
         [LCOSVirtualWindowCoordinator shared].appearanceZoomActive = NO;
+        // v1.0.204：热启动全屏落定，客窗口圆角切 0（等回执，有上限）。
+        [self requestGuestCornerRadius:0.0 forTask:task reason:@"fullscreen-hot" timeout:0.04];
         [self resetAppearanceState];
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
             @"%@: appearance finish reason=animation-complete cold=0 natural=1 card=0 task=%@ alpha=%.2f interaction=%d t=%.3f",
@@ -977,6 +1009,10 @@ static NSString *LCOSProbeViewLayerSummary(NSString *name, UIView *view) {
     [self removeAppearanceCurtain];
     [self stopAppearanceFinishProbe];
     [LCOSVirtualWindowCoordinator shared].appearanceZoomActive = NO;
+    // v1.0.204：露出式兜底也把任务写成了全屏，客窗口圆角切 0（等回执，有上限）。
+    [self requestGuestCornerRadius:0.0 forTask:task
+                            reason:[NSString stringWithFormat:@"expose-%@", reason ?: @"unspecified"]
+                            timeout:0.04];
     [self resetAppearanceState];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"%@: appearance finish reason=%@ cold=%d natural=0 expose=1 card=%d task=%@ alpha=%.2f interaction=%d t=%.3f",
@@ -1131,7 +1167,6 @@ static NSString *LCOSProbeViewLayerSummary(NSString *name, UIView *view) {
         @"transform": [NSValue valueWithCGAffineTransform:CGAffineTransformIdentity],
         @"alpha": @(1.0),
         @"hidden": @(task.hidden),
-        @"radius": @(task.layer.cornerRadius),
         @"interaction": @(task.userInteractionEnabled)} mutableCopy];
     task.userInteractionEnabled = NO;
 }
@@ -1145,7 +1180,6 @@ static NSString *LCOSProbeViewLayerSummary(NSString *name, UIView *view) {
         task.alpha = [self.taskState[@"alpha"] doubleValue];
         task.hidden = [self.taskState[@"hidden"] boolValue];
         task.userInteractionEnabled = [self.taskState[@"interaction"] boolValue];
-        task.layer.cornerRadius = [self.taskState[@"radius"] doubleValue];
     }
     self.taskState = nil;
     self.taskStage = nil;
@@ -1408,7 +1442,17 @@ static NSString *LCOSProbeViewLayerSummary(NSString *name, UIView *view) {
         weakSelf.returningFromSwitcher = YES;
         [weakSelf presentTask:task];
         weakSelf.returningFromSwitcher = NO;
+        // v1.0.204：卡片已放大成规范全屏（presentTask 不走出场动画），现在落定 0 圆角。
+        [weakSelf requestGuestCornerRadius:0.0 forTask:task
+                                    reason:@"switcher-return" timeout:0.04];
         [weakSelf resetTransition];
+    };
+    // v1.0.204：卡片→全屏动画开始前把客窗口圆角写回 62 并等回执（有上限），
+    // 动画期间四角始终是圆的；动画结束由 onTaskPresented 切 0。
+    self.switcher.onTaskWillPresent = ^(UIView *task) {
+        if (!task) return;
+        [weakSelf requestGuestCornerRadius:LCOSDisplayCornerRadius() forTask:task
+                                    reason:@"switcher-present" timeout:0.04];
     };
     NSMutableArray<UIView *> *tasks = [[self.tasks tasksByRecencyFromLCOS:self.fromLCOS] mutableCopy];
     // 这里原来每张任务都跑一遍 reassertFullscreenForTaskView（8 个任务就是 8 次布局）。

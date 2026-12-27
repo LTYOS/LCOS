@@ -205,6 +205,12 @@ NSString *LCOSAppearanceCornerPath(void) {
     return LCOSSharedStateFile(@"appearance.corner");
 }
 
+// 客进程应用圆角后的回执（v1.0.204）：格式 <target> <radius> <stamp> <now>。
+// 宿主按请求戳判等，确认半径真的落到客进程窗口上之后才继续手势/收尾。
+static NSString *LCOSAppearanceCornerAckPath(void) {
+    return LCOSSharedStateFile(@"appearance.cornerack");
+}
+
 CGFloat LCOSDisplayCornerRadius(void) {
     CGFloat radius = 0.0;
     UIScreen *screen = UIScreen.mainScreen;
@@ -220,23 +226,88 @@ CGFloat LCOSDisplayCornerRadius(void) {
     return radius;
 }
 
-void LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable guestIdentifier) {
+CFTimeInterval LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable guestIdentifier) {
     NSString *path = LCOSAppearanceCornerPath();
-    if (!path.length) return;
+    if (!path.length) return 0;
     NSString *target = guestIdentifier.length ? guestIdentifier : @"-";
-    NSString *line = [NSString stringWithFormat:@"%@ %.2f %.6f\n", target, radius, CACurrentMediaTime()];
-    [line writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+    CFTimeInterval stamp = CACurrentMediaTime();
+    NSString *line = [NSString stringWithFormat:@"%@ %.2f %.6f\n", target, radius, stamp];
+    BOOL written = [line writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+    if (!written) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Appearance: host set guest corner FAILED radius=%.1f guest=%@ stamp=%.3f t=%.3f",
+            radius, target, stamp, CACurrentMediaTime()]];
+        return 0;
+    }
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Appearance: host set guest corner radius=%.1f guest=%@ t=%.3f",
-        radius, target, CACurrentMediaTime()]];
+        @"LCOS Appearance: host set guest corner radius=%.1f guest=%@ stamp=%.3f t=%.3f",
+        radius, target, stamp, CACurrentMediaTime()]];
     CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
         (__bridge CFStringRef)LCOSAppearanceCornerNotification, NULL, NULL, true);
+    return stamp;
+}
+
+BOOL LCOSHostWaitForGuestCornerAck(CFTimeInterval stamp, NSString * _Nullable guestIdentifier,
+                                   CGFloat radius, CFTimeInterval timeout, NSString * _Nullable reason) {
+    if (stamp <= 0) return NO;
+    NSString *path = LCOSAppearanceCornerAckPath();
+    if (!path.length) return NO;
+    NSString *target = guestIdentifier.length ? guestIdentifier : @"-";
+    NSString *trace = reason.length ? reason : @"-";
+    CFTimeInterval started = CACurrentMediaTime();
+    CFTimeInterval deadline = started + MAX(0.0, timeout);
+    BOOL reposted = NO;
+    NSUInteger polls = 0;
+    for (;;) {
+        polls += 1;
+        NSString *text = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:NULL];
+        if (text.length) {
+            NSMutableArray<NSString *> *values = [NSMutableArray array];
+            for (NSString *part in [text componentsSeparatedByCharactersInSet:
+                                    [NSCharacterSet whitespaceAndNewlineCharacterSet]]) {
+                if (part.length) [values addObject:part];
+            }
+            if (values.count >= 3) {
+                NSString *ackTarget = values[0];
+                CGFloat ackRadius = values[1].doubleValue;
+                CFTimeInterval ackStamp = values[2].doubleValue;
+                if ([ackTarget isEqualToString:target] &&
+                    fabs(ackRadius - radius) <= 0.51 &&
+                    fabs(ackStamp - stamp) <= 0.0006) {
+                    CFTimeInterval now = CACurrentMediaTime();
+                    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                        @"LCOS Appearance: host corner ack reason=%@ radius=%.1f guest=%@ wait=%.2fms polls=%lu stamp=%.3f t=%.3f",
+                        trace, radius, target, (now - started) * 1000.0, (unsigned long)polls,
+                        stamp, now]];
+                    return YES;
+                }
+            }
+        }
+        CFTimeInterval now = CACurrentMediaTime();
+        if (now >= deadline) break;
+        // 通知丢了一次也不能让手势干等：走到超时一半时重发一次广播（客进程按戳判等，
+        // 已应用过的不会重复写回执）。
+        if (!reposted && now - started >= timeout * 0.5) {
+            reposted = YES;
+            CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+                (__bridge CFStringRef)LCOSAppearanceCornerNotification, NULL, NULL, true);
+        }
+        usleep(2000);
+    }
+    CFTimeInterval end = CACurrentMediaTime();
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Appearance: host corner ack timeout reason=%@ radius=%.1f guest=%@ timeout=%.0fms polls=%lu stamp=%.3f t=%.3f",
+        trace, radius, target, timeout * 1000.0, (unsigned long)polls, stamp, end]];
+    return NO;
 }
 
 @interface LCOSGuestCornerApplier : NSObject
 @property (nonatomic, assign) CGFloat targetRadius;
 @property (nonatomic, assign) BOOL hasTargetRadius;
 @property (nonatomic, assign) CFTimeInterval cornerStamp;
+/// v1.0.204：最近一次匹配到的共享文件目标（回执里原样写回）与已经回执过的请求戳。
+@property (nonatomic, copy) NSString *requestTarget;
+@property (nonatomic, assign) CFTimeInterval ackedStamp;
 /// v1.0.200：至少有一次把半径落到现有窗口上（无论 layer 有没有变化）；只用来停止启动重试。
 @property (nonatomic, assign) BOOL appliedToWindows;
 @property (nonatomic, assign) BOOL retriesArmed;
@@ -244,6 +315,7 @@ void LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable guestIden
 - (NSArray<UIWindow *> *)appWindows;
 - (void)applyFromDisk;
 - (void)applyRadius:(CGFloat)radius;
+- (void)writeCornerAckIfNeededForRadius:(CGFloat)radius windows:(NSUInteger)windowsCount;
 - (void)applyEarlyIfPossible;
 - (void)armGeometryProbe;
 - (void)armApplyRetries;
@@ -316,6 +388,8 @@ void LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable guestIden
     }
     // 只要窗口存在并走过一遍（哪怕值已相同、无需改 layer），就算"已经落到窗口"。
     self.appliedToWindows = YES;
+    // v1.0.204：值落到窗口之后立刻写回执（即便这次没有 layer 变化）；宿主在等它。
+    [self writeCornerAckIfNeededForRadius:value windows:windows.count];
     if (!count) return;
     // 判据：这条日志同时记下窗口尺寸与安全区。起播时记一次，之后 0.1/0.2/0.4/0.8 秒
     // 各看一次——尺寸或安全区变了就说明宿主在缩放中途改过 scene settings
@@ -329,6 +403,29 @@ void LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable guestIden
         @"LCOS Appearance: guest window corner radius=%.1f windows=%lu bounds=%@ insets=%@ start=%.3f elapsed=%.2fms t=%.3f",
         value, (unsigned long)count, NSStringFromCGRect(bounds), NSStringFromUIEdgeInsets(insets),
         start, (end - start) * 1000.0, end]];
+}
+
+// 客进程：半径已经落到窗口上之后，按当前请求戳写回执文件，宿主轮询它确认。
+// 同一个戳只回执一次；写失败不记 ackedStamp，等下一次通知/重试再写。
+- (void)writeCornerAckIfNeededForRadius:(CGFloat)radius windows:(NSUInteger)windowsCount {
+    if (self.cornerStamp <= 0 || self.cornerStamp <= self.ackedStamp) return;
+    NSString *path = LCOSAppearanceCornerAckPath();
+    if (!path.length) return;
+    NSString *target = self.requestTarget.length ? self.requestTarget : @"-";
+    CFTimeInterval now = CACurrentMediaTime();
+    NSString *line = [NSString stringWithFormat:@"%@ %.2f %.6f %.3f\n",
+                      target, radius, self.cornerStamp, now];
+    BOOL written = [line writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+    if (!written) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Appearance: guest corner ack write FAILED radius=%.1f target=%@ stamp=%.3f windows=%lu t=%.3f",
+            radius, target, self.cornerStamp, (unsigned long)windowsCount, now]];
+        return;
+    }
+    self.ackedStamp = self.cornerStamp;
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Appearance: guest corner ack radius=%.1f target=%@ stamp=%.3f windows=%lu t=%.3f",
+        radius, target, self.cornerStamp, (unsigned long)windowsCount, now]];
 }
 
 // 窗口准备显示的当拍同步应用缓存的目标半径；文件还没读过才去读盘。
@@ -463,6 +560,8 @@ void LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable guestIden
     // 一次出场 6–7 条，纯噪音（v1.0.173 的删除清单写了、代码里漏删）。
     if (!match) return;
     // 先落圆角再挂探针：通知到达当拍就把窗口圆角设好，探针负责记之后有没有几何漂移。
+    // v1.0.204：requestTarget 必须早于 applyRadius 写入，回执要用它原样写回。
+    self.requestTarget = target;
     self.cornerStamp = stamp;
     [self applyRadius:radius];
     [self armGeometryProbe];
