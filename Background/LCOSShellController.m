@@ -380,7 +380,7 @@ static void LCOSCollectGuestSceneViews(UIView *task, UIView **outSceneView, UIVi
                 task.frame = task.superview.bounds;
                 task.alpha = 1.0;
             }];
-            [self startHotAppearanceIfSceneReadyForTask:task];
+            [self startHotAppearanceIfSceneReadyForTask:task resumedFromPending:NO];
             [LCOSLaunchCoordinator setLandingObserver:self];
         }
         [self startAppearanceFinishProbeForTask:task anchor:self.appearanceAnchor];
@@ -566,10 +566,16 @@ static NSString *LCOSProbeViewLayerSummary(NSString *name, UIView *view) {
 }
 
 // 热启动/无卡：task 自己挂动画组。目标 scene 未前台激活时挂起，等激活通知重试。
-- (void)startHotAppearanceIfSceneReadyForTask:(UIView *)task {
+- (void)startHotAppearanceIfSceneReadyForTask:(UIView *)task resumedFromPending:(BOOL)resumedFromPending {
     if (!self.appearanceActive || self.appearanceCold || self.appearanceTask != task) return;
     UIWindowScene *scene = task.window.windowScene;
     if (scene && scene.activationState != UISceneActivationStateForegroundActive) {
+        // pending 期间不能什么都不挂：把 task 固定在动画组首帧（图标位、alpha 0），
+        // 等 scene 激活后再重锚时间轴、换正式动画组，避免用过期锚一装上就跳过整段。
+        [LCOSLaunchCoordinator holdHotLaunchStartForTask:task
+                                              fromCenter:self.appearanceFromCenter
+                                               fromScale:self.appearanceFromScale
+                                                toCenter:self.appearanceToCenter];
         if (!self.appearanceSceneRetryPending) {
             self.appearanceSceneRetryPending = YES;
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
@@ -589,12 +595,16 @@ static NSString *LCOSProbeViewLayerSummary(NSString *name, UIView *view) {
                         strongSelf.appearanceTask != weakTask) return;
                     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
                         @"%@: hot appearance resumed after scene activated", strongSelf.name]];
-                    [strongSelf startHotAppearanceIfSceneReadyForTask:weakTask];
+                    [strongSelf startHotAppearanceIfSceneReadyForTask:weakTask resumedFromPending:YES];
                 }];
         }
         return;
     }
     [self clearAppearanceSceneRetry];
+    if (resumedFromPending) {
+        // pending 恢复：先按 now 重锚时间轴，再装正式组；正常热启动不重锚、不 hold。
+        [LCOSLaunchCoordinator rebaseHotLaunchTimelineForPendingResume];
+    }
     [LCOSLaunchCoordinator startHotLaunchAnimationForTask:task
                                               fromCenter:self.appearanceFromCenter
                                                fromScale:self.appearanceFromScale
