@@ -24,6 +24,8 @@ static const CGFloat kLCOSCoverBlurRadius = 26.0;
 /// 落地后已经保持卡底静态（幂等）。v1.0.200 起只处理卡底，不改卡后的桌面快照/模糊层。
 @property (nonatomic, assign) BOOL curtainHeld;
 @property (nonatomic, assign) BOOL becameVisibleLogged;
+/// v1.0.205：启动图标跟飞期间 hide 掉 cover 的壁纸/页面/模糊快照层。
+@property (nonatomic, assign) BOOL handoffBackdropHidden;
 + (UIWindowScene *)launchSceneForLauncher:(nullable LCOSLauncherView *)launcher;
 - (instancetype)initWithScene:(UIWindowScene *)scene;
 - (void)configureCoverLayers;
@@ -254,6 +256,8 @@ static const CGFloat kLCOSCoverBlurRadius = 26.0;
     self.handoffVisualsStarted = NO;
     self.curtainHeld = NO;
     self.alpha = 1.0;
+    self.handoffBackdropHidden = NO;
+    self.wallpaperHost.hidden = NO;
     self.pageHost.hidden = NO;
     self.blurView.hidden = NO;
     self.rootViewController.view.backgroundColor = UIColor.clearColor;
@@ -330,19 +334,36 @@ static const CGFloat kLCOSCoverBlurRadius = 26.0;
 }
 
 - (void)startHandoffVisualsIfNeeded {
+    [self startHandoffVisualsIfNeededWithDelay:0];
+}
+
+- (void)startHandoffVisualsIfNeededWithDelay:(CFTimeInterval)delay {
     if (!self.prepared || self.handoffVisualsStarted) return;
     self.handoffVisualsStarted = YES;
+    CFTimeInterval clampedDelay = MAX(0.0, delay);
     UIView *pageHost = self.pageHost;
     UIView *blurView = self.blurView;
-    [UIView animateWithDuration:LCOSLaunchTimelineTotalDuration delay:0
+    [UIView animateWithDuration:LCOSLaunchTimelineTotalDuration delay:clampedDelay
          options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
                       animations:^{
         pageHost.transform = CGAffineTransformMakeScale(LCOSDesktopPageScale, LCOSDesktopPageScale);
         blurView.alpha = 1.0;
     } completion:nil];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launch: cover handoff scale=%.2f blur=1 duration=%.2fs t=%.3f",
-        LCOSDesktopPageScale, LCOSLaunchTimelineTotalDuration, CACurrentMediaTime()]];
+        @"LCOS Launch: cover handoff scale=%.2f blur=1 duration=%.2fs delay=%.0fms t=%.3f",
+        LCOSDesktopPageScale, LCOSLaunchTimelineTotalDuration, clampedDelay * 1000.0, CACurrentMediaTime()]];
+}
+
+- (void)setHandoffBackdropHidden:(BOOL)hidden {
+    if (!self.prepared) return;
+    if (self.handoffBackdropHidden == hidden) return;
+    self.handoffBackdropHidden = hidden;
+    self.wallpaperHost.hidden = hidden;
+    self.pageHost.hidden = hidden;
+    self.blurView.hidden = hidden;
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Launch: cover backdrop hidden=%d reason=launch-icon-follow t=%.3f",
+        hidden ? 1 : 0, CACurrentMediaTime()]];
 }
 
 - (void)holdCurtain {
@@ -367,6 +388,7 @@ static const CGFloat kLCOSCoverBlurRadius = 26.0;
     self.rootViewController = nil;
     self.prepared = NO;
     self.handoffVisualsStarted = NO;
+    self.handoffBackdropHidden = NO;
     self.curtainHeld = NO;
     self.becameVisibleLogged = NO;
     self.windowScene = nil;
