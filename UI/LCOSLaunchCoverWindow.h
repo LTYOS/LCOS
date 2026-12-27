@@ -50,9 +50,7 @@ NS_ASSUME_NONNULL_BEGIN
 /// 把冷启动卡挂进覆盖层最上层。
 - (void)attachCurtain:(LCOSLaunchCurtain *)curtain;
 
-/// 点击那一刻启动覆盖层自己的桌面收缩/模糊时间轴（幂等；与真实桌面同一条曲线）。
-- (void)startHandoffVisualsIfNeeded;
-/// v1.0.205：与卡片 beginTime 对齐的延迟版本；delay=0 等同旧入口。
+/// v1.0.205：启动交接时启动覆盖层自己的桌面收缩/模糊时间轴，与卡片 beginTime 对齐（幂等；与真实桌面同一条曲线）。
 - (void)startHandoffVisualsIfNeededWithDelay:(CFTimeInterval)delay;
 /// v1.0.205 启动图标跟飞：跟飞期间暂时隐藏快照壁纸/页面/模糊层，露出宿主窗口里的真实桌面；
 /// 卡片不透明或取消时恢复。只影响 cover 自己的快照层，不动窗口层级。
