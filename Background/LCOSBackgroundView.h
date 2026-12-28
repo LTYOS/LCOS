@@ -12,7 +12,7 @@ typedef NSDictionary<NSString *, id> *LCOSCardInfo;
 @property (nonatomic, copy) BOOL (^onActivateTask)(UIView *taskView);
 @property (nonatomic, copy) BOOL (^onCloseTask)(UIView *taskView);
 @property (nonatomic, copy) void (^onTaskPresented)(UIView *taskView);
-/// 卡片开始放大成全屏之前回调（几何变化前）：壳层在这里把客窗口圆角写回 62 并等回执。
+/// 卡片开始放大成全屏之前回调（几何变化前）：壳层在这里把客窗口圆角写回显示安全半径（系统回报值 − 2，本机 60）并等回执。
 @property (nonatomic, copy) void (^onTaskWillPresent)(UIView *taskView);
 /// 退场第一帧回调（带本次退场时长）：桌面页要和卡片同步开始放大，
 /// 不能等卡片飞完才动。两条退场路径（左滑、整体淡出）都会触发。
