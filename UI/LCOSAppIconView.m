@@ -36,7 +36,7 @@ static NSString *const kLCOSLaunchIconFollowKey = @"lcos.launch.icon.follow";
 @property (nonatomic, assign) NSUInteger launchFollowGeneration;
 @property (nonatomic, assign) BOOL homeFollowActive;
 @property (nonatomic, assign) BOOL launchFollowActive;
-/// 局部文字阴影（v1.0.205）：只保存当前开关与是否已做过首次判据，attributed 文本按需生成。
+/// 局部文字阴影（v1.0.207）：只保存当前开关与是否已做过首次判据，阴影写在 nameLabel.layer 上。
 @property (nonatomic, assign) BOOL localTextShadowOn;
 @property (nonatomic, assign) BOOL localTextShadowEvaluated;
 
@@ -88,7 +88,7 @@ static NSString *const kLCOSLaunchIconFollowKey = @"lcos.launch.icon.follow";
         self.nameLabel.text = appModel.displayName;
         self.nameLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
         self.nameLabel.textColor = [UIColor whiteColor];
-        self.nameLabel.shadowColor = nil;
+        self.nameLabel.layer.masksToBounds = NO;
         self.nameLabel.textAlignment = NSTextAlignmentCenter;
         self.nameLabel.lineBreakMode = NSLineBreakByTruncatingTail;
         self.nameLabel.numberOfLines = 1;
@@ -214,37 +214,25 @@ static NSString *const kLCOSLaunchIconFollowKey = @"lcos.launch.icon.follow";
     return [self.nameLabel convertRect:self.nameLabel.bounds toView:view];
 }
 
-#pragma mark - 局部文字阴影（v1.0.205）
+#pragma mark - 局部文字阴影（v1.0.205 / v1.0.207）
 
 - (void)applyLocalTextShadowIfNeeded {
     UILabel *label = self.nameLabel;
     if (!label) return;
+    // 标签与父视图都不裁剪，阴影才能向字外扩；label 始终是普通 text。
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
     if (!self.localTextShadowOn) {
-        label.attributedText = nil;
-        label.text = self.appModel.displayName;
-        label.shadowColor = nil;
         label.layer.shadowOpacity = 0.0;
-        return;
+        label.layer.shadowColor = nil;
+    } else {
+        // 亮处：白字 + layer 黑色柔边阴影（2pt 模糊、偏移 (0,1)、alpha 0.7）。
+        label.layer.shadowColor = UIColor.blackColor.CGColor;
+        label.layer.shadowOpacity = 0.7;
+        label.layer.shadowRadius = 2.0;
+        label.layer.shadowOffset = CGSizeMake(0.0, 1.0);
     }
-    // 亮处：白字 + 黑色柔边阴影（2.5pt 模糊、偏移 (0,1)、alpha 0.6），用 attributed 的 NSShadow；
-    // 同时确保 label 自身属性阴影关闭，最终只有一种阴影。
-    NSMutableParagraphStyle *paragraph = [[NSMutableParagraphStyle alloc] init];
-    paragraph.alignment = NSTextAlignmentCenter;
-    paragraph.lineBreakMode = NSLineBreakByTruncatingTail;
-    NSShadow *shadow = [[NSShadow alloc] init];
-    shadow.shadowColor = [UIColor colorWithWhite:0.0 alpha:0.6];
-    shadow.shadowBlurRadius = 2.5;
-    shadow.shadowOffset = CGSizeMake(0.0, 1.0);
-    NSDictionary<NSAttributedStringKey, id> *attributes = @{
-        NSFontAttributeName: label.font,
-        NSForegroundColorAttributeName: UIColor.whiteColor,
-        NSParagraphStyleAttributeName: paragraph,
-        NSShadowAttributeName: shadow,
-    };
-    label.attributedText = [[NSAttributedString alloc] initWithString:self.appModel.displayName ?: @""
-                                                           attributes:attributes];
-    label.shadowColor = nil;
-    label.layer.shadowOpacity = 0.0;
+    [CATransaction commit];
 }
 
 - (void)updateLocalTextShadowForLuma:(CGFloat)luma screenRect:(CGRect)screenRect {
@@ -255,8 +243,9 @@ static NSString *const kLCOSLaunchIconFollowKey = @"lcos.launch.icon.follow";
     [self applyLocalTextShadowIfNeeded];
     NSString *appName = self.appModel.bundleIdentifier ?: self.appModel.displayName ?: @"?";
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS AppIcon: local shadow app=%@ luma=%.3f shadow=%d rect=%@ t=%.3f",
-        appName, luma, on ? 1 : 0, NSStringFromCGRect(screenRect), CACurrentMediaTime()]];
+        @"LCOS AppIcon: local shadow app=%@ luma=%.3f shadow=%d layer=%.2f rect=%@ t=%.3f",
+        appName, luma, on ? 1 : 0, self.nameLabel.layer.shadowOpacity,
+        NSStringFromCGRect(screenRect), CACurrentMediaTime()]];
 }
 
 #pragma mark - 按压反馈
