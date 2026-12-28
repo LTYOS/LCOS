@@ -52,7 +52,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// 热启动：给 task.layer 挂与冷卡同一组 CA 动画（scale + position + opacity），
 /// 模型恒全屏 identity / alpha 1；动画期间不改模型、不撤动画。
 /// 没有本轮点击 anchor 时现起一条（now + FirstFrameDelay）。
-+ (void)startHotLaunchAnimationForTask:(UIView *)task
+/// v1.0.206：返回 YES 表示动画组与 token 确实装上了；NO 表示没有 token（task 为空或
+/// 组构建失败），壳层据此立刻走 animation-skipped 收尾，圆角不再等 4s 兜底。
++ (BOOL)startHotLaunchAnimationForTask:(UIView *)task
                             fromCenter:(CGPoint)fromCenter
                              fromScale:(CGFloat)fromScale
                               toCenter:(CGPoint)toCenter;
@@ -83,8 +85,8 @@ NS_ASSUME_NONNULL_BEGIN
 + (void)prewarmLaunchCoverWithLauncher:(nullable LCOSLauncherView *)launcher;
 
 /// 宿主启动时调用一次：读上一轮留下的起播阶段标记（见 .m 里的说明）。
-/// 上一次死在起播块里就打开安全模式——本进程不建占位卡、不动桌面页缩放与模糊，
-/// 先保证"应用能打开"，动画下一版再说。
+/// v1.0.206：上一次死在起播块里只跳过下一次占位卡（一次性）；热任务动画、图标跟飞、
+/// 桌面页收缩与预热照常，下一条可动画的启动仍会装上动画组。
 + (void)auditPreviousLaunch;
 
 @end
