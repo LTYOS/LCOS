@@ -30,13 +30,15 @@ FOUNDATION_EXPORT UIEdgeInsets LCOSHostAppearanceFirstFrameInsets(void);
 /// 写这个文件 + Darwin 通知，客进程收到后按数值给自己的窗口设圆角。
 FOUNDATION_EXPORT NSString *LCOSAppearanceCornerPath(void);
 
-/// 屏幕物理圆角（显示面板自己的圆角）。读不到时回退 44：它一定不会比屏幕圆角大，
-/// 应用按它裁出来的四个角永远落在屏幕自己的裁切范围里，落地那一刻看不出差别。
+/// 显示安全半径（v1.0.207）：系统物理圆角 − 2pt，本机 62→60；读不到时先回退 44，
+/// 最终 42。半径比屏幕圆角小，应用/卡片多填出来的部分会被屏幕自己的圆角裁掉，
+/// 不会在四角露出底色的细缝。
 FOUNDATION_EXPORT CGFloat LCOSDisplayCornerRadius(void);
 
 /// 宿主：把出场圆角告诉客进程，返回这次请求的共享文件戳（写失败返回 0）。
-/// v1.0.204 起圆角契约是"卡片及过渡 62，全屏落定 0"：一次出场会写多次
-/// （起播/离开全屏前写 62，全屏落定后写 0），每次写都会覆盖共享文件并广播，
+/// v1.0.207 起圆角契约是"卡片及过渡为显示安全半径（系统回报值 − 2，本机 60），
+/// 全屏落定 0"：一次出场会写多次（起播/离开全屏前写安全半径，全屏落定后写 0），
+/// 每次写都会覆盖共享文件并广播，
 /// 客进程应用后把回执写进 appearance.cornerack；宿主可用下面的 Wait 等回执。
 /// guestIdentifier 是这次要打开的应用标识，客进程只认"是我"的那一个：
 /// 优先传 LCDataUUID（客进程用 NSHomeDirectory().lastPathComponent 比），
