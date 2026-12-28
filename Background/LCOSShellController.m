@@ -456,10 +456,16 @@ static void LCOSCollectGuestSceneViews(UIView *task, UIView **outSceneView, UIVi
                 task.frame = task.superview.bounds;
                 task.alpha = 1.0;
             }];
-            [self startHotAppearanceIfSceneReadyForTask:task resumedFromPending:NO];
+            // v1.0.206：先设落地观察者再安装动画组。热动画无 token 时会在
+            // startHotAppearance… 里同步走 animation-skipped 收尾，观察者必须已在。
             [LCOSLaunchCoordinator setLandingObserver:self];
+            [self startHotAppearanceIfSceneReadyForTask:task resumedFromPending:NO];
         }
-        [self startAppearanceFinishProbeForTask:task anchor:self.appearanceAnchor];
+        // v1.0.206：animation-skipped 可能已同步结束出场（appearanceActive=NO），
+        // 别再给一段不存在的出场起探针。
+        if (self.appearanceActive) {
+            [self startAppearanceFinishProbeForTask:task anchor:self.appearanceAnchor];
+        }
     } else {
         task.userInteractionEnabled = YES;
         task.alpha = 1;
@@ -681,10 +687,18 @@ static NSString *LCOSProbeViewLayerSummary(NSString *name, UIView *view) {
         // pending 恢复：先按 now 重锚时间轴（beginTime=now），再装正式组；正常热启动不重锚、不 hold。
         [LCOSLaunchCoordinator rebaseHotLaunchTimelineForPendingResume];
     }
-    [LCOSLaunchCoordinator startHotLaunchAnimationForTask:task
-                                              fromCenter:self.appearanceFromCenter
-                                               fromScale:self.appearanceFromScale
-                                                toCenter:self.appearanceToCenter];
+    // v1.0.206：返回 NO 表示没有动画 token（空 task 或组构建失败）。立刻按
+    // animation-skipped 收尾：清掉出场状态、排 0.5s 圆角归零，不再空等 4s 兜底。
+    BOOL armed = [LCOSLaunchCoordinator startHotLaunchAnimationForTask:task
+                                                            fromCenter:self.appearanceFromCenter
+                                                             fromScale:self.appearanceFromScale
+                                                              toCenter:self.appearanceToCenter];
+    if (!armed) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"%@: hot appearance animation unavailable (no token installed) -> animation-skipped cold=0 resumed=%d t=%.3f",
+            self.name, resumedFromPending ? 1 : 0, CACurrentMediaTime()]];
+        [self finishAppearanceZoomWithReason:@"animation-skipped"];
+    }
 }
 
 - (void)awaitAppearanceContentForTask:(UIView *)task {
@@ -968,10 +982,12 @@ static NSString *LCOSProbeViewLayerSummary(NSString *name, UIView *view) {
 }
 
 // 带判据的收尾（v1.0.199 起按出口分类）：
-//   - animation-complete：动画组自然落地。热启动：撤协调器、露出全屏可交互任务；
-//     冷启动：不撤卡、不结束出场，只把任务冻结成全屏静态等首帧，就绪后由 reveal 揭盖。
-//   - fallback-4s / timeout-8s / background：露出式兜底。先失效回调 token，把任务写成
-//     全屏可交互（alpha=1、interaction=YES），再撤卡撤 cover、结束探针（background 也走这里）。
+//   - animation-complete：动画组自然落地。热启动：撤协调器、露出全屏可交互任务，0.5s 后圆角归零；
+//     冷启动：不撤卡、不结束出场，只把任务冻结成全屏静态等首帧，就绪后由 reveal 揭盖（揭盖 0.12s 淡出完再等 0.5s）。
+//   - animation-skipped（v1.0.206）/ fallback-4s / timeout-8s / background：露出式兜底。
+//     先失效回调 token，把任务写成全屏可交互（alpha=1、interaction=YES），再撤卡撤 cover、
+//     结束探针（background 也走这里），同样 0.5s 后圆角归零。
+//   - gesture-handoff 不走本方法：Edge 接管时自行写 62 并清掉出场状态，不排归零。
 //   - return-home / task-exit / superseded / switcher：调用 abortAppearanceWithoutExposingTaskWithReason:，
 //     绝不露出任务。
 - (void)finishAppearanceZoomWithReason:(NSString *)reason {
@@ -1017,6 +1033,7 @@ static NSString *LCOSProbeViewLayerSummary(NSString *name, UIView *view) {
         [LCOSVirtualWindowCoordinator shared].appearanceZoomActive = NO;
         [self resetAppearanceState];
         // v1.0.205：热启动全屏落定后等 0.5 秒再切 0 圆角。
+        // v1.0.206：animation-skipped 也走本方法的露出式收尾，同样 +0.5s。
         [self scheduleGuestCornerRadiusZeroForTask:task reason:@"fullscreen-hot" delay:0.5];
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
             @"%@: appearance finish reason=animation-complete cold=0 natural=1 card=0 task=%@ alpha=%.2f interaction=%d t=%.3f",
@@ -1062,7 +1079,7 @@ static NSString *LCOSProbeViewLayerSummary(NSString *name, UIView *view) {
     [self stopAppearanceFinishProbe];
     [LCOSVirtualWindowCoordinator shared].appearanceZoomActive = NO;
     [self resetAppearanceState];
-    // v1.0.205：露出式兜底同样等 0.5 秒再把圆角切 0。
+    // v1.0.205：露出式兜底同样等 0.5 秒再把圆角切 0（含 v1.0.206 的 animation-skipped）。
     [self scheduleGuestCornerRadiusZeroForTask:task
                                         reason:[NSString stringWithFormat:@"expose-%@", reason ?: @"unspecified"]
                                          delay:0.5];
