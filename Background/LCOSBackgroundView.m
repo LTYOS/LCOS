@@ -179,7 +179,7 @@ static const CGFloat kLCOSCompactTravel = 80.0;
 
 #pragma mark -
 
-// 纯高斯模糊、不带系统灰色调（和 UI/LCOSDock.m、UI/LCOSLauncherView.m 同一套写法）。
+// 纯高斯模糊、不带系统灰色调（和 UI/LCOSDock.m 的旧系统回退路径、UI/LCOSLauncherView.m 同一套写法）。
 @interface UICustomBlurEffect : UIBlurEffect
 + (instancetype)effectWithBlurRadius:(CGFloat)radius;
 @end
@@ -1422,7 +1422,7 @@ static uint32_t LCOSBridgeHashString(NSString *text) {
     }
     UIView *task = placement.task;
     if (!self.onActivateTask || !self.onActivateTask(task)) return;
-    // v1.0.204：卡片→全屏的几何变化之前先让客窗口圆角回到 62 并等回执。
+    // v1.0.204：卡片→全屏的几何变化之前先让客窗口圆角回到显示安全半径（系统回报值 − 2，本机 60）并等回执。
     if (self.onTaskWillPresent) self.onTaskWillPresent(task);
     [self prepareForTaskActivation];
     [self animateOtherCardsOutForActivation:placement];
