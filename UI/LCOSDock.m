@@ -1,20 +1,21 @@
 //
 //  LCOSDock.m
 //  LCOS.dylib
-//  Liquid Glass dock - iOS 26/27 style with edge highlights
+//  Liquid Glass dock - iOS 26+ 系统 UIGlassEffect，iOS 15–25 保留高斯回退
 //
 
 #import "LCOSDock.h"
-#import <objc/runtime.h>
+#import "LCOSLogManager.h"
 
-// Private UICustomBlurEffect for pure gaussian blur without system gray tint
+// Private UICustomBlurEffect for pure gaussian blur without system gray tint.
+// 只用于 iOS 15–25 回退；iOS 26+ 走公开的 UIGlassEffect。
 @interface UICustomBlurEffect : UIBlurEffect
 + (instancetype)effectWithBlurRadius:(CGFloat)radius;
 + (instancetype)effectWithStyle:(NSInteger)style;
 @end
 
 @interface LCOSDock ()
-@property (nonatomic, strong) UIVisualEffectView *blurView;
+@property (nonatomic, strong) UIVisualEffectView *effectView;
 @property (nonatomic, strong) UIView *tintView;
 @property (nonatomic, strong) CAGradientLayer *edgeGradient;
 @property (nonatomic, strong) CAGradientLayer *sheenGradient;
@@ -30,9 +31,8 @@
     return self;
 }
 
-- (UIBlurEffect *)liquidGlassBlur {
+- (UIBlurEffect *)legacyGlassBlur {
     // Use UICustomBlurEffect for pure gaussian blur (no system gray material).
-    // iOS 26 Liquid Glass = gaussian blur of background, not a tinted material.
     Class customBlur = NSClassFromString(@"UICustomBlurEffect");
     if (customBlur) {
         // effectWithBlurRadius: gives pure blur without color tint
@@ -53,58 +53,34 @@
     return [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterial];
 }
 
-- (void)setupGlass {
-    self.backgroundColor = [UIColor clearColor];
-    self.clipsToBounds = NO;
-    
-    // iOS 26/27 dock: continuous rounded corners, ~34pt radius
-    CGFloat radius = 34.0;
-    if (@available(iOS 13.0, *)) {
-        self.layer.cornerCurve = kCACornerCurveContinuous;
-    }
-    self.layer.cornerRadius = radius;
-    
-    // Soft floating shadow
-    self.layer.shadowColor = [UIColor blackColor].CGColor;
-    self.layer.shadowOffset = CGSizeMake(0, 4);
-    self.layer.shadowOpacity = 0.10;
-    self.layer.shadowRadius = 16;
-    
-    // Pure gaussian blur (no system gray material)
-    UIBlurEffect *blur = [self liquidGlassBlur];
-    self.blurView = [[UIVisualEffectView alloc] initWithEffect:blur];
-    self.blurView.layer.cornerRadius = radius;
-    if (@available(iOS 13.0, *)) {
-        self.blurView.layer.cornerCurve = kCACornerCurveContinuous;
-    }
-    self.blurView.layer.masksToBounds = YES;
-    self.blurView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    
+- (void)setupLegacyGlassWithRadius:(CGFloat)radius {
+    UIVisualEffectView *effectView = [[UIVisualEffectView alloc] initWithEffect:[self legacyGlassBlur]];
+    effectView.layer.cornerRadius = radius;
+    effectView.layer.cornerCurve = kCACornerCurveContinuous;
+    effectView.layer.masksToBounds = YES;
+    effectView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     // NO vibrancy - it adds system gray tint. Pure blur only.
-    self.blurView.alpha = 0.9;
-    [self addSubview:self.blurView];
-    
+    effectView.alpha = 0.9;
+    self.effectView = effectView;
+    [self addSubview:effectView];
+
     // Very subtle white tint (liquid glass feel) - minimal to avoid gray
     self.tintView = [[UIView alloc] init];
     self.tintView.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.03];
     self.tintView.layer.cornerRadius = radius;
-    if (@available(iOS 13.0, *)) {
-        self.tintView.layer.cornerCurve = kCACornerCurveContinuous;
-    }
+    self.tintView.layer.cornerCurve = kCACornerCurveContinuous;
     self.tintView.layer.masksToBounds = YES;
     self.tintView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     self.tintView.userInteractionEnabled = NO;
     [self addSubview:self.tintView];
-    
+
     // === GLASS EDGE HIGHLIGHTS ===
     // Top-left + bottom-right specular highlights via gradient stroke.
     self.edgeGradient = [CAGradientLayer layer];
     self.edgeGradient.frame = self.bounds;
     self.edgeGradient.cornerRadius = radius;
-    if (@available(iOS 13.0, *)) {
-        self.edgeGradient.cornerCurve = kCACornerCurveContinuous;
-    }
-    
+    self.edgeGradient.cornerCurve = kCACornerCurveContinuous;
+
     // Gradient colors: bright top-left -> dim middle -> bright bottom-right
     UIColor *bright = [UIColor colorWithWhite:1.0 alpha:0.65];
     UIColor *dim = [UIColor colorWithWhite:1.0 alpha:0.06];
@@ -118,7 +94,7 @@
     // Diagonal from top-left (0,0) to bottom-right (1,1)
     self.edgeGradient.startPoint = CGPointMake(0, 0);
     self.edgeGradient.endPoint = CGPointMake(1, 1);
-    
+
     // Mask so gradient only shows as a ~1.2pt stroke along the rounded edge
     CAShapeLayer *strokeMask = [CAShapeLayer layer];
     strokeMask.fillColor = [UIColor clearColor].CGColor;
@@ -126,15 +102,13 @@
     strokeMask.lineWidth = 1.2;
     self.edgeGradient.mask = strokeMask;
     [self.layer addSublayer:self.edgeGradient];
-    
+
     // === SOFT SHEEN ===
     // Subtle diagonal sheen sweeping across the glass for depth
     self.sheenGradient = [CAGradientLayer layer];
     self.sheenGradient.frame = self.bounds;
     self.sheenGradient.cornerRadius = radius;
-    if (@available(iOS 13.0, *)) {
-        self.sheenGradient.cornerCurve = kCACornerCurveContinuous;
-    }
+    self.sheenGradient.cornerCurve = kCACornerCurveContinuous;
     self.sheenGradient.colors = @[
         (id)[UIColor colorWithWhite:1.0 alpha:0.10].CGColor,
         (id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor,
@@ -146,24 +120,68 @@
     self.sheenGradient.endPoint = CGPointMake(1, 1);
     self.sheenGradient.masksToBounds = YES;
     [self.layer addSublayer:self.sheenGradient];
+
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Dock: material=legacy-blur radius=%.1f t=%.3f", radius, CACurrentMediaTime()]];
+}
+
+- (void)setupGlass {
+    self.backgroundColor = [UIColor clearColor];
+    self.clipsToBounds = NO;
+
+    // iOS 26/27 dock: continuous rounded corners, ~34pt radius
+    CGFloat radius = 34.0;
+    self.layer.cornerCurve = kCACornerCurveContinuous;
+    self.layer.cornerRadius = radius;
+
+    // Soft floating shadow
+    self.layer.shadowColor = [UIColor blackColor].CGColor;
+    self.layer.shadowOffset = CGSizeMake(0, 4);
+    self.layer.shadowOpacity = 0.10;
+    self.layer.shadowRadius = 16;
+
+    if (@available(iOS 26.0, *)) {
+        // 先试 .regular；真机偏灰再评估 .clear。系统玻璃自己负责折射/高光，
+        // 不再叠加白 tint、edgeGradient、sheenGradient。
+        UIGlassEffect *effect = [UIGlassEffect effectWithStyle:UIGlassEffectStyleRegular];
+        effect.interactive = NO;
+        UIVisualEffectView *effectView = [[UIVisualEffectView alloc] initWithEffect:effect];
+        effectView.alpha = 1.0;
+        effectView.layer.cornerRadius = radius;
+        effectView.layer.cornerCurve = kCACornerCurveContinuous;
+        effectView.layer.masksToBounds = YES;
+        effectView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        self.effectView = effectView;
+        [self addSubview:effectView];
+
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Dock: material=system-glass style=regular interactive=0 radius=%.1f t=%.3f",
+            radius, CACurrentMediaTime()]];
+    } else {
+        [self setupLegacyGlassWithRadius:radius];
+    }
 }
 
 - (void)layoutSubviews {
     [super layoutSubviews];
-    self.blurView.frame = self.bounds;
-    self.tintView.frame = self.bounds;
-    
-    self.edgeGradient.frame = self.bounds;
-    self.sheenGradient.frame = self.bounds;
-    
-    // Update stroke mask path for current bounds
-    CAShapeLayer *strokeMask = (CAShapeLayer *)self.edgeGradient.mask;
-    if ([strokeMask isKindOfClass:[CAShapeLayer class]]) {
-        CGFloat inset = 0.6; // half of lineWidth so stroke is fully visible
-        CGRect pathRect = CGRectInset(self.bounds, inset, inset);
-        strokeMask.path = [UIBezierPath bezierPathWithRoundedRect:pathRect
-                                                   cornerRadius:self.layer.cornerRadius - inset].CGPath;
-        strokeMask.frame = self.bounds;
+    self.effectView.frame = self.bounds;
+    if (self.tintView) {
+        self.tintView.frame = self.bounds;
+    }
+    if (self.edgeGradient) {
+        self.edgeGradient.frame = self.bounds;
+        // Update stroke mask path for current bounds
+        CAShapeLayer *strokeMask = (CAShapeLayer *)self.edgeGradient.mask;
+        if ([strokeMask isKindOfClass:[CAShapeLayer class]]) {
+            CGFloat inset = 0.6; // half of lineWidth so stroke is fully visible
+            CGRect pathRect = CGRectInset(self.bounds, inset, inset);
+            strokeMask.path = [UIBezierPath bezierPathWithRoundedRect:pathRect
+                                                       cornerRadius:self.layer.cornerRadius - inset].CGPath;
+            strokeMask.frame = self.bounds;
+        }
+    }
+    if (self.sheenGradient) {
+        self.sheenGradient.frame = self.bounds;
     }
 }
 
