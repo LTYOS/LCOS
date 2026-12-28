@@ -146,7 +146,7 @@ static const CGFloat kLCOSDesktopBlurRadius = 26.0;
     UIImage *img = [[LCOSWallpaper shared] currentWallpaper];
     self.wallpaperView.image = img;
     self.wallpaperView.backgroundColor = img ? nil : [UIColor systemBackgroundColor];
-    // 壁纸换了：清掉 64×64 亮度缓存，按新壁纸重算标签局部阴影（清空壁纸则关阴影）。
+    // 壁纸换了：清掉局部亮度网格缓存并打日志，按新壁纸重算标签局部阴影（清空壁纸则关阴影）。
     [LCOSLocalTextShadow invalidateCachedWallpaper];
     if (self.grid) [self.grid refreshLocalTextShadows];
 }

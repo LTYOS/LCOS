@@ -256,7 +256,7 @@ static const CGFloat kLCOSCoverBlurRadius = 26.0;
     self.handoffVisualsStarted = NO;
     self.curtainHeld = NO;
     self.alpha = 1.0;
-    self.handoffBackdropHidden = NO;
+    _handoffBackdropHidden = NO;
     self.wallpaperHost.hidden = NO;
     self.pageHost.hidden = NO;
     self.blurView.hidden = NO;
@@ -352,8 +352,10 @@ static const CGFloat kLCOSCoverBlurRadius = 26.0;
 
 - (void)setHandoffBackdropHidden:(BOOL)hidden {
     if (!self.prepared) return;
-    if (self.handoffBackdropHidden == hidden) return;
-    self.handoffBackdropHidden = hidden;
+    if (_handoffBackdropHidden == hidden) return;
+    // v1.0.206：必须直接写 ivar。v1.0.205 这里写 self.handoffBackdropHidden，走的就是
+    // 本 setter 自己，冷启首应用 kickoff 时无限递归把宿主栈打爆（SIGSEGV）。
+    _handoffBackdropHidden = hidden;
     self.wallpaperHost.hidden = hidden;
     self.pageHost.hidden = hidden;
     self.blurView.hidden = hidden;
@@ -384,7 +386,8 @@ static const CGFloat kLCOSCoverBlurRadius = 26.0;
     self.rootViewController = nil;
     self.prepared = NO;
     self.handoffVisualsStarted = NO;
-    self.handoffBackdropHidden = NO;
+    // 销毁时直接复位 ivar：prepared 已为 NO，setter 会 no-op，也不该再碰已拆掉的快照层。
+    _handoffBackdropHidden = NO;
     self.curtainHeld = NO;
     self.becameVisibleLogged = NO;
     self.windowScene = nil;

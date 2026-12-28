@@ -420,7 +420,7 @@ static CFTimeInterval LCOSLaunchRequestTime = 0;
 
 @end
 
-#pragma mark - 起播阶段标记（判据 / 安全模式）
+#pragma mark - 起播阶段标记（判据 / 一次性占位卡降级）
 
 // v1.0.176 在真机上每次从桌面打开应用都会把宿主进程带走：日志停在起播块第一句
 // （"launch kickoff"），后面既没有 "curtain up" 也没有 "page scale"——说明进程死在
@@ -433,9 +433,19 @@ static NSString *LCOSLaunchStepPath(void) {
     return LCOSSharedStateFile(@"launch.step");
 }
 
-/// 安全模式：上一次死在起播块里，本进程不再建占位卡、也不动桌面页缩放与模糊。
-/// 宁可没有动画，也不能让"打开应用"这件事跟着动画一起死。
-static BOOL LCOSLaunchVisualsDisabled = NO;
+/// v1.0.206：上一次死在起播块里时，只跳过下一次占位卡（一次性）。
+/// v1.0.205 把它做成了整进程安全模式，连热任务动画、图标跟飞、桌面页收缩和预热一起禁掉，
+/// 结果应用能开但完全没有动画、圆角靠 4s 兜底。卡片出问题不该让整条启动链路陪葬：
+/// 只降级那一次占位卡，其余视觉照常；命中的那次冷启动消费掉，下一次启动若先走热动画也清掉。
+static BOOL LCOSLaunchPlaceholderSkipPending = NO;
+
+static void LCOSClearPlaceholderSkipIfPending(NSString *reason) {
+    if (!LCOSLaunchPlaceholderSkipPending) return;
+    LCOSLaunchPlaceholderSkipPending = NO;
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Launch: placeholder curtain skip cleared reason=%@ t=%.3f",
+        reason.length ? reason : @"unspecified", CACurrentMediaTime()]];
+}
 static BOOL LCOSPrewarmImagesRunning = NO;
 static __weak LCOSGrid *LCOSPrewarmedGrid = nil;
 static NSUInteger LCOSPrewarmImagesGeneration = 0;
@@ -588,7 +598,7 @@ static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fr
 - (void)beginTap;
 - (void)reset;
 - (void)startColdAnimation;
-- (void)startHotAnimation;
+- (BOOL)startHotAnimation;
 - (id)installToken;
 - (void)invalidateTokenWithReason:(NSString *)reason;
 - (void)token:(id)token didStartAnimation:(CAAnimation *)anim;
@@ -701,9 +711,9 @@ static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fr
                                          delegate:token];
 }
 
-- (void)startHotAnimation {
+- (BOOL)startHotAnimation {
     UIView *task = self.task;
-    if (!task) return;
+    if (!task) return NO;
     LCOSLaunchAnimationToken *token = (LCOSLaunchAnimationToken *)[self installToken];
     CAAnimationGroup *group = LCOSLaunchAnimationGroup(self.fromCenter, self.fromScale, self.toCenter,
                                                        self.duration, kLCOSCurtainSteps, self.beginTime,
@@ -711,7 +721,7 @@ static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fr
     if (!group) {
         [self invalidateTokenWithReason:@"group-build-failed"];
         [task.layer removeAnimationForKey:LCOSLaunchTaskHoldKey];
-        return;
+        return NO;
     }
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
@@ -728,6 +738,7 @@ static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fr
         @"LCOS Launch: task animation armed from=%@ scale=%.3f to=%@ begin=%.3f total=%.2fs gen=%lu t=%.3f",
         NSStringFromCGPoint(self.fromCenter), self.fromScale, NSStringFromCGPoint(self.toCenter),
         self.beginTime, self.duration, (unsigned long)token.generation, CACurrentMediaTime()]];
+    return YES;
 }
 
 - (void)token:(LCOSLaunchAnimationToken *)token didStartAnimation:(CAAnimation *)anim {
@@ -970,7 +981,6 @@ static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fr
 + (void)noteLaunchTapForModel:(LCOSAppModel *)model
                     iconFrame:(CGRect)iconFrame
                    opaqueBase:(BOOL)opaqueBase {
-    if (LCOSLaunchVisualsDisabled) return;
     LCOSLaunchTimelineState *timeline = [LCOSLaunchTimelineState sharedState];
     // 上一次冷启动若留下卡（启动失败/超时前又点了一次），先撤干净；没有卡时不碰 cover。
     if (timeline.curtain) [self cancelLaunchCurtain];
@@ -998,8 +1008,15 @@ static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fr
 + (void)prepareLaunchCurtainForModel:(LCOSAppModel *)model
                           iconFrame:(CGRect)iconFrame
                          opaqueBase:(BOOL)opaqueBase {
-    if (LCOSLaunchVisualsDisabled) {
-        [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: curtain skipped (safe mode)"];
+    if (LCOSLaunchPlaceholderSkipPending) {
+        LCOSLaunchPlaceholderSkipPending = NO;
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Launch: placeholder curtain skipped one-shot after previous launch crash; icon follow and task animation stay on t=%.3f",
+            CACurrentMediaTime()]];
+        // v1.0.206：只跳过这一张冷启动卡，不关整条启动链路。照常记时间轴 anchor、起图标跟飞，
+        // 并发桌面页收缩/失焦；随后 shell 的 presentTask 会按无卡（热）路径给 task 装同一组动画。
+        [self noteLaunchTapForModel:model iconFrame:iconFrame opaqueBase:opaqueBase];
+        [self beginDesktopHandoffVisuals];
         return;
     }
     [self cancelLaunchCurtain];
@@ -1113,7 +1130,11 @@ static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fr
     LCOSLaunchTimelineState *timeline = [LCOSLaunchTimelineState sharedState];
     LCOSLaunchCurtain *curtain = timeline.curtain;
     if (!timeline.active || !timeline.cold || !curtain) {
-        [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: kickoff without a curtain (no card for this launch)"];
+        // v1.0.206：一次性跳过占位卡（或卡不可用）时走到这里。没有卡就没有冷起播，
+        // 图标跟飞/桌面页收缩/后续 task 动画已经由点击路径另行启动，这里不是异常。
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Launch: kickoff skipped (no placeholder curtain) active=%d cold=%d t=%.3f",
+            timeline.active ? 1 : 0, timeline.cold ? 1 : 0, CACurrentMediaTime()]];
         return NO;
     }
     // 起播前确认目标 scene 已前台激活：后台/转场中不挂动画，等场景激活通知再补。
@@ -1204,11 +1225,12 @@ static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fr
         timeline.active ? 1 : 0, now]];
 }
 
-+ (void)startHotLaunchAnimationForTask:(UIView *)task
++ (BOOL)startHotLaunchAnimationForTask:(UIView *)task
                             fromCenter:(CGPoint)fromCenter
                              fromScale:(CGFloat)fromScale
                               toCenter:(CGPoint)toCenter {
-    if (LCOSLaunchVisualsDisabled || !task) return;
+    // v1.0.206：一次性占位卡降级不拦热动画；task 为空才是真的装不了。
+    if (!task) return NO;
     LCOSLaunchTimelineState *timeline = [LCOSLaunchTimelineState sharedState];
     CFTimeInterval now = CACurrentMediaTime();
     // 点击回调一定先到；万一没有 anchor（例如原生入口/兜底），就现场起一条。
@@ -1236,20 +1258,22 @@ static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fr
     timeline.fromCenter = fromCenter;
     timeline.fromScale = fromScale;
     timeline.toCenter = toCenter;
-    [timeline startHotAnimation];
+    BOOL installed = [timeline startHotAnimation];
     if (timeline.followModel && !LCOSLaunchFollowActive) {
         [self startLaunchIconFollowForModel:timeline.followModel
                                 animatePage:!resumed
                                      reason:resumed ? @"hot-resume" : @"hot-start"];
     }
     timeline.pendingResume = NO;
+    if (installed) LCOSClearPlaceholderSkipIfPending(@"hot-animation-armed");
+    return installed;
 }
 
 + (void)holdHotLaunchStartForTask:(UIView *)task
                        fromCenter:(CGPoint)fromCenter
                         fromScale:(CGFloat)fromScale
                          toCenter:(CGPoint)toCenter {
-    if (LCOSLaunchVisualsDisabled || !task) return;
+    if (!task) return;
     // pending 期间 task 只挂首帧 hold，屏幕实际还没开始放大：撤掉点击时起的图标跟飞，
     // 等 scene 激活、时间轴重锚后再从当前几何重新起播。
     [self resetLaunchIconFollowWithReason:@"hot-launch-hold"];
@@ -1360,10 +1384,11 @@ static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fr
     NSInteger step = parts.count > 0 ? parts.firstObject.integerValue : 0;
     [[NSFileManager defaultManager] removeItemAtPath:path error:NULL];
     if (step <= 0) return;
-    LCOSLaunchVisualsDisabled = YES;
+    LCOSLaunchPlaceholderSkipPending = YES;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"LCOS Launch: previous session died in launch visuals at step=%ld; "
-        @"placeholder curtain disabled for this session (app still opens)", (long)step]];
+        @"next placeholder curtain skipped once (icon follow and task animation stay enabled, app still opens)",
+        (long)step]];
 }
 
 #pragma mark 预热
@@ -1411,10 +1436,6 @@ static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fr
 
 + (void)prewarmLaunchImages:(NSArray<LCOSAppModel *> *)apps index:(NSUInteger)index generation:(NSUInteger)generation {
     if (generation != LCOSPrewarmImagesGeneration) return;
-    if (LCOSLaunchVisualsDisabled) {
-        LCOSPrewarmImagesRunning = NO;
-        return;
-    }
     if ([self pendingVirtualLaunchActive]) {
         // 正在启动：不抢主线程渲染别的应用启动图，稍后再接着预跑。
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
