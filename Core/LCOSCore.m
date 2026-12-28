@@ -266,7 +266,7 @@ static BOOL LCOSAutoRestoreEnabled(void) {
 
 #pragma mark - 启动熔断（崩一次也不能把人锁在外面）
 
-// v1.0.177 的教训：预热分析在后台把宿主带走，而"安全模式"只覆盖起播块（点应用之后），
+// v1.0.177 的教训：预热分析在后台把宿主带走，而当时的启动保护只覆盖起播块（点应用之后），
 // 结果每次启动都重新崩一遍，用户只能手动把 dylib 回滚才能进 LiveContainer。
 // 这里在最前面记一次启动：
 //   boot.state 内容 = "<编译进 dylib 的版本> <连续失败次数>"
@@ -406,7 +406,7 @@ void LCOSBootStepFinish(void) {
             }
             LCOSBootStepMark(1);
             // 上一轮会话是不是死在起播块里（v1.0.176 真机：每次从桌面打开应用宿主就没了）。
-            // 读一次就删；死在起播里的话本进程走安全模式——不建占位卡，先保证应用能打开。
+            // 读一次就删；死在起播里的话只跳过下一次占位卡（v1.0.206），其余启动视觉照常。
             [LCOSLaunchCoordinator auditPreviousLaunch];
         }
         (void)[LCOSTaskRegistry shared];
