@@ -381,8 +381,8 @@ static CGFloat LCOSGestureProgressForScale(CGFloat scale, CGFloat cardScale) {
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
                 @"%@: cold launch swipe handoff (revealed fade) task=%@ t=%.3f",
                 self.name, NSStringFromClass(self.activeTask.class), CACurrentMediaTime()]];
-            // v1.0.204：离开全屏、几何要被手势缩成卡片之前，先确认客窗口圆角是 62
-            // （有上限地等回执；normal 路径在起播时就是 62，这里兜底重写一次）。
+            // v1.0.204：离开全屏、几何要被手势缩成卡片之前，先确认客窗口圆角是显示安全半径（系统回报值 − 2，本机 60）
+            // （有上限地等回执；normal 路径在起播时就是安全半径，这里兜底重写一次）。
             [self requestGuestCornerRadius:LCOSDisplayCornerRadius() forTask:self.activeTask
                                     reason:@"edge-begin-revealed" timeout:0.06];
             [LCOSLaunchCoordinator invalidateLaunchAnimationWithReason:@"gesture-handoff"];
@@ -391,21 +391,21 @@ static CGFloat LCOSGestureProgressForScale(CGFloat scale, CGFloat cardScale) {
             LCOSLaunchProbeEnd(@"gesture-handoff");
             [self resetAppearanceState];
         } else {
-            // v1.0.204：热出场中途接管：先把圆角确认在 62（等回执，有上限），再采样移交。
+            // v1.0.204：热出场中途接管：先把圆角确认在显示安全半径（本机 60；等回执，有上限），再采样移交。
             [self requestGuestCornerRadius:LCOSDisplayCornerRadius() forTask:self.activeTask
                                     reason:@"edge-begin-hot" timeout:0.06];
             [self handoffHotAppearanceForGesture];
         }
     } else if (taskOnStage) {
         // v1.0.204：全屏落定后客窗口圆角是 0；任何边缘手势把应用缩成卡片之前，
-        // 必须在几何变化前写回 62 并等客进程回执（有上限，超时记录后继续）。
+        // 必须在几何变化前写回显示安全半径（系统回报值 − 2，本机 60）并等客进程回执（有上限，超时记录后继续）。
         [self requestGuestCornerRadius:LCOSDisplayCornerRadius() forTask:self.activeTask
                                 reason:@"edge-begin" timeout:0.06];
     }
     [self prepareTaskStage];
     if (self.hasActiveTask && !self.taskState) {
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: edge begin rejected (no verified task stage)", self.name]];
-        // 起手前为过渡预写的 62 不能留在还在全屏的应用上：撤销回全屏契约的 0。
+        // 起手前为过渡预写的安全半径不能留在还在全屏的应用上：撤销回全屏契约的 0。
         [self requestGuestCornerRadius:0.0 forTask:self.activeTask
                                 reason:@"edge-rejected" timeout:0.0];
         [self resetTransition];
@@ -734,10 +734,10 @@ static CGFloat LCOSGestureProgressForScale(CGFloat scale, CGFloat cardScale) {
     if (scale > self.gestureBaseScale) scale = self.gestureBaseScale;
     self.activeTask.transform = CGAffineTransformMakeScale(scale, scale);
     self.activeTask.alpha = 1;
-    // 圆角只有客进程窗口一个 owner：卡片/过渡期 62（全屏落定后写回 0，见 requestGuestCornerRadius:），
-    // 屏幕上看到的是 62 × 当前缩放。
+    // 圆角只有客进程窗口一个 owner：卡片/过渡期为显示安全半径（系统回报值 − 2，本机 60；全屏落定后写回 0，见 requestGuestCornerRadius:），
+    // 屏幕上看到的是 60 × 当前缩放。
     // 以前这里给任务写 sheetRadius + masksToBounds：宿主遮罩裁的是另一个进程的图层，
-    // 半径又和 62 对不上，缩小的过程中四个角会露出宿主底色（真机的"四角黑边"）。
+    // 半径又和显示安全半径对不上，缩小的过程中四个角会露出宿主底色（真机的"四角黑边"）。
     // 条固定在原位：不再跟随应用画面缩放或平移。
 }
 
@@ -750,7 +750,7 @@ static CGFloat LCOSGestureProgressForScale(CGFloat scale, CGFloat cardScale) {
         CGPoint originalCenter = self.taskState ? [self.taskState[@"center"] CGPointValue] : self.activeTask.center;
         CGFloat originalAlpha = self.taskState ? [self.taskState[@"alpha"] doubleValue] : 1;
         // v1.0.205：手势取消＝先弹回全屏（0.20s），从回弹完成起再等 0.5s 才把
-        // 客窗口圆角切 0；回弹期间的 62 由 edge-begin 写入并保持。
+        // 客窗口圆角切 0；回弹期间的显示安全半径由 edge-begin 写入并保持。
         // v1.0.199：取消回应用同时写 transform/center/alpha；center 回 taskState 里
         // 记录的规范全屏中心（prepareTaskStage 不再记接管瞬间的 S0/C0/A0）。
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:

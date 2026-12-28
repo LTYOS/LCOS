@@ -1080,7 +1080,7 @@ static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fr
     [curtain layoutIfNeeded];
     // v1.0.201：先以 identity transform 挂进容器，再摆起点。带 transform 时写
     // frame 会让 UIKit 用反变换重算 bounds（容器 bounds ÷ scale，440×956 被撑成
-    // 2820×6128），卡从第一帧就是缩放前的全屏大小——起点、缩放行程和 62 圆角全丢。
+    // 2820×6128），卡从第一帧就是缩放前的全屏大小——起点、缩放行程和显示安全圆角（本机 60）全丢。
     if (opaqueBase) [cover attachCurtain:curtain];
     else [curtain mountInContainer:container];
     [curtain prepareAtCenter:fromCenter scale:fromScale];

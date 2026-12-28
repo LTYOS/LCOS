@@ -41,8 +41,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// 名称标签在目标视图坐标里的矩形（局部文字阴影采样用）。
 - (CGRect)nameLabelFrameInView:(nullable UIView *)view;
 
-/// 局部文字阴影（v1.0.205）：按标签区域壁纸平均线性亮度切换 attributed NSShadow。
-/// 只在首次判据或开关翻转时改写文字属性；亮处加黑色柔边阴影，暗处/无壁纸不加。
+/// 局部文字阴影（v1.0.207）：按标签区域壁纸平均线性亮度切换 nameLabel.layer 的黑色柔边阴影。
+/// 只在首次判据或开关翻转时改写 layer 阴影属性；亮处加黑色柔边阴影，暗处/无壁纸不加。
 - (void)updateLocalTextShadowForLuma:(CGFloat)luma screenRect:(CGRect)screenRect;
 
 @end

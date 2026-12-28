@@ -1,62 +1,60 @@
-# LCOS v1.0.206
+# LCOS v1.0.207
 
-主题：**修复 v1.0.205 冷启首次打开应用时 `LCOSLaunchCoverWindow setHandoffBackdropHidden:` 自递归崩溃；把崩溃后的“整进程安全模式”收窄为一次性只跳过下一次占位卡，热任务动画、图标跟飞、桌面页收缩与预热照常；无动画 token 的热出场立即按 `animation-skipped` 收尾并在 0.5 秒后归零圆角，不再空等 4 秒兜底；局部文字阴影改为单一 `CGBitmapContext`、约 1/4 点尺寸的等比例网格、壁纸本地坐标采样、sRGB→线性一次转换与 image+视图尺寸缓存，并补网格/采样自检日志。**
+主题：**修复局部文字阴影真机不生效：删除 attributed/NSShadow 路径，改写到 `nameLabel.layer` 的黑色柔边阴影并记录实际 `layer.shadowOpacity`；把应用卡片/过渡圆角从系统物理圆角 62 统一收缩为显示安全半径（系统回报值 − 2，本机 60，回退 42），消除 iPhone 17 Pro Max 四角漏光；iOS 26+ Dock 改用公开 `UIGlassEffect` 系统液态玻璃，iOS 15–25 保留原高斯回退，两条路径不叠加。**
 
 ## 1. 根因与需求
 
-- **A 冷启首个应用崩溃（LiveContainer 退出）**
-  - v1.0.205 真机 ips（pid 41672，`EXC_BAD_ACCESS`/SIGSEGV/`KERN_PROTECTION_FAILURE at 0x000000016b963fff`，`Thread stack size exceeded due to excessive recursion`）栈顶：`-[LCOSLaunchCoverWindow setHandoffBackdropHidden:]` → `+[LCOSLaunchCoordinator(Timeline) kickoffLaunchVisuals] +1572` → `-[LCOSLauncherView viewDidLoad]_block_invoke` → `-[LCOSGrid gridTapGestureRecognized:]`。
-  - 源码根因（`UI/LCOSLaunchCoverWindow.m`）：`-setHandoffBackdropHidden:` 里写的是 `self.handoffBackdropHidden = hidden`，再次进入同一 setter，形成无限递归；`kickoffLaunchVisuals` 冷启动 `cold-kickoff` 图标跟飞首次隐藏 cover 快照层时把宿主栈打爆。崩溃后 `launch.step` 残留值为 3。
-  - 修复：setter 内改为直接写 ivar `_handoffBackdropHidden`，保留 `prepared` 与幂等 guard；`prepareWithLauncher:` 与 `destroyCover` 的复位也直接写 ivar，不回调 setter。日志仍为 `cover backdrop hidden=%d reason=launch-icon-follow t=...`。
-- **B 崩溃后再打开：冷/热启动无动画**
-  - v1.0.205 `auditPreviousLaunch` 读到残留 `launch.step=3` 后把 `LCOSLaunchVisualsDisabled` 置为整进程 YES（日志 `previous session died in launch visuals at step=3; placeholder curtain disabled for this session`、`curtain skipped (safe mode)`、`kickoff without a curtain`）。安全模式把热任务动画、图标跟飞、桌面页收缩和预热一起禁掉，所以应用能打开但没有启动动画。
-  - 修复（`Core/LCOSLaunchCoordinator.m/.h`）：删除 `LCOSLaunchVisualsDisabled` 与所有整进程 safe-mode 分支，改为一次性静态标记 `LCOSLaunchPlaceholderSkipPending`。命中时只在 `prepareLaunchCurtainForModel:` 跳过这一张冷启动占位卡，仍调用 `noteLaunchTapForModel:` 与 `beginDesktopHandoffVisuals`，随后由 `presentTask:` 走无卡热出场路径，给 task 装同一组 0.34s 动画；下一次启动若先走热动画，`startHotLaunchAnimationForTask:` 成功装组后清掉标记并打 `placeholder curtain skip cleared`。`holdHotLaunchStartForTask:` 与 `prewarmLaunchImages:` 不再受安全模式限制。`startHotAnimation` 和 `startHotLaunchAnimationForTask:` 改为返回 `BOOL`（组构建失败先失效 token、撤 hold、返回 NO）。
-- **C 冷/热启动圆角延迟时间过慢**
-  - v1.0.205 真机 old.json：pid 41700 冷启在 `launch icon follow start reason=cold-kickoff` 后无日志即死；pid 41701 读出 step=3 进入 safe mode，全程无 `task animation armed`、无 `animation token installed`、无 `launch animation landed`、无 `appearance finish`，只有 `fallback-4s` 与 4 秒后收尾，再叠加 0.5 秒圆角延迟；热启动同样没有装动画，只能等 4s 兜底。日志中圆角从 `host set guest corner radius=62.0` 一直保持 62，4 秒后才归零。因此“圆角等得慢”直接由 B 的无动画路径导致，不是 0.5 秒延迟本身计算错。
-  - 修复（`Background/LCOSShellController.m`）：热出场 `startHotAppearanceIfSceneReadyForTask:` 检查 `armed`，无 token 时立即打 `hot appearance animation unavailable (no token installed) -> animation-skipped` 并调用 `finishAppearanceZoomWithReason:@"animation-skipped"`（露出式收尾，任务直接全屏可交互），随后同样延迟 0.5s 归零，不再空等 4s。`presentTask:` 先设落地观察者再启动热出场，且只有 `appearanceActive` 仍为 YES 才起出场探针。所有 `finishAppearanceZoomWithReason:` 出口统一 +0.5s：热自然落地 `fullscreen-hot`、露出式 `expose-<reason>`（含 `animation-skipped`）；冷揭盖仍为 0.12s 淡出后 0.5s；`switcher-return` 0.5s；`edge-cancel` 0.20s 回弹后 0.5s；`gesture-handoff` 不走该收尾、不归零（Edge 写回 62 并清出场状态）。
-  - 保留：`edge-rejected` 立即写 0；任何新圆角写入/手势/新出场/回桌面/切后台/任务退出取消旧 pending，到点复核条件。
-- **D 局部文字阴影未生效**
-  - 现象：v1.0.205 真机 old.json 48 条 `local shadow` 全部 `shadow=0`，luma 0.011–0.066；LCOS 桌面截图中 24 个标签矩形离线线性 luma 0.101–0.922、均值约 0.5、15/24 ≥0.30；离线模拟旧算法与真机日志相关系数最高 0.63。**v1.0.205 阴影全 0 的直接原因尚未坐实，不能写成定论。**
-  - 代码排查发现（`UI/LCOSLocalTextShadow.m`）：旧实现先用 `UIGraphicsImageRenderer` 渲染 64×64 小图，再建 `CGBitmapContext` 并翻转 CTM 二次绘制后读回；第二次翻转疑似把网格上下镜像，且 64×64 网格与手机壁纸视图宽高比不一致，缓存只按 image 指针、不随视图尺寸变化；真机还缺少网格与采样值日志，无法证实。
-  - 修复：整文件重写 `UI/LCOSLocalTextShadow.m`，保持公开 API 与阈值 0.30 不变。改为单一 `CGBitmapContext`（sRGB、8bpc、`kCGImageAlphaPremultipliedLast|kCGBitmapByteOrder32Big`），按壁纸视图尺寸每 4pt 约一格（440×956→110×239），先铺黑底，再把壁纸按 ScaleAspectFill 用 UIKit 坐标绘入（缓冲第 0 行对应视觉顶部，不再二次翻转）；读回 sRGB 后经 256 项 LUT 一次转线性并按 Rec.709 求 luma。采样改为 `[wallpaperView convertRect:screenRect fromView:window]` 的壁纸本地坐标，外扩 2pt、裁到视图 bounds 后取格平均；缓存键改为 image+视图尺寸，失效时释放网格并打日志；前 8 个有效查询打采样日志。`.h` 注释与 `LCOSLauncherView.m` 换壁纸注释同步更新。**是否真机生效仍待日志与照片确认，本版不写 `[已真机验证]`。**
+- **A 局部文字阴影没有效果**
+  - v1.0.206 真机反馈：冷/热启动稳定、启动图标动画和圆角收尾正常，但截图/照片里亮壁纸上的应用标签仍看不到黑色柔边阴影；`grid built`/`sample` 采样日志已存在，问题出在显示端。
+  - 源码根因（`UI/LCOSAppIconView.m`）：`-applyLocalTextShadowIfNeeded` 在亮处只设置 `NSAttributedString + NSShadowAttributeName` 并赋给 `label.attributedText`，同时把 `label.layer.shadowOpacity` 归 0；真机上这条 attributed NSShadow 路径没有产生可见文字阴影。暗处分支又只是清空 attributedText/图层阴影，日志也只能看到开关值，没有实际图层参数。
+  - 修复：删除整条 attributed/NSShadow 路径，`nameLabel` 初始化后始终是普通 `text`；亮处直接在 `nameLabel.layer` 写黑色阴影（`shadowColor=black`、`shadowOpacity=0.7`、`shadowRadius=2.0`、`shadowOffset=(0,1)`，`CATransaction` 关闭隐式动画），暗处 `shadowOpacity=0.0` 并清空 `shadowColor`；`label.layer.masksToBounds=NO`，标签和父视图都不裁剪。阈值 0.30、网格、采样、缓存与刷新时机不变。
+  - 日志扩为 `LCOS AppIcon: local shadow app=... luma=... shadow=%d layer=%.2f rect=... t=...`，`layer` 是应用后实际读回的 `layer.shadowOpacity`，可直接区分“开关打开但图层没生效”。
+- **B 客应用 62 圆角在 iPhone 17 Pro Max 漏光**
+  - 真机反馈：冷启动收尾已正常，但客应用卡片/过渡圆角在 iPhone 17 Pro Max 上仍与物理屏幕圆角不匹配，四角出现漏光。
+  - 根因（`Core/LCOSAppearanceBridge.m`）：`LCOSDisplayCornerRadius()` 原样返回 `UIScreen._displayCornerRadius`（本机 62），宿主卡片、启动遮罩与客窗口都用这个物理圆角值；四角边缘没有任何安全余量，面板/遮罩取整差一点就会在角上露底。
+  - 修复：统一在 `LCOSDisplayCornerRadius()` 里先取系统值（读不到/≤1 回退 44），再统一减 2pt 安全余量后返回：本机 62→60，回退 44→42。所有显示圆角写入（`LCOSVirtualWindowCoordinator`、`LCOSLaunchCurtain`、`LCOSLauncherView`、`LCOSShellController`、`LCOSShellController+Edge`）都经该 helper，不在各处散写 60；半径比物理圆角浅，多填出来的面积由屏幕自身圆角裁掉。安全区顶部 62 不变。
+- **C Dock 改为 iOS 桌面同款液态玻璃观感**
+  - 需求：LCOS Dock 重新设计成接近 iOS 26 桌面 Dock 的液态玻璃材质。本版只改 Dock 材质，不补 Dock 图标（已确认）。
+  - 源码根因（`UI/LCOSDock.m`）：旧实现无论系统版本都用私有 `UICustomBlurEffect` 高斯模糊，再叠加 3% 白 tint、1.2pt 渐变描边和 sheen；在 iOS 26 上没有使用系统 Liquid Glass。
+  - 修复：按系统版本二选一。iOS 26+ 用 `if (@available(iOS 26.0, *))` 创建公开 `UIGlassEffect`（`effectWithStyle:UIGlassEffectStyleRegular`、`interactive=NO`）装进 `UIVisualEffectView`，`alpha=1.0`，layer 圆角 34、`kCACornerCurveContinuous`、`masksToBounds=YES`，只保留外层黑阴影；不再创建白 tint/edgeGradient/sheenGradient。iOS 15–25 把原高斯回退拆到 `-legacyGlassBlur` / `-setupLegacyGlassWithRadius:`，独立创建旧叠加层，两条路径互斥。先试 `.regular`，若真机偏灰再评估 `.clear`；层级、frame、高度、侧距、底部 inset、圆角 34 和外层阴影均未改。
+- **v1.0.206 日志其他问题**
+  - 上一版真机日志无真实 error，冷/热启动流程完整，无 `animation-skipped`/`unavailable`/超时；冷启建窗瞬时 `insets={31,0,3,0}` 后回到 `{62,0,34,0}`；`guest settings beat radius=62.0` 的每条 `applied` 只有 `frame`/`safeAreaEdge`、无 `cornerRadius`。这些本版不修，分别属于既有的建窗/安全区时序与日志字段范围，留待后续版本单独排查。
 
 ## 2. 改动清单
 
-- `UI/LCOSLaunchCoverWindow.m`：`-prepareWithLauncher:` 与 `-destroyCover` 直接复位 `_handoffBackdropHidden`；`-setHandoffBackdropHidden:` 直接写 ivar，删除递归写法。
-- `Core/LCOSLaunchCoordinator.h/.m`：删除 `LCOSLaunchVisualsDisabled`；新增 `LCOSLaunchPlaceholderSkipPending`、`LCOSClearPlaceholderSkipIfPending:`；`startHotAnimation`/`startHotLaunchAnimationForTask:` 返回 `BOOL`；`prepareLaunchCurtainForModel:` 一次性降级分支；`noteLaunchTapForModel:`/`holdHotLaunchStartForTask:`/`prewarmLaunchImages:` 去掉安全模式拦截；`auditPreviousLaunch` 改为只置一次性标记；日志改为 `placeholder curtain skipped one-shot ...` 与 `placeholder curtain skip cleared reason=...`，删除旧 safe-mode 文案。
-- `Background/LCOSShellController.m`：`presentTask:` 调整落地观察者/探针顺序与条件；`startHotAppearanceIfSceneReadyForTask:` 处理 `!armed` 并立即 `animation-skipped`；`finishAppearanceZoomWithReason:` 出口分类与注释补入 `animation-skipped`，圆角归零 0.5s 统一；不新增其他状态变量。
-- `Core/LCOSCore.m`：两处旧“安全模式”注释改成一次性占位卡降级描述。
-- `UI/LCOSLocalTextShadow.h/.m`：整体重写（单 context、等比例网格、sRGB LUT、本地坐标、image+尺寸缓存、自检日志）；公开 API 与阈值不变。
-- `UI/LCOSLauncherView.m`：仅换壁纸处注释更新为“清掉局部亮度网格缓存并打日志”。
-- `RELEASE_VERSION`：`1.0.205` → `1.0.206`；`RELEASE_NOTES.md` 整文件替换为本正文。
+- `UI/LCOSAppIconView.m/.h`：删除 attributed/NSShadow 路径；`nameLabel` 始终普通 `text`，初始化只设 `layer.masksToBounds=NO`；`-applyLocalTextShadowIfNeeded` 改为写 `nameLabel.layer` 阴影并用 `CATransaction` 关闭隐式动画；日志增加 `layer=%.2f`；注释改为 CALayer 阴影。
+- `UI/LCOSLocalTextShadow.m`：仅更新文件顶注（文字阴影由 `LCOSAppIconView` 写到 `nameLabel.layer`）；采样/阈值/缓存逻辑未改。
+- `Core/LCOSAppearanceBridge.m/.h`：`LCOSDisplayCornerRadius()` 在回退 44 后统一 `MAX(0.0, radius - 2.0)`；头文件/实现注释改为 v1.0.207 显示安全半径契约。
+- 圆角注释同步（仅注释，逻辑不变）：`Core/LCOSAppearanceBridge.m`、`Core/LCOSLaunchCoordinator.h/.m`、`Core/LCOSVirtualWindowCoordinator.m`、`UI/LCOSLaunchCurtain.h/.m`、`UI/LCOSLaunchTimeline.h`、`Background/LCOSBackgroundView.h/.m`、`Background/LCOSShellController.m`、`Background/LCOSShellController+Edge.m`。
+- `UI/LCOSDock.m/.h`：按 iOS 26+/15–25 重写材质初始化；`blurView` 改名 `effectView`；`-setupLegacyGlassWithRadius:` 承载旧系统 blur/tint/edge/sheen；`layoutSubviews` 逐层判空；删除未使用的 `dockItems` 属性与 `#import <objc/runtime.h>`；新增 `#import "LCOSLogManager.h"` 与两行材质日志。
+- `Background/LCOSBackgroundView.m`：仅把背景模糊注释改为“和 `UI/LCOSDock.m` 的旧系统回退路径、`UI/LCOSLauncherView.m` 同一套写法”。
+- `RELEASE_VERSION`：`1.0.206` → `1.0.207`；`RELEASE_NOTES.md` 整文件替换为本正文。
 - **文档同步**：`docs/INDEX.md`、`docs/01-architecture.md`、`docs/02-mechanisms.md`、`docs/03-lessons.md`、`docs/05-history.md`。
 
 ### 删除清单
 
-- 删除 `LCOSLaunchVisualsDisabled` 静态变量及全部安全模式分支/拦截（`noteLaunchTapForModel:`、`startHotLaunchAnimationForTask:`、`holdHotLaunchStartForTask:`、`prewarmLaunchImages:`、`prepareLaunchCurtainForModel:`、`kickoffLaunchVisuals` 旧分支）。
-- 删除旧 safe-mode 日志文案：`placeholder curtain disabled for this session`、`curtain skipped (safe mode)`、`kickoff without a curtain`。
-- 删除旧 `LCOSLocalTextShadow.m` 的 64×64 双 context/二次翻转实现与旧静态数组缓存。
-- 无整文件删除；无死代码/无调用声明残留（新增私有方法已在类扩展前置声明）。
+- 删除 `UI/LCOSAppIconView.m` 中 attributed 文字阴影整条路径：`NSMutableParagraphStyle`、`NSShadow`、attributes 字典、`NSAttributedString` 赋值，以及 `label.attributedText = nil` / `label.shadowColor = nil` 旧开关写法；亮处不再把 `layer.shadowOpacity` 归 0。
+- 删除 iOS 26+ Dock 的白 tint、`edgeGradient`、`sheenGradient` 创建（旧系统回退路径保留）；删除 `LCOSDock.m` 中 `blurView` 旧名和 `#import <objc/runtime.h>`。
+- 删除 `UI/LCOSDock.h` 中无赋值、无读取的 `dockItems` 属性。
+- 无整文件删除；无死代码/无调用声明残留（新拆出的 `-legacyGlassBlur` / `-setupLegacyGlassWithRadius:` 均有调用）。
 
 ### 未改项
 
-- 启动时间轴仍为 0.34s easeInOutCubic、首帧空档 0.05s、`removedOnCompletion=YES`、token 身份/generation/cold 校验；卡片/过渡圆角 62、全屏落定 0 的契约与 0.5s 延迟不变；冷揭盖 0.12s 淡出；回桌面 0.28s 跟飞+0.13s 回弹；图标跟飞键与窗口层级；`edge-cancel`/`edge-rejected` 既有行为；阴影阈值 0.30 与黑 alpha 0.6/blur 2.5/offset(0,1) 参数。
-- 主线程卡顿不纳入本版。
+- 文字阴影阈值 0.30、网格尺寸/采样/缓存/刷新时机、白色字色；未加其他阴影层。
+- 安全区 `UIEdgeInsetsMake(62, 0, 34, 0)` 与安全区顶部 62；全屏落定归零的 0.5 秒节奏；`gesture-handoff` 不归零；`edge-cancel` 0.20s 回弹后 0.5s；其他 `sheetRadius`/图标/卡片圆角保持不变。
+- Dock 的 frame、高度 110、侧距 16、底部 `bottomInset * 0.6`（无 inset 8）、圆角 34、外层阴影；`pageContainer` 层级与桌面页缩放 transform；启动快照路径；本版不补 Dock 图标。
+- 启动时间轴、冷/热启动动画、图标跟飞、预热与 v1.0.206 的稳定性修复均保持原样。
 
 ## 3. 判据日志
 
-- **冷启首应用**：应见 `animation token installed gen=1 cold=1`、`LCOS Launch: launch icon follow start reason=cold-kickoff ...`、`LCOS Launch: cover backdrop hidden=1 reason=launch-icon-follow ...`；其后有 `card animation started`。不应再出现 `previous session died in launch visuals`、`curtain skipped (safe mode)`、`kickoff without a curtain`；无新 ips。
-- **正常重开/热启动**：`animation token installed gen=1 cold=0`、`task animation armed from=... scale=... to=... begin=... total=0.34s gen=1`、`task animation started ...`、`landed reason=animation-complete finished=1 cold=0 ...`、`appearance finish reason=animation-complete cold=0 natural=1 ...`；落地后 `guest corner zero scheduled radius=0 delay=0.50s reason=fullscreen-hot ...`，0.50s 后 `guest corner zero apply radius=0 reason=fullscreen-hot delay=0.50s ...`。
-- **无 token 热出场**：`hot appearance animation unavailable (no token installed) -> animation-skipped cold=0 ...`，紧接 `appearance finish reason=animation-skipped cold=0 natural=0 expose=1 ...` 与 `guest corner zero scheduled radius=0 delay=0.50s reason=expose-animation-skipped ...`，不再等 `fallback-4s`。
-- **冷启揭盖**：冷落地后等首帧，`appearance finish reason=animation-complete cold=1 natural=1 holding card=...`；首帧就绪后 0.12s 淡出，`fullscreen-reveal` 调度 0.5s 后归零。
-- **一次性降级**：若上次确实死在起播：`previous session died in launch visuals at step=...; next placeholder curtain skipped once (...)`，随后 `placeholder curtain skipped one-shot after previous launch crash; icon follow and task animation stay on`、`timeline armed cold=0 ...`、`task animation armed ...`；下次热动画成功装组出现 `placeholder curtain skip cleared reason=hot-animation-armed`。不应再整进程禁动画。
-- **阴影自检**：网格建成应见 `LCOS TextShadow: grid built image=... orient=... view=... grid=... mean=... min=... max=... top=... bottom=... cost=...ms t=...`；标签采样前 8 条 `LCOS TextShadow: sample #N rect=... local=... luma=... cells=x[..] y[..] count=... t=...`；换壁纸先见 `cache invalidated hadGrid=1 grid=...`，随后重建网格并重新打采样；每个图标仍见 `LCOS AppIcon: local shadow app=... luma=... shadow=%d rect=...`。
-- **阴影效果判定不能只看日志**：需真机照片/截图对照亮壁纸、暗壁纸与深浅混合壁纸，确认标签出现黑柔边阴影且深色区不出现。
+- **文字阴影**：每个图标首次判据/开关翻转应见 `LCOS AppIcon: local shadow app=... luma=... shadow=1 layer=0.70 rect=... t=...`（亮区）或 `shadow=0 layer=0.00`（暗区/无壁纸）。`LCOS TextShadow: grid built ...` 与前 8 条 `sample #N ...` 仍照常输出，用来确认采样结果。照片对照亮处标签有黑色柔边、暗处没有。
+- **圆角**：客窗口写入日志 `LCOS Appearance: host set guest corner radius=60.0 guest=...`（本机），回退机型应为 `42.0`；不再出现 62.0 的显示圆角写入。仍见约 0.5s 后 `guest corner zero scheduled radius=0 delay=0.50s reason=...` 与 `guest corner zero apply radius=0 ...`；`gesture-handoff` 保持 60 不提前归零。
+- **Dock 材质**：iOS 26+ 首次创建应见 `LCOS Dock: material=system-glass style=regular interactive=0 radius=34.0 t=...`；旧系统见 `LCOS Dock: material=legacy-blur radius=34.0 t=...`，两者每次启动只会出现一条。
+- **不回归判据**：冷/热启动仍应走完 `animation token installed` → `task animation armed`/`landed` → `appearance finish`；无 `fallback-4s`、无新 ips、无真实 error。
 
 ## 4. 真机验收点（`[待真机验证]`）
 
-1. **A 冷启稳定性**：连续 3 次冷启进入桌面并打开首个应用，LiveContainer 不退出、无新 ips；日志有 `cover backdrop hidden=1` 且无递归栈；`launch.step` 正常删除无残留。
-2. **B 启动动画**：冷启动应看到起播卡与真实图标随卡片放大（`cold-kickoff`），热启动应看到 task 从图标位放大到全屏（`task animation armed`/`landed`）；重开应用不再因上次崩溃而全程无动画；图标跟飞不缩小、不回弹、不飞回，卡片不透明后复位。
-3. **C 圆角延迟观感**：热启动自然落地后约 0.5s 归零（日志 `scheduled` 后 ≤0.55s `apply ... radius=0`）；冷启动揭盖后约 0.5s 归零（从 0.12s 淡出完成起算，≤0.70s）；缩放返回应用的 `edge-cancel` 回弹后 0.5s 保持正常；`gesture-handoff` 接管时圆角保持 62 不提前归零；等待不应再长到 4s 以上。
-4. **D 局部文字阴影**：换壁纸后日志出现 `grid built ... mean=0.3–0.6`、底部/浅色区 `shadow=1`、深色区 `shadow=0`；照片上亮处标签有黑色柔边阴影、暗处没有；换壁纸触发 `cache invalidated hadGrid=1` 并重建，切页/页缩放回 1.0 刷新当前页。
-5. **不回归**：回桌面图标跟飞与回弹、后台卡片、边缘手势取消/拒绝、无启动图冷启动、覆盖层销毁重建、现有圆角漏光修复均保持既有表现；若阴影仍不生效，以新日志的 `grid` 与 `sample` 数值为准继续排查，不把推测当定论。
+1. **A 局部文字阴影**：换亮/暗/混合壁纸，亮处应用标签出现清晰黑色柔边阴影，暗处无阴影；日志对应 `shadow=1 layer=0.70` 与 `shadow=0 layer=0.00`；换壁纸后采样重建、切页刷新正常。
+2. **B 圆角漏光**：iPhone 17 Pro Max 上冷/热启动、卡片→全屏、回桌面、边缘手势往返，四角不再漏光/露底色；`host set guest corner radius=60.0`；安全区仍为 `{62,0,34,0}`，布局不跳；0.5s 归零观感与上一版一致；`gesture-handoff` 不提前归零。
+3. **C Dock 液态玻璃**：iOS 26+ 见 `material=system-glass style=regular interactive=0`，Dock 观感接近 iOS 桌面液态玻璃且无白 tint/描边/sheen；桌面页缩放、返回手势帧率和启动快照中 Dock 的显示需重点确认；若偏灰再评估 `.clear`。iOS 15–25 见 `material=legacy-blur` 且旧外观不回归。
+4. **不回归**：冷/热启动稳定、启动图标动画、圆角收尾时间、无启动图冷启、覆盖层销毁重建、任务切换均保持 v1.0.206 表现；无新 ips。

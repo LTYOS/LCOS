@@ -304,7 +304,7 @@ static BOOL LCOSGuestSettingsStatusBarMatches(id settings) {
 }
 
 // 四个入口写进客进程 scene settings 的最终值必须完全一致：frame 440×956、
-// insets {62,0,34,0}、圆角 62、状态栏关闭。每个字段都先读回当前值，只有真的不同才写，
+// insets {62,0,34,0}、圆角为显示安全半径（系统回报值 − 2，本机 60）、状态栏关闭。每个字段都先读回当前值，只有真的不同才写，
 // 返回实际写进去的字段清单——启动期间 FBScene 的 update 会被高频调用，
 // 值没变就既不写也不记日志，避免把同一次设置重复推给客进程。
 static NSString *LCOSApplyFinalGuestSettings(id settings, CGRect frame, UIEdgeInsets insets, CGFloat radius) {
@@ -642,15 +642,15 @@ static void LCOSDockViewDidMoveToSuperview(id self, SEL _cmd) {
         }
     }
     view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    // 圆角只有客进程窗口一个 owner（常驻 62）。宿主这一层绝不能留 masksToBounds：
+    // 圆角只有客进程窗口一个 owner（常驻显示安全半径，本机 60）。宿主这一层绝不能留 masksToBounds：
     // 它裁的是另一个进程的图层，留着就是每帧一次离屏合成，而且遮罩半径和画面半径
-    // 差一点，客进程 62 圆角外侧就露出宿主底色——v1.0.173 真机的"四角黑边"。
+    // 差一点，客进程 60 圆角外侧就露出宿主底色——v1.0.173 真机的"四角黑边"。
     view.layer.masksToBounds = NO;
     if (!self.appearanceZoomActive) {
         view.layer.cornerRadius = 0;
     }
     view.layer.borderWidth = 0;
-    // v1.0.201：任务视图底色唯一在这里清空。圆角只归客进程一个 owner（62），
+    // v1.0.201：任务视图底色唯一在这里清空。圆角只归客进程一个 owner（显示安全半径，本机 60），
     // 宿主底色留着，客进程圆角切掉的外侧就露出黑方角——冷启回桌面、左划跟手、
     // 切后台再回都一样；以前只在 finishTransitionHome 里临时清，没走回桌面就露馅。
     // LCOS 下任务恒全屏，底色透明没有可见副作用。
@@ -1133,7 +1133,7 @@ static void LCOSDockViewDidMoveToSuperview(id self, SEL _cmd) {
     view.bounds = CGRectMake(0, 0, size.width, size.height);
     view.center = CGPointMake(size.width / 2.0, size.height / 2.0);
     view.layer.cornerRadius = 0;
-    // 只清半径、留着 masksToBounds 就等于把应用裁成方角：客进程的 62 圆角外侧
+    // 只清半径、留着 masksToBounds 就等于把应用裁成方角：客进程的 60 圆角外侧
     // 全是宿主底色，四个角发黑。两件事必须一起清。
     view.layer.masksToBounds = NO;
 }

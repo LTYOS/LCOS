@@ -222,7 +222,10 @@ CGFloat LCOSDisplayCornerRadius(void) {
     }
     // 回退值故意取小：半径比屏幕圆角小时，应用只是把四个角填得更满，多出来的部分
     // 被屏幕自己的圆角裁掉，肉眼看不到；反过来则会在四角露出一条底色的细缝。
+    // v1.0.207：统一再减 2pt 安全余量（本机 62→60，回退 44→42）；宿主卡片、
+    // 启动遮罩和客窗口都用这一个安全半径，不在各处散写。
     if (radius <= 1.0) radius = 44.0;
+    radius = MAX(0.0, radius - 2.0);
     return radius;
 }
 
@@ -594,7 +597,7 @@ static void LCOSGuestWindowDidMoveToWindow(id self, SEL _cmd) {
 }
 
 static void LCOSGuestWindowMakeKeyAndVisible(id self, SEL _cmd) {
-    // 先设圆角再让窗口上屏：首帧提交时窗口 layer 已经是 62 / masksToBounds。
+    // 先设圆角再让窗口上屏：首帧提交时窗口 layer 已经是显示安全半径 / masksToBounds。
     if ([self isKindOfClass:UIWindow.class]) {
         [[LCOSGuestCornerApplier sharedApplier] applyEarlyIfPossible];
     }

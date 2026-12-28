@@ -185,7 +185,7 @@ static void LCOSCollectGuestSceneViews(UIView *task, UIView **outSceneView, UIVi
 }
 
 // v1.0.205：全屏落地后的圆角归零统一等 0.5 秒。每一份 pending 带代次和任务身份，
-// 到点前只要出现新写入（62/0）、新手势、新出场、回桌面、切后台或任务退出，旧 pending 作废。
+// 到点前只要出现新写入（安全半径/0）、新手势、新出场、回桌面、切后台或任务退出，旧 pending 作废。
 - (void)cancelScheduledGuestCornerZero {
     self.cornerZeroGeneration += 1;
     self.cornerZeroTask = nil;
@@ -232,7 +232,7 @@ static void LCOSCollectGuestSceneViews(UIView *task, UIView **outSceneView, UIVi
     });
 }
 
-// v1.0.204：圆角契约"卡片及过渡 62，全屏落定 0"的统一写入口。
+// v1.0.204：圆角契约"卡片及过渡为显示安全半径（系统回报值 − 2，本机 60），全屏落定 0"的统一写入口。
 // v1.0.205：每次写入都取消上一份 pending 归零，避免迟到回执覆盖新契约。
 // 目标客进程优先用本次出场记下的标识（出场中），否则按任务模型/pid 现场求。
 // timeout<=0 只写不等（起播预写）；timeout>0 等客进程回执，有上限，超时只记录。
@@ -788,7 +788,7 @@ static NSString *LCOSProbeViewLayerSummary(NSString *name, UIView *view) {
             BOOL stillActive = strongSelf.appearanceActive;
             [strongSelf removeAppearanceCurtain];
             // v1.0.204：覆盖层撤掉、全屏已稳定，客窗口切到 0 圆角（方形内容铺到物理屏边缘）；
-            // 若手势已接管（stillActive=NO），圆角已由手势路径写回 62，绝不能在这里改 0。
+            // 若手势已接管（stillActive=NO），圆角已由手势路径写回安全半径，绝不能在这里改 0。
             [strongSelf resetAppearanceState];
             [LCOSVirtualWindowCoordinator shared].appearanceZoomActive = NO;
             if (stillActive) {
@@ -987,7 +987,7 @@ static NSString *LCOSProbeViewLayerSummary(NSString *name, UIView *view) {
 //   - animation-skipped（v1.0.206）/ fallback-4s / timeout-8s / background：露出式兜底。
 //     先失效回调 token，把任务写成全屏可交互（alpha=1、interaction=YES），再撤卡撤 cover、
 //     结束探针（background 也走这里），同样 0.5s 后圆角归零。
-//   - gesture-handoff 不走本方法：Edge 接管时自行写 62 并清掉出场状态，不排归零。
+//   - gesture-handoff 不走本方法：Edge 接管时自行写显示安全半径并清掉出场状态，不排归零。
 //   - return-home / task-exit / superseded / switcher：调用 abortAppearanceWithoutExposingTaskWithReason:，
 //     绝不露出任务。
 - (void)finishAppearanceZoomWithReason:(NSString *)reason {
@@ -1518,7 +1518,7 @@ static NSString *LCOSProbeViewLayerSummary(NSString *name, UIView *view) {
         // v1.0.205：卡片全屏落定后等 0.5 秒再切 0 圆角。
         [weakSelf scheduleGuestCornerRadiusZeroForTask:task reason:@"switcher-return" delay:0.5];
     };
-    // v1.0.204：卡片→全屏动画开始前把客窗口圆角写回 62 并等回执（有上限），
+    // v1.0.204：卡片→全屏动画开始前把客窗口圆角写回显示安全半径（系统回报值 − 2，本机 60）并等回执（有上限），
     // 动画期间四角始终是圆的；动画结束由 onTaskPresented 切 0。
     self.switcher.onTaskWillPresent = ^(UIView *task) {
         if (!task) return;

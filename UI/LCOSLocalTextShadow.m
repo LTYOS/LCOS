@@ -4,7 +4,7 @@
 //
 //  v1.0.206 局部文字阴影：壁纸按视图宽高比生成约 1/4 点尺寸的 sRGB 网格，
 //  按标签所在壁纸本地坐标取平均线性亮度。只做采样与阈值判断；
-//  文字属性由 LCOSAppIconView 按开关写入。
+//  文字阴影由 LCOSAppIconView 按开关写到 nameLabel.layer（v1.0.207）。
 //
 //  v1.0.205 的实现先 UIGraphicsImageRenderer 渲成 64×64 再 CGBitmapContext 二次绘制，
 //  二次绘制前又翻了一次 CTM（读回时第 0 行对应壁纸底部，疑似上下镜像），且网格与视图
