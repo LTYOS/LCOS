@@ -2,7 +2,7 @@
 //  LCOSLaunchCurtain.m
 //  LCOS
 //
-//  卡片本体。几何见头文件：固定比例 440×956、固定圆角 62、只做等比缩放。
+//  卡片本体。几何见头文件：固定比例 440×956、固定显示安全圆角（系统回报值 − 2，本机 60）、只做等比缩放。
 //  v1.0.198 起这里只有三组东西：
 //   1. 唯一一组 CAAnimationGroup（transform.scale + position + opacity），同一组
 //      keyTimes、同一个 beginTime、同一个 duration；fillMode=both、removedOnCompletion=YES。
@@ -46,7 +46,7 @@ static __weak LCOSLaunchCurtain *LCOSMountedCurtain = nil;
     curtain.userInteractionEnabled = NO;
     curtain.clipsToBounds = YES;
     curtain.layer.cornerCurve = kCACornerCurveContinuous;
-    // 常驻圆角：整段缩放一个像素都不改它，屏幕上看到的是 62 × scale。
+    // 常驻圆角：整段缩放一个像素都不改它，屏幕上看到的是 60 × scale。
     curtain.layer.cornerRadius = LCOSDisplayCornerRadius();
     curtain.opaqueBase = opaqueBase;
     // 卡自己永远透明：底色在 baseView 一层，整张卡的 opacity 由动画组推进。
