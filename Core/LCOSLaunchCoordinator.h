@@ -60,9 +60,6 @@ NS_ASSUME_NONNULL_BEGIN
 /// 没有本轮点击 anchor 时现起一条（now + FirstFrameDelay）。
 /// v1.0.206：返回 YES 表示动画组与 token 确实装上了；NO 表示没有 token（task 为空或
 /// 组构建失败），壳层据此立刻走 animation-skipped 收尾，圆角不再等 4s 兜底。
-/// 当前热启动放大动画距自然落地的剩余秒数（没有热动画/已落地返回 0）。
-/// 壳用它把客窗口圆角归零动画排进放大动画的最后一段。
-+ (CFTimeInterval)hotLaunchAnimationRemainingDuration;
 + (BOOL)startHotLaunchAnimationForTask:(UIView *)task
                             fromCenter:(CGPoint)fromCenter
                              fromScale:(CGFloat)fromScale
