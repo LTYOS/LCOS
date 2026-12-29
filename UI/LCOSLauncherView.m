@@ -12,6 +12,7 @@
 #import "LCOSLogManager.h"
 #import "LCOSCore.h"
 #import "LCOSTaskRegistry.h"
+#import "LCOSLaunchBridge.h"
 #import "LCOSLaunchCoordinator.h"
 #import "LCOSVirtualWindowCoordinator.h"
 #import "LCOSAppearanceBridge.h"
@@ -87,9 +88,32 @@ static const CGFloat kLCOSDesktopBlurRadius = 26.0;
     self.grid.wallpaperView = self.wallpaperView;
     __weak typeof(self) weakLauncher = self;
     self.grid.onAppTapped = ^(LCOSAppModel *appModel) {
-        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Launcher: app tapped - %@", appModel.displayName]];
-        // 先把图标矩形记下来：任务就绪后 presentTask 用它做"从图标放大到全屏"。
         LCOSLauncherView *launcher = weakLauncher;
+        if (appModel.isLaunching) {
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"LCOS Launcher: tap ignored, launch already pending app=%@ t=%.3f",
+                appModel.displayName, CACurrentMediaTime()]];
+            return;
+        }
+        // 首次安装时容器的 dataUUID 是宿主启动后才生成的；每次点击先重读，
+        // 否则第二次点击仍按冷启动发深链，而宿主不会为已运行任务再回调。
+        [appModel refreshContainerFolderNameFromHostInfo];
+        NSString *bundleName = LCOSNormalizedBundleName(appModel.bundlePath.lastPathComponent);
+        NSString *cachedUUID = appModel.containerFolderName;
+        LCOSTaskRegistry *registry = [LCOSTaskRegistry shared];
+        BOOL uuidHit = cachedUUID.length > 0 && [registry hasRunningTaskWithUUID:cachedUUID];
+        NSString *bundleUUID = (!uuidHit && bundleName.length) ? [registry runningTaskUUIDForBundleName:bundleName] : nil;
+        NSString *runningUUID = uuidHit ? cachedUUID : bundleUUID;
+        if (runningUUID.length && ![runningUUID isEqualToString:appModel.containerFolderName]) {
+            [appModel noteResolvedContainerFolderName:runningUUID];
+        }
+        BOOL running = runningUUID.length > 0;
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Launcher: app tapped - %@ bundle=%@ cachedUUID=%@ runningUUID=%@ running=%d launching=%d match=%@ t=%.3f",
+            appModel.displayName, bundleName ?: @"none", cachedUUID ?: @"none", runningUUID ?: @"none",
+            running, appModel.isLaunching, uuidHit ? @"uuid" : (bundleUUID.length ? @"bundle" : @"none"),
+            CACurrentMediaTime()]];
+        // 先把图标矩形记下来：任务就绪后 presentTask 用它做"从图标放大到全屏"。
         if (launcher && launcher.view.window) {
             CGRect iconFrame = [launcher.grid iconFrameForAppModel:appModel inView:launcher.view.window];
             [[LCOSCore sharedInstance] recordLaunchIconFrame:iconFrame
@@ -105,11 +129,13 @@ static const CGFloat kLCOSDesktopBlurRadius = 26.0;
         // 回调都在同一个 runloop），晚一点热启动的时间轴就没有同一格 anchor 了。
         // ③ 不允许被任何动画押后：v1.0.176 把 launch 放进 70ms 的块里，等于"动画路径
         // 一坏，应用就打不开"，真机上每次从桌面打开应用都把宿主带走。
-        BOOL running = appModel.containerFolderName.length > 0 &&
-            [[LCOSTaskRegistry shared] hasRunningTaskWithUUID:appModel.containerFolderName];
-        if (launcher && launcher.view.window && appModel.containerFolderName.length > 0) {
+        NSString *cornerTarget = runningUUID.length ? runningUUID : cachedUUID;
+        if (launcher && launcher.view.window && (cachedUUID.length > 0 || running)) {
             // v1.0.200：点击当下就把本轮出场圆角写进共享文件，客进程冷启动建窗时能更早拿到。
-            LCOSHostSetGuestCornerRadius(LCOSDisplayCornerRadius(), appModel.containerFolderName);
+            if (cornerTarget.length > 0) {
+                LCOSHostSetGuestCornerRadius(LCOSDisplayCornerRadius(), cornerTarget, 0.0, 0.0,
+                                             LCOSCornerAnimationCurveLinear);
+            }
             CGRect tapIcon = [launcher.grid iconFrameForAppModel:appModel inView:launcher.view.window];
             if (running) {
                 [LCOSLaunchCoordinator noteLaunchTapForModel:appModel
@@ -148,7 +174,7 @@ static const CGFloat kLCOSDesktopBlurRadius = 26.0;
     self.wallpaperView.backgroundColor = img ? nil : [UIColor systemBackgroundColor];
     // 壁纸换了：清掉局部亮度网格缓存并打日志，按新壁纸重算标签局部阴影（清空壁纸则关阴影）。
     [LCOSLocalTextShadow invalidateCachedWallpaper];
-    if (self.grid) [self.grid refreshLocalTextShadows];
+    if (self.grid) [self.grid refreshLocalTextShadowsForAllPages];
 }
 
 - (void)viewDidLayoutSubviews {
@@ -302,9 +328,9 @@ static const CGFloat kLCOSDesktopBlurRadius = 26.0;
     if (!container) return;
     // 容器本身就是全屏，绕自己的中心缩放等于绕屏幕中心缩放。
     container.transform = CGAffineTransformMakeScale(clamped, clamped);
-    // 回到 1.0（差值 <0.002）后标签屏幕位置才与桌面静止态一致，重算局部文字阴影。
+    // 回到 1.0 后标签与壁纸的静止对应关系回到基准，全页重算一次局部文字阴影。
     if (!wasFullPage && fabs(clamped - 1.0) < 0.002) {
-        [self.grid refreshLocalTextShadows];
+        [self.grid refreshLocalTextShadowsForAllPages];
     }
 }
 
