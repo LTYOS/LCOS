@@ -138,8 +138,8 @@ static BOOL LCOSAppIconMatchesModel(LCOSAppIconView *icon, LCOSAppModel *appMode
     }
 
     [self layoutPagesIfNeeded:YES];
-    // scrollToPage:animated:NO 内部已按第 0 页重算局部文字阴影，这里不再重复刷新。
     [self scrollToPage:0 animated:NO];
+    [self refreshLocalTextShadowsForAllPages];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOSGrid: loaded %lu apps in %ld pages", (unsigned long)apps.count, (long)totalPages]];
 }
 
@@ -168,7 +168,7 @@ static BOOL LCOSAppIconMatchesModel(LCOSAppIconView *icon, LCOSAppModel *appMode
     for (UIView *page in self.pages) {
         for (UIView *icon in page.subviews) [icon setNeedsLayout];
     }
-    [self refreshLocalTextShadows];
+    [self refreshLocalTextShadowsForAllPages];
     [[LCOSLogManager sharedManager] forceLog:@"LCOSGrid: live layout applied without rebuilding icons"];
 }
 
@@ -176,26 +176,56 @@ static BOOL LCOSAppIconMatchesModel(LCOSAppIconView *icon, LCOSAppModel *appMode
     [super layoutSubviews];
     self.scrollView.frame = self.bounds;
     [self layoutPagesIfNeeded:NO];
-    [self refreshLocalTextShadows];
+    [self refreshLocalTextShadowsForAllPages];
 }
 
-// v1.0.205：只对当前页图标标签采样壁纸局部亮度并切换文字阴影；离屏页标签保留原状，
-// 翻到该页时再重算，避免把别页的阴影写到当前页或反过来。
-- (void)refreshLocalTextShadows {
-    if (self.pages.count == 0) return;
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    if (self.window) [self refreshLocalTextShadowsForAllPages];
+}
+
+// v1.0.208：阴影属于桌面静止态，必须在翻页前一次算完所有页。每页标签按它在静止页
+// 坐标系里的位置采样（去掉当前页索引与 contentOffset，再按 pageContainer 当前缩放
+// 反变换回静止尺寸），不能拿“当前屏上位置”去采，否则离屏页会采到别处壁纸。
+- (void)refreshLocalTextShadowsForAllPages {
+    if (self.pages.count == 0 || CGRectIsEmpty(self.bounds)) return;
     UIWindow *window = self.window;
     if (!window) return;
-    NSInteger pageIndex = MAX(0, MIN((NSInteger)self.pages.count - 1, self.currentPage));
-    UIView *pageView = self.pages[(NSUInteger)pageIndex];
-    for (UIView *subview in pageView.subviews) {
-        if (![subview isKindOfClass:LCOSAppIconView.class]) continue;
-        LCOSAppIconView *icon = (LCOSAppIconView *)subview;
-        [icon layoutIfNeeded];
-        CGRect labelRect = [icon nameLabelFrameInView:window];
-        CGFloat luma = [LCOSLocalTextShadow averageLumaForScreenRect:labelRect
-                                                              window:window
-                                                       wallpaperView:self.wallpaperView];
-        [icon updateLocalTextShadowForLuma:luma screenRect:labelRect];
+    UIView *pageContainer = self.superview;
+    if (!pageContainer) return;
+    CGFloat pageWidth = self.bounds.size.width;
+    if (pageWidth <= 0.0 || self.pages.count == 0) return;
+    CGPoint containerCenter = [pageContainer.superview convertPoint:pageContainer.center toView:window];
+    CGSize containerSize = pageContainer.bounds.size;
+    CGFloat windowWidth = [self.scrollView convertRect:self.scrollView.bounds toView:window].size.width;
+    CGFloat scale = self.scrollView.bounds.size.width > 0.0
+        ? windowWidth / self.scrollView.bounds.size.width : 1.0;
+    if (scale <= 0.0) return;
+    CGFloat offsetX = self.scrollView.contentOffset.x;
+
+    for (NSInteger pageIndex = 0; pageIndex < (NSInteger)self.pages.count; pageIndex++) {
+        UIView *pageView = self.pages[(NSUInteger)pageIndex];
+        for (UIView *subview in pageView.subviews) {
+            if (![subview isKindOfClass:LCOSAppIconView.class]) continue;
+            LCOSAppIconView *icon = (LCOSAppIconView *)subview;
+            [icon layoutIfNeeded];
+            CGRect labelRect = [icon nameLabelFrameInView:window];
+            if (CGRectIsEmpty(labelRect)) continue;
+            // 当前窗口位置 -> pageContainer 坐标（按缩放反变换回静止尺寸）。
+            CGRect localRect = CGRectMake(containerCenter.x + (labelRect.origin.x - containerCenter.x) / scale,
+                                          containerCenter.y + (labelRect.origin.y - containerCenter.y) / scale,
+                                          labelRect.size.width / scale,
+                                          labelRect.size.height / scale);
+            // 去掉页索引与滚动偏移，再换回静止（未缩放）桌面窗口坐标。
+            CGRect restRect = CGRectMake(containerCenter.x + (localRect.origin.x - pageIndex * pageWidth + offsetX) - containerSize.width / 2.0,
+                                         containerCenter.y + localRect.origin.y - containerSize.height / 2.0,
+                                         localRect.size.width,
+                                         localRect.size.height);
+            CGFloat luma = [LCOSLocalTextShadow averageLumaForScreenRect:restRect
+                                                                  window:window
+                                                           wallpaperView:self.wallpaperView];
+            [icon updateLocalTextShadowForLuma:luma screenRect:restRect];
+        }
     }
 }
 
@@ -240,7 +270,6 @@ static BOOL LCOSAppIconMatchesModel(LCOSAppIconView *icon, LCOSAppModel *appMode
     self.pageControl.currentPageIndicatorTintColor = UIColor.whiteColor;
     self.pageControl.pageIndicatorTintColor = [UIColor colorWithWhite:1.0 alpha:0.35];
     self.scrollView.contentSize = CGSizeMake(width * self.pages.count, height);
-    [self refreshLocalTextShadows];
 }
 
 // 图标矩形：LCOSAppIconView 是 pageView 的直接子视图，appModel 就是判断依据。
@@ -428,7 +457,6 @@ static BOOL LCOSAppIconMatchesModel(LCOSAppIconView *icon, LCOSAppModel *appMode
     if (page < 0 || page >= self.pages.count) return;
     self.currentPage = page;
     [self.scrollView setContentOffset:CGPointMake(page * self.bounds.size.width, 0) animated:animated];
-    if (!animated) [self refreshLocalTextShadows];
 }
 
 - (void)scrollViewDidScroll:(UIScrollView *)scrollView {
@@ -441,15 +469,10 @@ static BOOL LCOSAppIconMatchesModel(LCOSAppIconView *icon, LCOSAppModel *appMode
 
 - (void)scrollViewDidEndDecelerating:(UIScrollView *)scrollView {
     [self scrollViewDidScroll:scrollView];
-    [self refreshLocalTextShadows];
-}
-
-- (void)scrollViewDidEndDragging:(UIScrollView *)scrollView willDecelerate:(BOOL)decelerate {
-    if (!decelerate) [self refreshLocalTextShadows];
 }
 
 - (void)scrollViewDidEndScrollingAnimation:(UIScrollView *)scrollView {
-    [self scrollViewDidEndDecelerating:scrollView];
+    [self scrollViewDidScroll:scrollView];
 }
 
 - (UIPanGestureRecognizer *)pagingGestureRecognizer { return self.scrollView.panGestureRecognizer; }

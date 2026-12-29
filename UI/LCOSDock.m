@@ -19,6 +19,8 @@
 @property (nonatomic, strong) UIView *tintView;
 @property (nonatomic, strong) CAGradientLayer *edgeGradient;
 @property (nonatomic, strong) CAGradientLayer *sheenGradient;
+/// 首次有 window 时补打一次真实 trait/effective/window 日志（init 时 window 还是 nil）。
+@property (nonatomic, assign) BOOL glassEnvironmentLogged;
 @end
 
 @implementation LCOSDock
@@ -141,9 +143,9 @@
     self.layer.shadowRadius = 16;
 
     if (@available(iOS 26.0, *)) {
-        // 先试 .regular；真机偏灰再评估 .clear。系统玻璃自己负责折射/高光，
-        // 不再叠加白 tint、edgeGradient、sheenGradient。
-        UIGlassEffect *effect = [UIGlassEffect effectWithStyle:UIGlassEffectStyleRegular];
+        // v1.0.208：.regular 在真机/壁纸下叠出明显灰底，改用 .clear；系统玻璃自己负责
+        // 折射/高光，不叠加白 tint、edgeGradient、sheenGradient，interactive 仍为 NO。
+        UIGlassEffect *effect = [UIGlassEffect effectWithStyle:UIGlassEffectStyleClear];
         effect.interactive = NO;
         UIVisualEffectView *effectView = [[UIVisualEffectView alloc] initWithEffect:effect];
         effectView.alpha = 1.0;
@@ -155,15 +157,39 @@
         [self addSubview:effectView];
 
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"LCOS Dock: material=system-glass style=regular interactive=0 radius=%.1f t=%.3f",
-            radius, CACurrentMediaTime()]];
+            @"LCOS Dock: material=system-glass style=clear interactive=0 radius=%.1f trait=%ld effective=%ld window=%d t=%.3f",
+            radius, (long)self.traitCollection.userInterfaceStyle,
+            (long)(self.window ? self.window.traitCollection.userInterfaceStyle : self.traitCollection.userInterfaceStyle),
+            self.window ? 1 : 0, CACurrentMediaTime()]];
     } else {
         [self setupLegacyGlassWithRadius:radius];
     }
 }
 
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    if (!self.window) {
+        self.glassEnvironmentLogged = NO;
+        return;
+    }
+    [self logGlassEnvironmentIfNeeded];
+}
+
+- (void)logGlassEnvironmentIfNeeded {
+    if (!self.window || self.glassEnvironmentLogged) return;
+    if (@available(iOS 26.0, *)) {
+        self.glassEnvironmentLogged = YES;
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Dock: glass env style=clear trait=%ld effective=%ld window=%d t=%.3f",
+            (long)self.traitCollection.userInterfaceStyle,
+            (long)self.window.traitCollection.userInterfaceStyle,
+            self.window ? 1 : 0, CACurrentMediaTime()]];
+    }
+}
+
 - (void)layoutSubviews {
     [super layoutSubviews];
+    [self logGlassEnvironmentIfNeeded];
     self.effectView.frame = self.bounds;
     if (self.tintView) {
         self.tintView.frame = self.bounds;

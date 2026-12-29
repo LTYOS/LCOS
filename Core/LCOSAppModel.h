@@ -29,6 +29,11 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)finishLaunch;
 - (nullable NSURL *)launchURL;
 - (void)launch;
+/// 从宿主 LCAppInfo / LCAppInfo.plist 重读容器目录（dataUUID）。宿主首次创建或重建容器后，
+/// 模型缓存可能仍是 nil 或旧值，点击和超时核对前必须刷新。
+- (void)refreshContainerFolderNameFromHostInfo;
+/// 宿主回调/任务场景确认了真实任务 UUID 后回填模型，避免再次把运行中的任务当冷启动。
+- (void)noteResolvedContainerFolderName:(nullable NSString *)folderName;
 
 /** 枚举 LiveContainer 已安装的所有应用 */
 + (NSArray<LCOSAppModel *> *)allInstalledApps;

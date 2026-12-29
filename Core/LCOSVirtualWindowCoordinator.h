@@ -13,6 +13,11 @@
 /// 任务正在播"从图标放大"的出场动画：期间不要写 frame / 圆角，
 /// 否则 transform 会被掰回全屏，用户只看到最后一帧闪一下。
 @property (nonatomic, assign) BOOL appearanceZoomActive;
+/// 全屏 scene settings 的唯一期望圆角：全屏终态 0；卡片/切换/边缘跟手/启动卡片为
+/// LCOSDisplayCornerRadius()。所有 scene settings 写入入口都从这里取值。
+@property (nonatomic, assign) CGFloat expectedSceneCornerRadius;
+/// 全屏归零回执后复核一次客 scene settings：仍不是期望值就补写一次并记日志。
+- (void)confirmFullscreenSceneCornerRadiusForTaskView:(UIView *)view reason:(NSString *)reason;
 /// 隐藏/恢复宿主 Dock。只用于 guest 安全区，窗口栏已由结构式全屏接管。
 - (void)setHostChromeSuppressed:(BOOL)suppressed controller:(UIViewController *)controller;
 /// 派发前把宿主 Dock 收起来，并等到 isVisible 真正变成不可见。

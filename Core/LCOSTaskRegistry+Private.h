@@ -12,7 +12,6 @@
 @property (nonatomic, strong) NSMutableSet<NSValue *> *readyPresenters;
 @property (nonatomic, copy) NSString *pendingVirtualBundleName;
 @property (nonatomic, copy) NSString *pendingVirtualUUID;
-@property (nonatomic, strong) NSDate *pendingVirtualLaunchDate;
 - (LCOSTaskRecord *)recordForTask:(UIView *)view;
 - (void)touchRecencyForTask:(UIView *)view;
 - (BOOL)isRunning:(UIView *)view;
@@ -21,5 +20,8 @@
 - (BOOL)hasLifecycleRegistration:(UIView *)view;
 - (void)registerTask:(UIView *)view fromLCOS:(BOOL)fromLCOS lifecycleReady:(BOOL)lifecycleReady;
 - (NSValue *)pendingKeyForTask:(UIView *)view;
-- (BOOL)claimPendingVirtualLaunchForUUID:(NSString *)uuid controller:(UIViewController *)controller;
+- (BOOL)claimPendingVirtualLaunchForBundleName:(NSString *)callbackName
+                                          uuid:(NSString *)uuid
+                                    controller:(UIViewController *)controller
+                                  resolvedUUID:(NSString * _Nullable * _Nullable)resolvedUUID;
 @end

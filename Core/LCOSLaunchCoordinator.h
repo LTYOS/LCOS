@@ -25,6 +25,12 @@ NS_ASSUME_NONNULL_BEGIN
 /// 这次桌面启动对应的应用模型（还没被 clearPendingVirtualApp 清掉时有效）。
 /// 第一次启动时任务注册表里的应用索引可能还没建好，出场动画靠它拿图标与 bundle。
 + (nullable LCOSAppModel *)pendingVirtualApp;
+/// 宿主回调/scene 确认了真实任务 UUID：回填待启动模型与 pending 记录，
+/// 避免超时、完成判断和后续点击继续使用占位或旧 UUID。
++ (void)noteResolvedVirtualLaunchUUID:(nullable NSString *)uuid;
+/// 记录宿主 addRunningApp 回调（最多保留最近 8 条），超时日志用它核对回调证据。
++ (void)recordHostLaunchCallbackWithName:(nullable NSString *)name uuid:(nullable NSString *)uuid;
++ (NSString *)hostLaunchCallbackHistory;
 /// 从"手指点了应用"到现在的毫秒数（判据用；没有进行中的启动时返回 -1）。
 /// 冷启动要等客进程起来，这段时间必须可量：点→dispatch→宿主回调→首帧→起播。
 + (double)millisecondsSinceLaunchRequest;
@@ -54,6 +60,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// 没有本轮点击 anchor 时现起一条（now + FirstFrameDelay）。
 /// v1.0.206：返回 YES 表示动画组与 token 确实装上了；NO 表示没有 token（task 为空或
 /// 组构建失败），壳层据此立刻走 animation-skipped 收尾，圆角不再等 4s 兜底。
+/// 当前热启动放大动画距自然落地的剩余秒数（没有热动画/已落地返回 0）。
+/// 壳用它把客窗口圆角归零动画排进放大动画的最后一段。
++ (CFTimeInterval)hotLaunchAnimationRemainingDuration;
 + (BOOL)startHotLaunchAnimationForTask:(UIView *)task
                             fromCenter:(CGPoint)fromCenter
                              fromScale:(CGFloat)fromScale

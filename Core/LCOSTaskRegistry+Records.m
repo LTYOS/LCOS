@@ -1,5 +1,7 @@
 #import "LCOSTaskRegistry+Private.h"
 #import "LCOSVirtualWindowCoordinator.h"
+#import "LCOSLaunchBridge.h"
+#import "LCOSAppModel.h"
 #import "LCOSLogManager.h"
 #import <objc/message.h>
 
@@ -122,6 +124,43 @@
         if ([record.uuid isEqualToString:uuid] && record.view && [self isRunning:record.view]) return YES;
     }
     return NO;
+}
+
+- (BOOL)hasPendingVirtualLaunchForBundleName:(NSString *)bundleName {
+    return LCOSBundleNamesEqual(self.pendingVirtualBundleName, bundleName);
+}
+
+- (NSString *)runningTaskUUIDForBundleName:(NSString *)bundleName {
+    NSString *target = LCOSNormalizedBundleName(bundleName);
+    if (!target.length) return nil;
+    for (LCOSTaskRecord *record in self.records) {
+        UIView *view = record.view;
+        if (!view || ![self isRunning:view] || !record.uuid.length) continue;
+        NSMutableArray<NSString *> *candidates = [NSMutableArray array];
+        id controller = record.controller ?: [self controllerForTask:view];
+        if ([controller isKindOfClass:UIViewController.class] &&
+            [controller respondsToSelector:NSSelectorFromString(@"appSceneVC")]) {
+            @try {
+                id scene = ((id (*)(id, SEL))objc_msgSend)(controller, NSSelectorFromString(@"appSceneVC"));
+                SEL bundleSelector = NSSelectorFromString(@"bundleId");
+                if ([scene respondsToSelector:bundleSelector]) {
+                    id value = ((id (*)(id, SEL))objc_msgSend)(scene, bundleSelector);
+                    if ([value isKindOfClass:NSString.class] && [value length]) [candidates addObject:value];
+                }
+            } @catch (NSException *exception) {
+                [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                    @"LCOS Task: bundle lookup scene unavailable UUID=%@ error=%@ t=%.3f",
+                    record.uuid ?: @"pending", exception.name ?: @"unknown", CACurrentMediaTime()]];
+            }
+        }
+        if (record.appModel.bundlePath.lastPathComponent.length) {
+            [candidates addObject:record.appModel.bundlePath.lastPathComponent];
+        }
+        for (NSString *candidate in candidates) {
+            if (LCOSBundleNamesEqual(candidate, target)) return record.uuid;
+        }
+    }
+    return nil;
 }
 
 - (BOOL)activateTaskWithUUID:(NSString *)uuid fromLCOS:(BOOL)fromLCOS {

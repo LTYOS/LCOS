@@ -62,8 +62,8 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// 局部文字阴影采样用的桌面壁纸视图（v1.0.205）；Launcher 在创建 grid 后设置。
 @property (nonatomic, weak, nullable) UIImageView *wallpaperView;
-/// 按当前页图标标签位置重算局部文字阴影（壁纸变更、布局、切页/滚动结束、页缩放回到 1.0 时调用）。
-- (void)refreshLocalTextShadows;
+/// 按所有页图标标签的静止位置重算局部文字阴影（应用重建、布局/壁纸变更、窗口出现、页缩放回到 1.0 时调用）。
+- (void)refreshLocalTextShadowsForAllPages;
 
 @end
 

@@ -8,6 +8,7 @@
 #import "LCOSLaunchCoordinator.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
+#import <QuartzCore/QuartzCore.h>
 
 static NSString *const kLCOSAppsDirectory = @"Applications";
 
@@ -105,6 +106,49 @@ static NSString *const kLCOSAppsDirectory = @"Applications";
     return components.URL;
 }
 
+- (void)refreshContainerFolderNameFromHostInfo {
+    NSString *oldValue = _containerFolderName;
+    NSString *runtimeValue = nil;
+    Class lcAppInfoClass = NSClassFromString(@"LCAppInfo");
+    if (lcAppInfoClass) {
+        @try {
+            id appInfo = ((id (*)(id, SEL))objc_msgSend)(lcAppInfoClass, @selector(alloc));
+            appInfo = ((id (*)(id, SEL, NSString *))objc_msgSend)(appInfo, @selector(initWithBundlePath:), _bundlePath);
+            SEL containerSel = @selector(dataUUID);
+            if (appInfo && [appInfo respondsToSelector:containerSel]) {
+                id value = ((id (*)(id, SEL))objc_msgSend)(appInfo, containerSel);
+                if ([value isKindOfClass:NSString.class] && [value length]) runtimeValue = value;
+            }
+        } @catch (NSException *exception) {
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"LCOSAppModel: container refresh runtime failed bundle=%@ error=%@ t=%.3f",
+                _bundlePath.lastPathComponent, exception.name ?: @"unknown", CACurrentMediaTime()]];
+        }
+    }
+    NSString *plistValue = nil;
+    NSDictionary *lcInfo = [NSDictionary dictionaryWithContentsOfFile:
+        [_bundlePath stringByAppendingPathComponent:@"LCAppInfo.plist"]];
+    id plistUUID = lcInfo[@"LCDataUUID"];
+    if ([plistUUID isKindOfClass:NSString.class] && [plistUUID length]) plistValue = plistUUID;
+    NSString *resolved = runtimeValue.length ? runtimeValue : plistValue;
+    BOOL changed = !((oldValue == resolved) || (oldValue && resolved && [oldValue isEqualToString:resolved]));
+    _containerFolderName = [resolved copy];
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOSAppModel: container refresh bundle=%@ old=%@ runtime=%@ plist=%@ resolved=%@ changed=%d t=%.3f",
+        _bundlePath.lastPathComponent, oldValue ?: @"none", runtimeValue ?: @"none",
+        plistValue ?: @"none", resolved ?: @"none", changed, CACurrentMediaTime()]];
+}
+
+- (void)noteResolvedContainerFolderName:(NSString *)folderName {
+    if (![folderName isKindOfClass:NSString.class] || !folderName.length) return;
+    NSString *oldValue = _containerFolderName;
+    BOOL changed = !(oldValue && [oldValue isEqualToString:folderName]);
+    _containerFolderName = [folderName copy];
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOSAppModel: container resolved bundle=%@ old=%@ resolved=%@ changed=%d t=%.3f",
+        _bundlePath.lastPathComponent, oldValue ?: @"none", _containerFolderName, changed, CACurrentMediaTime()]];
+}
+
 - (BOOL)prepareLaunch {
     if (_isLaunching) return NO;
     _isLaunching = YES;
@@ -113,7 +157,8 @@ static NSString *const kLCOSAppsDirectory = @"Applications";
     // The host's LCAppModel.runApp owns first-time container creation. Do not
     // require a pre-existing UUID or assemble a second LCContainer here.
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launch: request bundle=%@ UUID=%@", self.bundlePath.lastPathComponent, self.containerFolderName ?: @"host-will-create"]];
+        @"LCOS Launch: request bundle=%@ UUID=%@ t=%.3f", self.bundlePath.lastPathComponent,
+        self.containerFolderName ?: @"host-will-create", CACurrentMediaTime()]];
     return self.bundlePath.length > 0;
 }
 
