@@ -104,6 +104,7 @@ static CGFloat LCOSViewBackgroundAlpha(UIView *view) {
 - (void)refreshHostTransformWatchdog;
 - (void)hostTransformWatchdogTick:(NSTimer *)timer;
 - (void)reapplyLockedSettingsForSceneController:(UIViewController *)scene;
+- (BOOL)registerGuestSceneForController:(UIViewController *)controller;
 - (void)verifyFullscreenSceneCornerForTaskView:(UIView *)view reason:(NSString *)reason attempt:(NSInteger)attempt;
 - (void)installSceneSafeAreaHooksIfPossible;
 - (void)installSceneConfigureHookIfPossible;
@@ -319,7 +320,7 @@ static BOOL LCOSGuestSettingsStatusBarMatches(id settings) {
 
 // 四个入口写进客进程 scene settings 的最终值必须完全一致：frame 440×956、
 // insets {62,0,34,0}、圆角取 LCOS 当前期望状态（全屏终态 0；卡片/过渡/手势为显示安全半径，
-// 系统回报值 − 2，本机 60）、状态栏关闭。每个字段都先读回当前值，只有真的不同才写，
+// 系统默认圆角本机 62、回退 44）、状态栏关闭。每个字段都先读回当前值，只有真的不同才写，
 // 返回实际写进去的字段清单——启动期间 FBScene 的 update 会被高频调用，
 // 值没变就既不写也不记日志，避免把同一次设置重复推给客进程。
 static NSString *LCOSApplyFinalGuestSettings(id settings, CGRect frame, UIEdgeInsets insets, CGFloat radius) {
@@ -659,9 +660,9 @@ static void LCOSDockViewDidMoveToSuperview(id self, SEL _cmd) {
     }
     view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     // 圆角由 LCOS 单一期望值同步写到客进程窗口 layer 与 scene settings（全屏终态 0；
-    // 卡片/过渡/手势期为显示安全半径，本机 60）。宿主这一层绝不能留 masksToBounds：
+    // 卡片/过渡/手势期为显示安全半径，本机 62、回退 44）。宿主这一层绝不能留 masksToBounds：
     // 它裁的是另一个进程的图层，留着就是每帧一次离屏合成，而且遮罩半径和画面半径
-    // 差一点，客进程 60 圆角外侧就露出宿主底色——v1.0.173 真机的"四角黑边"。
+    // 差一点，客进程 62 圆角外侧就露出宿主底色——v1.0.173 真机的"四角黑边"。
     view.layer.masksToBounds = NO;
     if (!self.appearanceZoomActive) {
         view.layer.cornerRadius = 0;
@@ -964,10 +965,7 @@ static void LCOSDockViewDidMoveToSuperview(id self, SEL _cmd) {
     [self lockGeometryForTaskView:view];
     // 登记这个客进程的 FBScene：此后只要任务还在台上（前台或出场动画），它的安全区
     // 一律钉成上面那份，不再走宿主 "62 ÷ transform" 的算法。
-    id guestScene = [self guestSceneForController:controller];
-    if (guestScene) {
-        [self.pinnedGuestScenes addObject:guestScene];
-    } else {
+    if (![self registerGuestSceneForController:controller]) {
         [[LCOSLogManager sharedManager] forceLog:
             @"LCOS Window: guest scene pin registration failed (appearance-only cover)"];
     }
@@ -1042,13 +1040,25 @@ static void LCOSDockViewDidMoveToSuperview(id self, SEL _cmd) {
 - (id)guestSceneForController:(UIViewController *)controller {
     if (![controller isKindOfClass:UIViewController.class]) return nil;
     id sceneVC = nil;
-    @try { sceneVC = [controller valueForKey:@"appSceneVC"]; } @catch (NSException *exception) { return nil; }
-    if (![sceneVC isKindOfClass:UIViewController.class]) return nil;
+    @try { sceneVC = [controller valueForKey:@"appSceneVC"]; } @catch (NSException *exception) { sceneVC = nil; }
+    if (![sceneVC isKindOfClass:UIViewController.class]) sceneVC = controller;
     id presenter = nil;
     @try { presenter = [sceneVC valueForKey:@"presenter"]; } @catch (NSException *exception) { return nil; }
     id guestScene = nil;
     @try { guestScene = [presenter valueForKey:@"scene"]; } @catch (NSException *exception) { return nil; }
     return guestScene ?: nil;
+}
+
+// v1.0.210：宿主在 setUpAppPresenter 里可能重建 presenter/scene；原来的 settle 只登记过一次，
+// 新建任务的 scene 重建后不在 pinnedGuestScenes 里，后续 settings 写入就不会被钉成期望半径。
+// 统一在 settle 与 presenter 重建后调用，保证当前客 scene 在表内。
+- (BOOL)registerGuestSceneForController:(UIViewController *)controller {
+    id guestScene = [self guestSceneForController:controller];
+    if (!guestScene) return NO;
+    if (![self.pinnedGuestScenes containsObject:guestScene]) {
+        [self.pinnedGuestScenes addObject:guestScene];
+    }
+    return YES;
 }
 
 - (void)destroyGuestWindowSceneForController:(UIViewController *)controller view:(UIView *)view {
@@ -1150,7 +1160,7 @@ static void LCOSDockViewDidMoveToSuperview(id self, SEL _cmd) {
     view.bounds = CGRectMake(0, 0, size.width, size.height);
     view.center = CGPointMake(size.width / 2.0, size.height / 2.0);
     view.layer.cornerRadius = 0;
-    // 只清半径、留着 masksToBounds 就等于把应用裁成方角：客进程的 60 圆角外侧
+    // 只清半径、留着 masksToBounds 就等于把应用裁成方角：客进程的 62 圆角外侧
     // 全是宿主底色，四个角发黑。两件事必须一起清。
     view.layer.masksToBounds = NO;
 }
@@ -1809,10 +1819,16 @@ static void LCOSSetUpAppPresenter(id self, SEL _cmd) {
         // 看到的就是上下边被拉伸。这里只碰约束和 layout，不碰任务的 transform/圆角。
         [[LCOSLogManager sharedManager] forceLog:@"LCOS Window: appearance blocked host presenter rebuild"];
         [coordinator installFullscreenConstraintsDuringAppearanceForWindow:window];
+        if (![coordinator registerGuestSceneForController:windowController]) {
+            [coordinator registerGuestSceneForController:(UIViewController *)self];
+        }
         return;
     }
     if (locked) {
         [coordinator installFullscreenConstraintsDuringAppearanceForWindow:window];
+        if (![coordinator registerGuestSceneForController:windowController]) {
+            [coordinator registerGuestSceneForController:(UIViewController *)self];
+        }
         [coordinator reassertLockedGeometryForController:(UIViewController *)window];
         return;
     }
@@ -2006,6 +2022,12 @@ static void LCOSAppSceneUpdateSettings(id self, SEL _cmd, id block) {
         @try { fbScene = [presenter valueForKey:@"scene"]; } @catch (NSException *exception) {}
         @try { settings = [fbScene valueForKey:@"settings"]; } @catch (NSException *exception) {}
     }
+    if (fbScene && ![self.pinnedGuestScenes containsObject:fbScene]) {
+        [self.pinnedGuestScenes addObject:fbScene];
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Window: guest scene re-registered during corner confirm reason=%@ t=%.3f",
+            reason, CACurrentMediaTime()]];
+    }
     NSString *current = LCOSGuestSettingsCornerValueString(settings);
     CFTimeInterval now = CACurrentMediaTime();
     if (!settings) {
@@ -2059,10 +2081,23 @@ static void LCOSAppSceneUpdateSettings(id self, SEL _cmd, id block) {
         NSString *applied = LCOSApplyFinalGuestSettings(targetSettings, frame, insets, expected);
         LCOSLogGuestSettingsBeat(@"radius-confirm", frame, insets, expected, applied);
     };
-    @try {
-        if (orig_appSceneUpdateSettings) orig_appSceneUpdateSettings(scene, update, apply);
-        else ((void (*)(id, SEL, id))objc_msgSend)(scene, update, apply);
-    } @catch (NSException *exception) {}
+    // v1.0.210：直接写当前 presenter 的 FBScene（与读回的是同一个对象）；只有它不响应
+    // updateSettingsWithBlock: 时才回退 scene 包装方法，避免补写落在旧/另一 scene 上。
+    BOOL wrote = NO;
+    if (fbScene && [fbScene respondsToSelector:update]) {
+        @try {
+            ((void (*)(id, SEL, id))objc_msgSend)(fbScene, update, apply);
+            wrote = YES;
+        } @catch (NSException *exception) {
+            wrote = NO;
+        }
+    }
+    if (!wrote) {
+        @try {
+            if (orig_appSceneUpdateSettings) orig_appSceneUpdateSettings(scene, update, apply);
+            else ((void (*)(id, SEL, id))objc_msgSend)(scene, update, apply);
+        } @catch (NSException *exception) {}
+    }
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"LCOS Window: fullscreen corner confirm reason=%@ radius=%.1f match=0 rewrite=1 current=%@ expected=%.1f verify=+50ms t=%.3f",
         reason, expected, current, expected, CACurrentMediaTime()]];
