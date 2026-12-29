@@ -243,7 +243,7 @@ static LCOSCornerAnimationCurve LCOSCornerCurveFromName(NSString *name) {
 }
 
 static CAMediaTimingFunctionName LCOSCornerTimingFunctionName(LCOSCornerAnimationCurve curve) {
-    if (curve == LCOSCornerAnimationCurveEaseInOut) return kCAMediaTimingFunctionEaseInOut;
+    if (curve == LCOSCornerAnimationCurveEaseInOut) return kCAMediaTimingFunctionEaseInEaseOut;
     if (curve == LCOSCornerAnimationCurveEaseOut) return kCAMediaTimingFunctionEaseOut;
     return kCAMediaTimingFunctionLinear;
 }
