@@ -95,6 +95,7 @@ static void LCOSCollectGuestSceneViews(UIView *task, UIView **outSceneView, UIVi
 - (NSString *)name { return self.fromLCOS ? @"LCOSShell" : @"NativeShell"; }
 
 - (void)dealloc {
+    [self endEdgeTransformHold];
     [self stopAppearanceFinishProbe];
     [NSNotificationCenter.defaultCenter removeObserver:self];
 }
@@ -102,6 +103,7 @@ static void LCOSCollectGuestSceneViews(UIView *task, UIView **outSceneView, UIVi
 - (void)applicationDidEnterBackground:(NSNotification *)notification {
     // v1.0.199：切后台走出场露出式兜底（失效 token、写规范全屏 alpha=1/交互开、撤卡），
     // 再把整层覆盖窗口销毁，避免回暖时残留半套出场状态。
+    [self endEdgeTransformHold];
     if (self.appearanceActive) [self finishAppearanceZoomWithReason:@"background"];
     [self removeAppearanceCurtain];
     [LCOSLaunchCoordinator cancelLaunchCurtain];
@@ -1299,7 +1301,26 @@ static NSString *LCOSProbeViewLayerSummary(NSString *name, UIView *view) {
     [self resetTransition];
 }
 
+- (void)beginEdgeTransformHold {
+    if (self.edgeTransformHeld) return;
+    self.edgeTransformHeld = YES;
+    [[LCOSVirtualWindowCoordinator shared] beginHostTransformHold];
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"%@: edge transform hold begin t=%.3f", self.name, CACurrentMediaTime()]];
+}
+
+- (void)endEdgeTransformHold {
+    if (!self.edgeTransformHeld) return;
+    self.edgeTransformHeld = NO;
+    [[LCOSVirtualWindowCoordinator shared] endHostTransformHold];
+    // 松手后应用回弹/回桌面动画仍在写 transform：保留 0.35 秒宽限，再交给看门狗。
+    [[LCOSVirtualWindowCoordinator shared] noteInteractiveTransition];
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"%@: edge transform hold end t=%.3f", self.name, CACurrentMediaTime()]];
+}
+
 - (void)resetTransition {
+    [self endEdgeTransformHold];
     self.transitionActive = NO;
     self.launchingBackground = NO;
     self.openingSwitcher = NO;
@@ -1482,6 +1503,7 @@ static NSString *LCOSProbeViewLayerSummary(NSString *name, UIView *view) {
     self.switcher.onTaskPresented = ^(UIView *task) {
         [weakSelf restoreTaskStage];
         weakSelf.isBackgroundVisible = NO;
+        [LCOSCore sharedInstance].edgeBarRetractPending = NO;
         weakSelf.switcher = nil;
         weakSelf.backgroundView = nil;
         ((LCOSPassThroughWindow *)weakSelf.overlay).backgroundView = nil;
@@ -1601,6 +1623,8 @@ static NSString *LCOSProbeViewLayerSummary(NSString *name, UIView *view) {
     [[LCOSCore sharedInstance] setDesktopPageScale:1.0 animated:NO duration:0];
     [[LCOSCore sharedInstance] setDesktopBackdropBlurProgress:0 animated:NO duration:0];
     self.isBackgroundVisible = NO;
+    // 后台退场后"条跟着卡片缩进"的标记必须清掉，否则 refreshEdgeSurface 永远不再把隐藏条的 alpha 归零。
+    [LCOSCore sharedInstance].edgeBarRetractPending = NO;
     [switcher restoreTaskGeometry];
     [switcher removeFromSuperview];
     self.switcher = nil;
@@ -1613,7 +1637,7 @@ static NSString *LCOSProbeViewLayerSummary(NSString *name, UIView *view) {
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     [UIView performWithoutAnimation:^{
-        if (self.fromLCOS) [self restoreLCOShomeRefreshingInteraction:NO];
+        if (self.fromLCOS) [LCOSCore.sharedInstance restoreDesktopFromSwitcher];
         for (UIView *task in [self.tasks runningTasksFromLCOS:self.fromLCOS]) {
             task.hidden = YES;
             task.alpha = 0;
