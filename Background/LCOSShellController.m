@@ -182,7 +182,7 @@ static void LCOSCollectGuestSceneViews(UIView *task, UIView **outSceneView, UIVi
     return nil;
 }
 
-// v1.0.209：圆角契约"缩放/过渡保持显示安全半径（系统回报值 − 2，本机 60），全屏落定那一拍
+// v1.0.209：圆角契约"缩放/过渡保持显示安全半径（v1.0.210 起为设备默认圆角，本机 62、回退 44），全屏落定那一拍
 // 直接写 0"的统一写入口；两者都是瞬时写值，不做圆角动画。
 // 目标客进程优先用本次出场记下的标识（出场中），否则按任务模型/pid 现场求。
 // timeout<=0 只写不等（起播预写）；timeout>0 等客进程回执，有上限，超时只记录。
@@ -273,8 +273,7 @@ static void LCOSCollectGuestSceneViews(UIView *task, UIView **outSceneView, UIVi
     if (appearing) {
         iconInWindow = [[LCOSCore sharedInstance] consumeLaunchIconFrameForBundleIdentifier:launchModel.bundleIdentifier];
         if (CGRectIsEmpty(iconInWindow) && launchModel && task.window) {
-            // 点图标那一刻桌面可能还没上屏/没排版，记录会落空——第一次打开应用就是这样
-            // 没有缩放的。这里当场再向桌面要一次图标矩形。
+            // 点图标那一刻桌面可能还没上屏/没排版，记录会落空；这里当场再向桌面要一次图标矩形。
             LCOSLauncherView *launcher = [LCOSCore sharedInstance].launcherView;
             if (launcher && launcher.isViewLoaded) {
                 iconInWindow = [launcher iconFrameForAppModel:launchModel inView:task.window];
@@ -733,6 +732,10 @@ static NSString *LCOSProbeViewLayerSummary(NSString *name, UIView *view) {
         NSStringFromCGRect(task.bounds) : @"zero", task.alpha,
         task.userInteractionEnabled ? 1 : 0, CACurrentMediaTime()]];
     UIView *fadeView = cover ?: curtain;
+    // v1.0.210：冷启动首帧就绪后、揭盖淡出前复核 scene settings；此前落地只瞬时写 0，
+    // 客进程晚加载时不会阻塞落地 40ms。
+    [[LCOSVirtualWindowCoordinator shared] confirmFullscreenSceneCornerRadiusForTaskView:task
+                                                                                   reason:@"fullscreen-cold"];
     // v1.0.209：卡片在落地那一拍已经是方形（Shell 落地分支把卡片与客窗口圆角都写了 0），
     // 揭盖只做 alpha 淡出，不再改圆角。
     __weak typeof(self) weakSelf = self;
@@ -985,7 +988,9 @@ static NSString *LCOSProbeViewLayerSummary(NSString *name, UIView *view) {
             [cover holdCurtain];
             [CATransaction commit];
             [CATransaction flush];
-            [self requestGuestCornerRadius:0.0 forTask:task reason:@"fullscreen-cold" timeout:0.04];
+            // v1.0.210：首建任务落地时客进程可能尚未启动，不在这里白等 40ms 回执；
+            // 只瞬时写 0（客进程加载后按共享文件应用），等首帧就绪揭盖前再复核 scene settings。
+            [self requestGuestCornerRadius:0.0 forTask:task reason:@"fullscreen-cold" timeout:0.0];
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
                 @"%@: appearance finish reason=animation-complete cold=1 natural=1 holding card=%d contentReady=%d t=%.3f",
                 self.name, curtain ? 1 : 0, self.appearanceContentReady ? 1 : 0, CACurrentMediaTime()]];
