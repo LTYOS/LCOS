@@ -8,6 +8,7 @@
 - (BOOL)registerTask:(UIView *)view fromLCOS:(BOOL)fromLCOS;
 - (BOOL)beginVirtualLaunchForBundleName:(NSString *)bundleName uuid:(NSString *)uuid;
 - (void)cancelVirtualLaunchForUUID:(NSString *)uuid;
+- (BOOL)hasPendingVirtualLaunchForBundleName:(NSString *)bundleName;
 - (BOOL)completeVirtualLaunchForTask:(UIView *)view;
 - (void)taskDidFinishInitialization:(UIViewController *)controller error:(NSError *)error;
 - (void)taskPresenterDidBecomeReady:(id)scene;
@@ -32,6 +33,8 @@
 - (void)recordTaskActivation:(UIView *)view fromLCOS:(BOOL)fromLCOS;
 - (BOOL)activateTaskWithUUID:(NSString *)uuid fromLCOS:(BOOL)fromLCOS;
 - (BOOL)hasRunningTaskWithUUID:(NSString *)uuid;
+/// 按应用 bundle（bundle 文件夹名，兼容 scene 的 bundleId）查正在运行的任务 UUID。
+- (NSString * _Nullable)runningTaskUUIDForBundleName:(NSString *)bundleName;
 - (BOOL)closeTask:(UIView *)view;
 - (BOOL)hasRunningTasksFromLCOS:(BOOL)fromLCOS;
 - (id)controllerForTask:(UIView *)view;
