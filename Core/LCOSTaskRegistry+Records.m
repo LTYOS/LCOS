@@ -1,6 +1,7 @@
 #import "LCOSTaskRegistry+Private.h"
 #import "LCOSVirtualWindowCoordinator.h"
 #import "LCOSLaunchBridge.h"
+#import "LCOSAppModel.h"
 #import "LCOSLogManager.h"
 #import <objc/message.h>
 
