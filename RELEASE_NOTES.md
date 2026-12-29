@@ -1,53 +1,49 @@
-# LCOS v1.0.211
+# LCOS v1.0.212
 
-主题：**后台动效统一为单一 CADisplayLink 驱动，修复后台五项问题：卡片偶发左上角极小、桌面进后台点空白回桌面后操作被屏蔽、滑导航条进卡片按住闪回全屏、滑卡片位置来回跳、进场标签从左上角闪现；并清除永久 `edgeBarRetractPending`。**
+主题：**修后台卡片拖动：拖动期间显示链接不再被起手 deck 吸附拉回、轴锁与松手速度重做、跨进程触摸桥只读完整行；修冷启动全屏显示模糊桌面（桌面层序只在桌面前台且无任务时置前）。**
 
 ## 1. 根因与需求
 
-- **卡片偶尔很小在左上角**
-  - `Background/LCOSBackgroundView.m -applyCardRect:delta:toPlacement:` 用活的 `task.bounds` 求卡片 scale/center，没有合法性门禁、也不归一 task（历史 transform/frame 混写可把 bounds 反算成 2820×6128 一类）；`-animateEntryForTask:fromRect:cornerRadius:` 提前 return 时不清 `entryTask`，而旧 `layoutCards` 会永久跳过该卡，停在手势里的小尺寸位置。
-  - 修复：全屏参考尺寸改取 `task.superview.bounds`（`-fullscreenSizeForTask:`），`setLiveTaskViews` 归一 `task.bounds`、仅 `entryTask` 保留手势 transform；尺寸非法不写 transform/center；新增限量 `BG card rect` 判据日志。本 4 份日志未抓到该次现象，真机按新日志确认。
-- **桌面进后台→点空白回桌面→操作被屏蔽**
-  - `finishHideBackground` 调 `restoreLCOShomeRefreshingInteraction:NO` → `showLauncher`；桌面入口时 `isLauncherVisible` 本就为 YES，`showLauncher` 早退，跳过完整桌面恢复。日志：退出后只有 `restoring LCOS home`/`background closed`，无 `presentation resumed`；随后点击只到 overlay（`HIT win=overlay … launcher=1 task=0`）、无 `icon tap`；进后台→回应用→回桌面出现 `presentation resumed` 后恢复。
-  - `LCOSDesktopMount -reassert` 原先把宿主任务容器永远置在桌面上方；无任务在台上时该容器会吞桌面点击。
-  - 修复：新增 `LCOSCore -restoreDesktopFromSwitcher` 完整恢复桌面；`LCOSDesktopMount -reassert` 按 `anyTaskViewOnScreen` 定层序，无任务且桌面可见时桌面置前。
-- **滑动右边导航条进卡片不放手，卡片闪回全屏，再拖又变回卡片**
-  - `LCOSShellController+Edge.m` 只用 `noteInteractiveTransition` 留 0.35s 宽限；手指按住不动超过后，`LCOSVirtualWindowCoordinator -hostTransformWatchdogTick:` 看到任务非 identity 就写回全屏。日志：`host transform cancelled scale=0.771/0.365/0.327 (native bounce)` 均发生在 `EDGE pan ended` 之前。
-  - 修复：`armEdgeTransition`（有任务在台上）`beginHostTransformHold`，`resetTransition`/切后台/dealloc `endHostTransformHold` 并保留 0.35s 宽限；日志 `edge transform hold begin/end`。
-- **后台界面上下左右滑卡片位置来回跳，滑卡片下方空白不会**
-  - 空白走宿主 UIPan，卡片走客盾 relay，两条输入都进 `-handleDragState:`；旧 `Began` 只停 deck 显示链接，未取消卡片/标签在途 UIView/CA 动画（进场、垂直回弹、删卡重排），旧动画按旧终点写 presentation、手势写 model 互相拉扯。
-  - 修复：`LCOSBackgroundView` 新增唯一 `CADisplayLink`（`motionLink`/`-motionTick:`），进场、整排吸附、垂直 0.45s ease-out 回弹全部逐帧写 model；拖动起手先 `finishEntryImmediately`、`cancelCardSpring` 并撤掉所有卡/标签/shield 在途动画；relay 每帧只留最后一点（`relayMovePending`）在 `motionTick` 消费，起手按 hash 锁定 placement（`relayPlacement`），不再按点二次命中。
-- **进入后台卡片标签从左上角闪现到卡片上方**
-  - 旧 `animateEntryForTask:` 只动画 task，label 停在手势时的 liveRect，0.40s completion 后 `layoutCards` 才跳位。修复：label 与卡片按同一进场进度位移并淡入；`badgeForTask` 初始 alpha=0 等首次布局后再显示。
-- **日志其他问题：`edgeBarRetractPending` 永不清**
-  - `showBackground` 置 YES 后全仓无清除点（`retract=1` 整份日志不恢复）。修复：后台退场与点卡回应用时清零。
-- **圆角/无容器冷启动**：这 4 份日志全是热启动（无 `cold=1`），日志只能确认圆角正常（`fullscreen corner confirm` 首次 `match=0 rewrite=1` → `fixed=1 current=0.0`，回执 2–3ms，无 timeout）；冷启动由主人真机反馈正常。
+- **后台卡片上下左右滑动不跟手、来回跳**
+  - v1.0.211 新引入：`Background/LCOSBackgroundView.m -motionTick:` 在 relay 拖动期间持续跑 deck 吸附。同一帧先 `applyPendingRelayMove` → `handleDragState:Changed` 把 `deckPos` 改到手指位置，紧接着吸附段又用起手时的 `deckTargetPos` 算 `remaining`，把 `deckPos` 拉回起手值；下一帧再跟手再拉回 → 左右来回跳。空白区走宿主 `UIPanGestureRecognizer` 直接写布局，不跑 `motionTick`，所以不跳。
+  - 老问题：`Core/LCOSCore+Window.m -LCOSHostDrainGuestBridge` 用 `fgets` 读 `touchbridge.dat` 后直接 `ftello` 设偏移，没有判断一行是否以 `\n` 结束。读到客进程追加中的半行时字段不足会跳过并把偏移推过半行；半行凑出 4/5 个字段时会被当完整事件，尾部残余下一轮再被 `sscanf` 当新行，可能解析出任意 phase（含 `c` 取消）和任意 u/v → 卡片突然上下/左右跳。v1.0.153 起一直存在。
+  - 老问题：`-handleDragState:` 4pt 首帧定轴，横向抖动会把竖滑锁成 deck；relay 用最后两点 + 0.016s 最小间隔算速度，批量回传时松手速度被放大/缩小，`settleDeckWithTranslation:` 的速度预测把卡片甩到邻页。
+- **冷启动全屏显示模糊桌面（v1.0.211 引入）**
+  - `Background/LCOSShellController.m -presentTask:` 进门先把 `task.alpha=0`；`:299` `reassertDesktopLayerOrder` 时 `anyTaskViewOnScreen=NO` 而 `isLauncherVisible=YES`，v1.0.211 的 `LCOSDesktopMount -reassert` 把桌面（启动交接的 0.93 + 全模糊状态）提到 `VirtualWindowsHostView` 之上；`hideLauncherForLaunchHandoff` 内又在 `isLauncherVisible=NO` 之前 reassert 一次，之后 `anyTaskVisible=NO && launcherVisible=NO` 时 v1.0.211 分支什么都不做，桌面留在最上。冷启动 `task.alpha` 保持 0 到揭盖，`:460` 的 `refreshInteractionState` 仍不纠正；揭盖把 `task.alpha` 设 1 后再无 reassert，模糊桌面一直盖在应用上。热启动在 `:460` 前 alpha 已为 1，所以正常。
+  - 日志说明：上一轮两份日志只覆盖 21:58:29–21:58:53，全部是后台卡片点回应用的热恢复，没有 `cold=1`/`appearance start`/`LCOS Launcher: app tapped`，冷启动测试发生在日志轮转保留窗口之前。
+- **圆角/无容器冷启动**：v1.0.211 主人反馈问题 1、2、3、5 正常；本版不改这些路径。
 
 ## 2. 改动清单
 
-- `Background/LCOSBackgroundView.h/.m`：唯一显示链接驱动（进场/吸附/回弹）；`entryActive/entryStart*`、`cardSpring*`、`dragOffsetY`、`labelLifted`、`relayPlacement/relayMovePending*`；`-fullscreenSizeForTask:`；`setLiveTaskViews` 归一 `task.bounds`；`-prepareSlideInForPlacement:index:atTime:`；`-finishEntryImmediately`/`-cancelCardSpring`/`-applyPendingRelayMove`；`BG card rect` 判据日志。
-- `Background/LCOSShellController.m`：`finishHideBackground` 改走 `restoreDesktopFromSwitcher` 并清 `edgeBarRetractPending`；`onTaskPresented` 清 `edgeBarRetractPending`；新增 `beginEdgeTransformHold/endEdgeTransformHold`，`resetTransition`/切后台/dealloc 释放。
-- `Background/LCOSShellController+Private.h`：`edgeTransformHeld` 与 hold 方法声明。
-- `Background/LCOSShellController+Edge.m`：`armEdgeTransition` 有任务起手 `beginEdgeTransformHold`；删除旧的 `noteInteractiveTransition` 起手宽限。
-- `Core/LCOSCore+Private.h`、`Core/LCOSCore+Lifecycle.m`：新增 `restoreDesktopFromSwitcher`。
-- `UI/LCOSDesktopMount.m`：`reassert` 按真实任务可见性定层序，日志补 `tasks=%d`。
-- `RELEASE_VERSION`=1.0.211；`RELEASE_NOTES.md` 整文件替换；`docs/` 同步。
+- `Background/LCOSBackgroundView.m`：
+  - `-motionTick:` 开头消费 pending 后：`if (relayActive || deckDragging) return;`；`draggedPlacement && !cardSpringActive` 时 `stopMotion` 返回。拖动期间显示链接只做事件泵，松手后才跑吸附/回弹。
+  - 轴锁：拖动中要求位移 10pt 且 `|abs(dx)-abs(dy)| >= 2pt`，松手/取消仍按 4pt 判短滑。
+  - 新增 `relaySamplePoints/relaySampleTimes` 与 `-recordRelaySampleForPoint:time:`/`-relayVelocityToPoint:time:`，松手速度按 80–120ms 采样窗计算；新增 `relayMoveCount`，结束时限次记 `BG relay end phase=… trans=… vel=… moves=…`。
+  - `-logCardGeometryIfNeeded` 改为每实例前 6 条 + 异常（empty/scale<0.05/>1.2）必打、上限 24，字段加 `bad=%d`。
+- `Core/LCOSCore+Window.m`：
+  - 重写 `-LCOSHostDrainGuestBridge`：一次读入新字节，只处理最后一个 `\n` 之前的完整行，半行不推进偏移；校验 phase∈{b,m,e,c}、hash≠0、u/v∈[0,1]，坏行限次记 `BG relay bad line`；积压 >512KB 整段丢弃。
+  - `LCOSBackgroundGateHeartbeatBegin` 进后台先 `LCOSResetGuestBridge()` 清上一轮残行。
+- `UI/LCOSDesktopMount.m`：`-reassert` 仅 `launcherVisible && !anyTaskVisible` 把桌面置前；其余情况（冷启动 `isLauncherVisible=NO`、后台、任务在台上）一律把桌面垫在任务容器下面；日志补 `tasks/front/launcher`、上限 16。
+- `Background/LCOSShellController.m`：`-revealAppearanceContentForTask:`、热启动自然落地、露出式兜底的收尾各补一次 `refreshInteractionState`。
+- `RELEASE_VERSION`=1.0.212；`RELEASE_NOTES.md` 整文件替换；`docs/` 同步。
 
 ## 3. 删除清单
 
-- `LCOSBackgroundView.m`：删除 `stopDeckAnimation`/`animateDeckTo:`/`deckTick:`/`deckLink`、`animateCardsInFromLeftExcluding:`、`draggedBaseCenter`、`layoutCards` 的 `entryTask` 特判分支、`restoreOtherCardsForActivation:`（无调用）；`layoutLabelForPlacement:` 不再给 `label.alpha` 叠 0.18s UIView 动画。
-- `LCOSBackgroundView.h/.m`：删除无调用声明/实现 `focusCardScale`、`cardRectForTask:`、`cardScaleForTask:`。
-- 更新 `layoutLabel` 标签淡入与桌面层序过期注释。
+- `LCOSBackgroundView.m`：删除 relay 旧“最后两点 + 0.016s”速度算法；`BG card rect` static 计数改为实例计数；更新拖动/速度注释。
+- `LCOSCore+Window.m`：删除 `LCOSHostDrainGuestBridge` 的 `fgets` 半行读取路径。
+- 未改：后台门禁（同/跨进程门禁、客盾、触摸幕、冻结识别器、0.12s 输入拒绝、0.5s 心跳/2s 超时）、卡片视觉规格、点卡回应用/点空白退场/上滑关闭/删卡重排动画、启动时间轴/圆角/图标跟飞/导航条淡入/原生后台；`fullscreen corner confirm` 首次 mismatch 与热启动 main stall 不在本版范围。
 
 ## 4. 判据日志
 
-- `BG card rect=… scale=… taskBounds=… stage=… window=… entry=…`（稳定布局限量 24 条）。
-- `LCOSShell: edge transform hold begin/end t=…`。
-- `LCOS Launcher: presentation resumed reason=switcher`。
-- `LCOS Desktop: mount re-asserted index=… hosting=… tasks=…`。
-- 保留 `BG drag axis=…`、`BG card drag y=… v=… remove=…`、`BG deck settle pos=…`、`BG relay touch …`。
+- `BG relay end phase=… trans=(…) vel=(…) moves=… t=…`
+- `BG relay bad line fields=… phase=… len=…`
+- `BG card rect=… scale=… bad=… taskBounds=… stage=… window=… entry=…`
+- `LCOS Desktop: mount re-asserted index=… hosting=… tasks=… front=… launcher=…`
+- 保留 `BG drag axis=…`、`BG card drag y=… v=… remove=…`、`BG deck settle pos=…`。
 
-## 5. 未改项与真机验收
+## 5. 待真机验证
 
-- 未改：后台门禁（同/跨进程门禁、客盾、触摸幕、冻结识别器、0.12s 输入拒绝、0.5s 心跳/2s 超时）；卡片视觉规格（440×956 基准、0.681、1 号 80%、26pt 高斯）；点卡回应用/点空白退场/上滑关闭/删卡 0.45s 重排既有动画；启动/圆角/图标跟飞/导航条淡入/原生后台；`fullscreen corner confirm` 首次 mismatch、热启动 main stall。
-- 真机待验：导航条按住 1–2 秒不松卡片不闪回、无 `host transform cancelled`；桌面→后台→点空白→连点图标 5 次全出 `icon tap` 且有 `presentation resumed reason=switcher`；卡片区/空白区上下左右滑动同手感、位置单调、松手只吸附一次；进场标签与卡片同曲线落位；`BG card rect` 无异常小 scale；旧穿透回归场景（卡片区点/滑不触发应用内容、空白正常、退出后台后应用立刻可操作、桌面/应用两个入口都测、上滑关闭不播宿主翻页）；关最后一个任务回桌面、圆角/冷启动不回归。
+- 冷启动第一个应用：缩放后全屏显示应用界面，不再出现模糊桌面；日志有 `cold=1`、`appearance reveal seam` 与 `LCOS Desktop: mount re-asserted … tasks=0 front=0 launcher=0`；热启动正常。
+- 卡片区与空白区上下左右滑动同手感：位置单调跟手、松手只吸附一次、无来回跳；`BG relay end … moves=` 正常递增，`BG relay bad line` 为 0；无 `host transform cancelled`。
+- 桌面→后台→点空白回桌面后连点图标正常；滑导航条按住不闪回；圆角/关最后任务回桌面不回归。
+- 下次日志请清空后从桌面冷启动第一个应用开始，再做后台卡片滑动（当前两份日志无冷启动/滑动段）。
