@@ -304,7 +304,8 @@ static BOOL LCOSGuestSettingsStatusBarMatches(id settings) {
 }
 
 // 四个入口写进客进程 scene settings 的最终值必须完全一致：frame 440×956、
-// insets {62,0,34,0}、圆角为显示安全半径（系统回报值 − 2，本机 60）、状态栏关闭。每个字段都先读回当前值，只有真的不同才写，
+// insets {62,0,34,0}、圆角取 LCOS 当前期望状态（全屏终态 0；卡片/过渡/手势为显示安全半径，
+// 系统回报值 − 2，本机 60）、状态栏关闭。每个字段都先读回当前值，只有真的不同才写，
 // 返回实际写进去的字段清单——启动期间 FBScene 的 update 会被高频调用，
 // 值没变就既不写也不记日志，避免把同一次设置重复推给客进程。
 static NSString *LCOSApplyFinalGuestSettings(id settings, CGRect frame, UIEdgeInsets insets, CGFloat radius) {
@@ -441,6 +442,7 @@ static void LCOSDockViewDidMoveToSuperview(id self, SEL _cmd) {
         _lockedFrames = [NSMapTable weakToStrongObjectsMapTable];
         _lockedInsets = [NSMapTable weakToStrongObjectsMapTable];
         _pinnedGuestScenes = [NSHashTable weakObjectsHashTable];
+        _expectedSceneCornerRadius = LCOSDisplayCornerRadius();
         [self installDockHooksIfPossible];
         [self installWindowHooksIfPossible];
     }
@@ -642,7 +644,8 @@ static void LCOSDockViewDidMoveToSuperview(id self, SEL _cmd) {
         }
     }
     view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    // 圆角只有客进程窗口一个 owner（常驻显示安全半径，本机 60）。宿主这一层绝不能留 masksToBounds：
+    // 圆角由 LCOS 单一期望值同步写到客进程窗口 layer 与 scene settings（全屏终态 0；
+    // 卡片/过渡/手势期为显示安全半径，本机 60）。宿主这一层绝不能留 masksToBounds：
     // 它裁的是另一个进程的图层，留着就是每帧一次离屏合成，而且遮罩半径和画面半径
     // 差一点，客进程 60 圆角外侧就露出宿主底色——v1.0.173 真机的"四角黑边"。
     view.layer.masksToBounds = NO;
@@ -650,7 +653,7 @@ static void LCOSDockViewDidMoveToSuperview(id self, SEL _cmd) {
         view.layer.cornerRadius = 0;
     }
     view.layer.borderWidth = 0;
-    // v1.0.201：任务视图底色唯一在这里清空。圆角只归客进程一个 owner（显示安全半径，本机 60），
+    // v1.0.201：任务视图底色唯一在这里清空。圆角由 LCOS 单一期望值同步写客进程两处，宿主层不裁切，
     // 宿主底色留着，客进程圆角切掉的外侧就露出黑方角——冷启回桌面、左划跟手、
     // 切后台再回都一样；以前只在 finishTransitionHome 里临时清，没走回桌面就露馅。
     // LCOS 下任务恒全屏，底色透明没有可见副作用。
@@ -932,7 +935,7 @@ static void LCOSDockViewDidMoveToSuperview(id self, SEL _cmd) {
     CGRect frame = [self fullscreenFrameForTaskView:view controller:controller];
     if (frame.size.width < 1 || frame.size.height < 1) return;
     UIEdgeInsets insets = [self fullscreenSafeAreaInsetsForTaskView:view controller:controller];
-    CGFloat radius = LCOSDisplayCornerRadius();
+    CGFloat radius = self.expectedSceneCornerRadius;
     void (^apply)(id) = ^(id settings) {
         NSString *applied = LCOSApplyFinalGuestSettings(settings, frame, insets, radius);
         LCOSLogGuestSettingsBeat(@"settle", frame, insets, radius, applied);
@@ -1912,7 +1915,7 @@ static void LCOSAppSceneUpdateSettings(id self, SEL _cmd, id block) {
         // 客进程只收到一次 update，且这次就是全屏值。
         CGRect frame = locked ? lockedFrame : [coordinator expectedFullscreenFrame];
         UIEdgeInsets insets = locked ? lockedInsets : [coordinator expectedFullscreenInsets];
-        CGFloat radius = LCOSDisplayCornerRadius();
+        CGFloat radius = coordinator.expectedSceneCornerRadius;
         void (^merged)(id) = ^(id settings) {
             if (block) ((void (^)(id))block)(settings);
             NSString *applied = LCOSApplyFinalGuestSettings(settings, frame, insets, radius);
@@ -1926,7 +1929,7 @@ static void LCOSAppSceneUpdateSettings(id self, SEL _cmd, id block) {
 
 // 读一次客进程场景当前的 settings，判断"写进去会不会真的改变什么"。
 // 读不到一律当作"不一样"（宁可多写一次，也不能漏掉真正需要的校正）。
-- (BOOL)sceneSettingsAlreadyMatch:(UIViewController *)scene frame:(CGRect)frame insets:(UIEdgeInsets)insets {
+- (BOOL)sceneSettingsAlreadyMatch:(UIViewController *)scene frame:(CGRect)frame insets:(UIEdgeInsets)insets radius:(CGFloat)radius {
     if (![scene isKindOfClass:UIViewController.class]) return NO;
     id presenter = nil;
     @try { presenter = [scene valueForKey:@"presenter"]; } @catch (NSException *exception) { return NO; }
@@ -1947,7 +1950,73 @@ static void LCOSAppSceneUpdateSettings(id self, SEL _cmd, id block) {
         UIEdgeInsets currentSafe = ((UIEdgeInsets (*)(id, SEL))objc_msgSend)(settings, safeAreaSel);
         if (!UIEdgeInsetsEqualToEdgeInsets(currentSafe, insets)) return NO;
     }
+    if (!LCOSGuestSettingsCornerMatches(settings, radius)) return NO;
     return YES;
+}
+
+// 全屏归零回执后复核 scene settings：只读 presenter.scene.settings，不一致才补写一次。
+- (void)confirmFullscreenSceneCornerRadiusForTaskView:(UIView *)view reason:(NSString *)reason {
+    if (![view isKindOfClass:UIView.class]) return;
+    UIViewController *controller = [self controllerForTaskView:view];
+    if (!controller) return;
+    id scene = nil;
+    @try { scene = [controller valueForKey:@"appSceneVC"]; } @catch (NSException *exception) { return; }
+    if (![scene isKindOfClass:UIViewController.class]) return;
+    id presenter = nil, fbScene = nil, settings = nil;
+    @try { presenter = [scene valueForKey:@"presenter"]; } @catch (NSException *exception) {}
+    @try { fbScene = [presenter valueForKey:@"scene"]; } @catch (NSException *exception) {}
+    @try { settings = [fbScene valueForKey:@"settings"]; } @catch (NSException *exception) {}
+    CGFloat radius = self.expectedSceneCornerRadius;
+    CFTimeInterval now = CACurrentMediaTime();
+    if (!settings) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Window: fullscreen corner confirm reason=%@ radius=%.1f readable=0 t=%.3f",
+            reason, radius, now]];
+        return;
+    }
+    if (LCOSGuestSettingsCornerMatches(settings, radius)) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Window: fullscreen corner confirm reason=%@ radius=%.1f match=1 t=%.3f",
+            reason, radius, now]];
+        return;
+    }
+    SEL update = NSSelectorFromString(@"updateSettingsWithBlock:");
+    if (![scene respondsToSelector:update]) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Window: fullscreen corner confirm reason=%@ radius=%.1f match=0 rewrite=0 fixed=0 update=unavailable t=%.3f",
+            reason, radius, CACurrentMediaTime()]];
+        return;
+    }
+    UIViewController *window = scene.parentViewController;
+    CGRect frame = CGRectZero;
+    UIEdgeInsets insets = UIEdgeInsetsZero;
+    BOOL locked = window && [self lockedGeometryForController:window frame:&frame insets:&insets];
+    if (!locked) {
+        SEL frameSel = NSSelectorFromString(@"frame");
+        SEL peripherySel = NSSelectorFromString(@"peripheryInsets");
+        if (![settings respondsToSelector:frameSel] || ![settings respondsToSelector:peripherySel]) {
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"LCOS Window: fullscreen corner confirm reason=%@ radius=%.1f match=0 rewrite=0 fixed=0 geometry=unavailable t=%.3f",
+                reason, radius, CACurrentMediaTime()]];
+            return;
+        }
+        frame = ((CGRect (*)(id, SEL))objc_msgSend)(settings, frameSel);
+        insets = ((UIEdgeInsets (*)(id, SEL))objc_msgSend)(settings, peripherySel);
+    }
+    void (^apply)(id) = ^(id targetSettings) {
+        NSString *applied = LCOSApplyFinalGuestSettings(targetSettings, frame, insets, radius);
+        LCOSLogGuestSettingsBeat(@"radius-confirm", frame, insets, radius, applied);
+    };
+    @try {
+        if (orig_appSceneUpdateSettings) orig_appSceneUpdateSettings(scene, update, apply);
+        else ((void (*)(id, SEL, id))objc_msgSend)(scene, update, apply);
+    } @catch (NSException *exception) {}
+    id updatedSettings = nil;
+    @try { updatedSettings = [fbScene valueForKey:@"settings"]; } @catch (NSException *exception) {}
+    BOOL fixed = LCOSGuestSettingsCornerMatches(updatedSettings, radius);
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Window: fullscreen corner confirm reason=%@ radius=%.1f match=0 rewrite=1 fixed=%d t=%.3f",
+        reason, radius, fixed ? 1 : 0, CACurrentMediaTime()]];
 }
 
 // 用锁定值再写一次 scene settings。直接调原始实现，绕开上面那条 swizzle。
@@ -1963,9 +2032,9 @@ static void LCOSAppSceneUpdateSettings(id self, SEL _cmd, id block) {
     UIEdgeInsets insets = insetsValue.UIEdgeInsetsValue;
     // 值没变就别再推一次 update：宿主在 0.30/0.60 秒各有一次 chrome 复查，每次都写一遍
     // settings，客进程就得为一次"什么都没变"的更新跑一遍。值相同直接跳过，也不再记日志。
-    if ([self sceneSettingsAlreadyMatch:scene frame:frame insets:insets]) return;
+    CGFloat radius = self.expectedSceneCornerRadius;
+    if ([self sceneSettingsAlreadyMatch:scene frame:frame insets:insets radius:radius]) return;
     SEL update = NSSelectorFromString(@"updateSettingsWithBlock:");
-    CGFloat radius = LCOSDisplayCornerRadius();
     void (^apply)(id) = ^(id settings) {
         NSString *applied = LCOSApplyFinalGuestSettings(settings, frame, insets, radius);
         LCOSLogGuestSettingsBeat(@"lock-reapply", frame, insets, radius, applied);
@@ -2041,7 +2110,7 @@ static void LCOSFBSceneConfigureParameters(id self, SEL _cmd, id block) {
     }
     CGRect frame = [coordinator expectedFullscreenFrame];
     UIEdgeInsets insets = [coordinator expectedFullscreenInsets];
-    CGFloat radius = LCOSDisplayCornerRadius();
+    CGFloat radius = coordinator.expectedSceneCornerRadius;
     void (^wrapped)(id) = ^(id parameters) {
         if (!parameters) return;
         NSString *source = LCOSSetUpAppPresenterInProgress ? @"setUpAppPresenter" : @"configureParameters";
@@ -2114,7 +2183,7 @@ static void LCOSFBSceneUpdate(id self, SEL _cmd, id block) {
     }
     UIEdgeInsets insets = coordinator.pinnedSafeAreaInsets;
     CGRect frame = [coordinator expectedFullscreenFrame];
-    CGFloat radius = LCOSDisplayCornerRadius();
+    CGFloat radius = coordinator.expectedSceneCornerRadius;
     void (^wrapped)(id, id) = ^(id settings, id context) {
         if (block) ((void (^)(id, id))block)(settings, context);
         NSString *applied = LCOSApplyFinalGuestSettings(settings, frame, insets, radius);
@@ -2193,7 +2262,7 @@ static void LCOSFBSceneUpdate(id self, SEL _cmd, id block) {
         // 让这个应用回到原始的方角窗口。客进程可能已经在退出，拿不到就算了。
         NSInteger guestPID = [self guestPIDForTaskView:view];
         if (guestPID > 0) {
-            LCOSHostSetGuestCornerRadius(0.0, [NSString stringWithFormat:@"%ld", (long)guestPID]);
+            LCOSHostSetGuestCornerRadius(0.0, [NSString stringWithFormat:@"%ld", (long)guestPID], 0.0, 0.0, LCOSCornerAnimationCurveLinear);
         }
         [self unlockGeometryForTaskView:view];
         [self.configuredTasks removeObject:view];
@@ -2287,7 +2356,7 @@ static void LCOSFBSceneUpdate(id self, SEL _cmd, id block) {
 - (void)leaveLCOSForeground {
     self.LCOSForeground = NO;
     // 退回 LiveContainer 原生界面：所有常驻圆角一起清掉（通配），原生界面里不该有圆角窗口。
-    LCOSHostSetGuestCornerRadius(0.0, nil);
+    LCOSHostSetGuestCornerRadius(0.0, nil, 0.0, 0.0, LCOSCornerAnimationCurveLinear);
     BOOL hadLocks = self.geometryLockedWindows.count > 0;
     [self unlockAllGeometry];
     [self setHostChromeSuppressed:NO controller:nil];
