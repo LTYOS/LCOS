@@ -12,7 +12,7 @@ typedef NSDictionary<NSString *, id> *LCOSCardInfo;
 @property (nonatomic, copy) BOOL (^onActivateTask)(UIView *taskView);
 @property (nonatomic, copy) BOOL (^onCloseTask)(UIView *taskView);
 @property (nonatomic, copy) void (^onTaskPresented)(UIView *taskView);
-/// 卡片开始放大成全屏之前回调（几何变化前）：壳层在这里把客窗口圆角写回显示安全半径（系统回报值 − 2，本机 60）并等回执。
+/// 卡片开始放大成全屏之前回调（几何变化前）：壳层在这里把客窗口圆角写回显示安全半径（设备默认圆角，本机 62、回退 44）并等回执。
 @property (nonatomic, copy) void (^onTaskWillPresent)(UIView *taskView);
 /// v1.0.209：卡片放大成全屏的完成点回调（在 restoreTaskGeometry 撤掉卡片圆角/遮罩之前）：
 /// 壳层在这里把客窗口圆角直接写 0，随后宿主再撤卡片遮罩。
