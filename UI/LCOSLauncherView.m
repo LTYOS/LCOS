@@ -130,8 +130,10 @@ static const CGFloat kLCOSDesktopBlurRadius = 26.0;
         // ③ 不允许被任何动画押后：v1.0.176 把 launch 放进 70ms 的块里，等于"动画路径
         // 一坏，应用就打不开"，真机上每次从桌面打开应用都把宿主带走。
         NSString *cornerTarget = runningUUID.length ? runningUUID : cachedUUID;
-        if (launcher && launcher.view.window && (cachedUUID.length > 0 || running)) {
-            // v1.0.200：点击当下就把本轮出场圆角写进共享文件，客进程冷启动建窗时能更早拿到。
+        // v1.0.210：无容器数据的应用首次打开（cachedUUID=none、running=0）也必须走冷启动卡，
+        // 否则任务动画只能播在还没有客首帧的空任务层上，用户看不到缩放。
+        // 圆角预写仍只在已知目标 UUID 时执行，不向所有客进程广播。
+        if (launcher && launcher.view.window) {
             if (cornerTarget.length > 0) {
                 LCOSHostSetGuestCornerRadius(LCOSDisplayCornerRadius(), cornerTarget);
             }

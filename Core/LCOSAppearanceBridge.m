@@ -221,13 +221,11 @@ CGFloat LCOSDisplayCornerRadius(void) {
             if ([value isKindOfClass:NSNumber.class]) radius = [(NSNumber *)value doubleValue];
         } @catch (NSException *exception) {}
     }
-    // 回退值故意取小：半径比屏幕圆角小时，应用只是把四个角填得更满，多出来的部分
-    // 被屏幕自己的圆角裁掉，肉眼看不到；反过来则会在四角露出一条底色的细缝。
-    // v1.0.207：统一再减 2pt 安全余量（本机 62→60，回退 44→42）；宿主卡片、
-    // 启动遮罩和客窗口都用这一个安全半径，不在各处散写。
+    // v1.0.210（B 方案）：过渡/卡片安全半径改用设备默认圆角（系统 _displayCornerRadius，
+    // 本机 62；读不到回退 44），不再减 2pt；全屏落定仍直接写 0，由物理屏裁切。
+    // 宿主卡片、启动遮罩和客窗口都用这一个值，不在各处散写。
     if (radius <= 1.0) radius = 44.0;
-    radius = MAX(0.0, radius - 2.0);
-    return radius;
+    return MAX(0.0, radius);
 }
 
 CFTimeInterval LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable guestIdentifier) {

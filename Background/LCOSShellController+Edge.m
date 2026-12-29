@@ -381,7 +381,7 @@ static CGFloat LCOSGestureProgressForScale(CGFloat scale, CGFloat cardScale) {
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
                 @"%@: cold launch swipe handoff (revealed fade) task=%@ t=%.3f",
                 self.name, NSStringFromClass(self.activeTask.class), CACurrentMediaTime()]];
-            // v1.0.204：离开全屏、几何要被手势缩成卡片之前，先确认客窗口圆角是显示安全半径（系统回报值 − 2，本机 60）
+            // v1.0.204：离开全屏、几何要被手势缩成卡片之前，先确认客窗口圆角是显示安全半径（本机 62、回退 44）
             // （有上限地等回执；normal 路径在起播时就是安全半径，这里兜底重写一次）。
             [self requestGuestCornerRadius:LCOSDisplayCornerRadius() forTask:self.activeTask
                                     reason:@"edge-begin-revealed" timeout:0.06];
@@ -391,14 +391,14 @@ static CGFloat LCOSGestureProgressForScale(CGFloat scale, CGFloat cardScale) {
             LCOSLaunchProbeEnd(@"gesture-handoff");
             [self resetAppearanceState];
         } else {
-            // v1.0.204：热出场中途接管：先把圆角确认在显示安全半径（本机 60；等回执，有上限），再采样移交。
+            // v1.0.204：热出场中途接管：先把圆角确认在显示安全半径（本机 62、回退 44；等回执，有上限），再采样移交。
             [self requestGuestCornerRadius:LCOSDisplayCornerRadius() forTask:self.activeTask
                                     reason:@"edge-begin-hot" timeout:0.06];
             [self handoffHotAppearanceForGesture];
         }
     } else if (taskOnStage) {
         // v1.0.204：全屏落定后客窗口圆角是 0；任何边缘手势把应用缩成卡片之前，
-        // 必须在几何变化前写回显示安全半径（系统回报值 − 2，本机 60）并等客进程回执（有上限，超时记录后继续）。
+        // 必须在几何变化前写回显示安全半径（本机 62、回退 44）并等客进程回执（有上限，超时记录后继续）。
         [self requestGuestCornerRadius:LCOSDisplayCornerRadius() forTask:self.activeTask
                                 reason:@"edge-begin" timeout:0.06];
     }
@@ -734,8 +734,8 @@ static CGFloat LCOSGestureProgressForScale(CGFloat scale, CGFloat cardScale) {
     if (scale > self.gestureBaseScale) scale = self.gestureBaseScale;
     self.activeTask.transform = CGAffineTransformMakeScale(scale, scale);
     self.activeTask.alpha = 1;
-    // 圆角由 LCOS 单一期望值统一决定（卡片/过渡/手势期为显示安全半径，系统回报值 − 2，
-    // 本机 60；全屏终态为 0，见 requestGuestCornerRadius:），客窗口 layer 与 scene settings
+    // 圆角由 LCOS 单一期望值统一决定（卡片/过渡/手势期为显示安全半径，设备默认圆角本机 62、回退 44，
+    // 本机 62、回退 44；全屏终态为 0，见 requestGuestCornerRadius:），客窗口 layer 与 scene settings
     // 两处同步写；屏幕上看到的是 60 × 当前缩放。宿主任务层不裁切（masksToBounds=NO）。
     // 条固定在原位：不再跟随应用画面缩放或平移。
 }

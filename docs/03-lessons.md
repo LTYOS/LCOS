@@ -20,7 +20,7 @@
 
 8. **几何锁只有 task-exit / native-exit 两个出口。** 进后台、回桌面、点卡回应用都不解锁（v1.0.169/170 已定）；全屏安全区唯一来源 `fullscreenSafeAreaInsetsForTaskView:controller:`（v1.0.188）[代码事实·v1.0.196；`LCOSVirtualWindowCoordinator.m`]。
 
-9. **圆角走单一期望值（客窗口 layer 与客 scene 同步），缩放期恒定、全屏落定瞬间 0。** `expectedSceneCornerRadius` 默认 `LCOSDisplayCornerRadius()`（v1.0.207 减 2pt，本机 60/回退 42），scene settings 各入口与客窗口 layer 同步取值；v1.0.209 起 `LCOSHostSetGuestCornerRadius` 只传 radius/guest、共享文件 3 列 `<target> <radius> <stamp>`，客侧 `applyRadius:` 一律瞬时落值并写 `cornerack`，圆角动画路径（6 列/curve/CABasicAnimation）整批删除。冷启动、热启动、卡片返回应用、edge-cancel 四路统一：缩放/回弹期间圆角保持显示安全半径不变，全屏落定那一拍直接写 0（冷启动落地时幕布与客窗口同拍 0；热启动落地第一拍 0；卡片返回在完成点先写客 0 再撤卡片遮罩；edge-cancel 回弹完成第一拍 0）；离开全屏写安全半径等 `cornerack` 回执，`present` 只写不等，`edge-rejected` 与露出式兜底立即 0，`gesture-handoff` 不归零；归零回执后延后 0.05s 复核 scene settings（不一致补写一次，再延后 0.05s 复读），等待期间期望值变了就放弃。顶部安全区 62 不变，宿主任务层不裁切 [契约·v1.0.204–209；待真机验证]。
+9. **圆角走单一期望值（客窗口 layer 与客 scene 同步），缩放期恒定、全屏落定瞬间 0。** `expectedSceneCornerRadius` 默认 `LCOSDisplayCornerRadius()`（v1.0.210 B 方案起为设备默认圆角，本机 62/回退 44；v1.0.207–209 曾减 2pt 为 60/42），scene settings 各入口与客窗口 layer 同步取值；v1.0.209 起 `LCOSHostSetGuestCornerRadius` 只传 radius/guest、共享文件 3 列 `<target> <radius> <stamp>`，客侧 `applyRadius:` 一律瞬时落值并写 `cornerack`，圆角动画路径（6 列/curve/CABasicAnimation）整批删除。冷启动、热启动、卡片返回应用、edge-cancel 四路统一：缩放/回弹期间圆角保持显示安全半径不变，全屏落定那一拍直接写 0（冷启动落地时幕布与客窗口同拍 0；热启动落地第一拍 0；卡片返回在完成点先写客 0 再撤卡片遮罩；edge-cancel 回弹完成第一拍 0）；离开全屏写安全半径等 `cornerack` 回执，`present` 只写不等，`edge-rejected` 与露出式兜底立即 0，`gesture-handoff` 不归零；归零回执后延后 0.05s 复核 scene settings（不一致补写一次，再延后 0.05s 复读），等待期间期望值变了就放弃；v1.0.210 起冷启动落地只瞬时写 0（不等客回执），揭盖前再复核，`setUpAppPresenter` 重建后重新登记 guestScene，`confirm` 直接写当前 presenter 的 FBScene。顶部安全区 62 不变，宿主任务层不裁切 [契约·v1.0.204–210；待真机验证]。
 
 10. **点击锚点只用于首帧资格判定，动画时间轴归 CoreAnimation。** 冷启动卡与热启动 task 共用 0.34s easeInOutCubic、首帧空档 0.05s；无显示链接/呈现层反算/交接重设；`millisecondsSinceLaunchRequest` 供壳校验首帧，`appearanceAnchor` 只供探针；v1.0.203 起热启动 pending 恢复可重锚 `tapTime`/`beginTime`（A27）[代码事实·v1.0.198/203]。
 
@@ -30,7 +30,7 @@
 
 13. **诊断规则：双口径心跳判真停顿，只读探针记录症状不参与决策。** 主队列 8ms 心跳 + CADisplayLink；两者同断 >20ms 才记 `main stall`，仅主队列饿死记 `heartbeat starved (display link alive)`；新 Begin 以 `superseded` 结束旧事务，最长 10s `auto-timeout`。`sampleAppearanceFinishProbe` 每帧采样（变化即打、间隔 >40ms 也打、250ms 心跳），每行带 cover/host/overlay/edge/task 的 scene/activationState/hidden；无动画标 `(model)`，有动画读 presentationLayer 并带 key/beginTime/duration [代码事实·v1.0.198]。
 
-14. **起播路径不得押后、不得跑图标逐像素分析。** 建卡/起播/发请求在同一次点击完成；坏掉最多没有动画，不能影响应用打开；起播末尾 `[CATransaction flush]` 交第 0 帧。v1.0.208 起点击/启动状态机优先：刷新容器 UUID 后按 UUID→bundle 查运行任务，命中直接热激活（不发深链、不等回调）；同 bundle pending 合并；宿主回调只负责首次创建认领与 `resolvedUUID` 回填；15 秒兜底复查，命中热激活撤销提示，仍无任务才失败弹窗并还原桌面 [契约；代码事实·v1.0.196/208]。
+14. **起播路径不得押后、不得跑图标逐像素分析。** 建卡/起播/发请求在同一次点击完成；坏掉最多没有动画，不能影响应用打开；起播末尾 `[CATransaction flush]` 交第 0 帧。v1.0.210 起无容器数据应用首次打开（cachedUUID=none、running=0）也必须建冷启动卡；否则任务动画只能播在尚无客首帧的空任务层上，用户看不到缩放。v1.0.208 起点击/启动状态机优先：刷新容器 UUID 后按 UUID→bundle 查运行任务，命中直接热激活（不发深链、不等回调）；同 bundle pending 合并；宿主回调只负责首次创建认领与 `resolvedUUID` 回填；15 秒兜底复查，命中热激活撤销提示，仍无任务才失败弹窗并还原桌面 [契约；代码事实·v1.0.196/208]。
 
 15. **后台页与标准模式应用无导航条，但后台触摸面仍可用。** `edgeSurfaceEnabled` 与 `edgeBarVisible` 分离（v1.0.133）；后台页右缘左滑≥40pt 回桌面，不跟手缩放 [契约；代码事实·v1.0.196]。
 
@@ -67,3 +67,5 @@
 5. **用 `finished=NO` 按 presentationLayer 续接旧路径（已删，不得重提）。** 旧组/关键帧仍在图层上且 delegate 未失效，presentation 已停在终点，续接从终点到终点；主动撤组又触发迟到回调占住任务层 [日志/录屏证实（现象）；代码事实·v1.0.199]。现行规则见 A6；[待真机验证]。
 
 6. **在放大/回弹最后一段连续收圆角（v1.0.208）。** 真机可见圆角在缩放中变化，且冷启动只在揭盖时才归零、全屏后约 0.35s 才变方；主人明确要求“缩放过程不改变圆角，全屏后立马变 0”，已否决。现行规则见 A9：缩放期保持显示安全半径，落定那一拍瞬时写 0 [日志/录屏证实（现象）；契约·v1.0.209]。
+
+26. **无容器数据首开必须走冷启动卡，新建任务必须重新登记当前 scene。** v1.0.209 真机反馈：无容器数据应用第一次打开没有缩放动画；日志显示 `onAppTapped` 因 `cachedUUID=none && running=0` 跳过建卡，`presentTask` 按热启动在空任务层上播 0.34s 动画，而客首帧在 Porthole 晚 23ms、黄果短剧晚 0.11s、百度网盘晚 1.615s，动画结束时仍无内容。v1.0.210 改为所有未运行点击都建冷启动卡/图标跟飞/时间轴，由既有首帧门禁等客就绪再揭盖；同时 `setUpAppPresenter` 重建后重新登记 `pinnedGuestScenes`、`confirm` 直接写当前 presenter 的 FBScene，冷启动落地只瞬时写 0（不等客回执）、揭盖前复核。v1.0.210 另按主人确认的 B 方案把过渡安全半径从 60 改回设备默认 62（回退 44），全屏仍落定瞬间 0 [日志/录屏证实（现象）；契约·v1.0.210；待真机验证]。

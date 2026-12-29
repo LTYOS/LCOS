@@ -2,7 +2,7 @@
 //  LCOSLaunchCurtain.m
 //  LCOS
 //
-//  卡片本体。几何见头文件：固定比例 440×956、固定显示安全圆角（系统回报值 − 2，本机 60）、只做等比缩放。
+//  卡片本体。几何见头文件：固定比例 440×956、固定显示安全圆角（设备默认圆角，本机 62、回退 44）、只做等比缩放。
 //  v1.0.198 起这里只有三组东西：
 //   1. 唯一一组 CAAnimationGroup（transform.scale + position + opacity），同一组
 //      keyTimes、同一个 beginTime、同一个 duration；fillMode=both、removedOnCompletion=YES。
