@@ -8,6 +8,7 @@
 #import "LCOSBackgroundView.h"
 #import "LCOSTaskRegistry.h"
 #import "LCOSLaunchCoordinator.h"
+#import "LCOSAppearanceBridge.h"
 
 @class LCOSLaunchCurtain;
 
