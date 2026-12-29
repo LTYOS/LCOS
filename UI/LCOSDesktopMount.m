@@ -82,13 +82,21 @@
         [root addSubview:view];
         moved = YES;
     }
-    // v1.0.211：按真实任务可见性决定层序。有任务在台上时桌面垫在宿主任务容器下面，
-    // 命中让给任务；无任务在台上（桌面/后台）时桌面必须压过宿主任务容器，否则容器
-    // 会吞掉桌面点击（桌面→后台→点空白回桌面后"操作被屏蔽"）。
+    // v1.0.212：只有“桌面前台且屏幕上真的没有任何任务”才把桌面提到任务容器之上；
+    // 其余情况（启动交接 isLauncherVisible=NO 且冷启动 task alpha=0、后台、任务在台上）
+    // 一律把桌面垫在任务容器下面。旧规则在冷启动 presentTask 时把 0.93+全模糊的桌面
+    // 提到最上，hideLauncher 后 anyTaskVisible=NO/launcherVisible=NO 又什么都不做，
+    // 结果冷启动全屏后看到的是模糊桌面。
     BOOL anyTaskVisible = [[LCOSCore sharedInstance] anyTaskViewOnScreen];
     BOOL launcherVisible = [LCOSCore sharedInstance].isLauncherVisible;
+    BOOL desktopShouldBeFront = launcherVisible && !anyTaskVisible;
     if (hosting && hosting.superview == root) {
-        if (anyTaskVisible) {
+        if (desktopShouldBeFront) {
+            if (root.subviews.lastObject != view) {
+                [root bringSubviewToFront:view];
+                moved = YES;
+            }
+        } else {
             NSUInteger hostingIndex = [root.subviews indexOfObjectIdenticalTo:hosting];
             NSUInteger viewIndex = [root.subviews indexOfObjectIdenticalTo:view];
             if (viewIndex == NSNotFound || hostingIndex == NSNotFound || viewIndex > hostingIndex) {
@@ -100,9 +108,6 @@
                 [root bringSubviewToFront:hosting];
                 moved = YES;
             }
-        } else if (launcherVisible && root.subviews.lastObject != view) {
-            [root bringSubviewToFront:view];
-            moved = YES;
         }
     } else if (launcherVisible) {
         [root bringSubviewToFront:view];
@@ -116,11 +121,11 @@
     if (!moved) return;
 
     _reassertCount += 1;
-    if (_reassertCount <= 8) {
+    if (_reassertCount <= 16) {
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"LCOS Desktop: mount re-asserted index=%lu hosting=%d tasks=%d",
+            @"LCOS Desktop: mount re-asserted index=%lu hosting=%d tasks=%d front=%d launcher=%d",
             (unsigned long)[root.subviews indexOfObjectIdenticalTo:view], hosting != nil,
-            anyTaskVisible ? 1 : 0]];
+            anyTaskVisible ? 1 : 0, desktopShouldBeFront ? 1 : 0, launcherVisible ? 1 : 0]];
     }
 }
 
