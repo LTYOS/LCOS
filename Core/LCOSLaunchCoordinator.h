@@ -36,7 +36,7 @@ NS_ASSUME_NONNULL_BEGIN
 + (double)millisecondsSinceLaunchRequest;
 
 /// 冷启动点击那一刻就把占位卡建好、摆到图标位，但**先不显示**（屏幕上还是桌面自己的图标）。
-/// 几何固定：客进程窗口比例 440×956、圆角恒为显示安全半径（系统回报值 − 2，本机 60），从图标中心、宽 = 图标宽等比放大到
+/// 几何固定：客进程窗口比例 440×956、圆角恒为显示安全半径（设备默认圆角，本机 62、回退 44），从图标中心、宽 = 图标宽等比放大到
 /// 全屏；卡内只有一层底（v1.0.183 起不放图标），纯黑底 + 启动图。
 /// 卡上只挂一组 CAAnimationGroup，模型直接终点；落地只由组回调触发。
 + (void)prepareLaunchCurtainForModel:(LCOSAppModel *)model
