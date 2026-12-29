@@ -56,6 +56,8 @@
 
 27. **后台动效单一驱动，门禁分层不动（v1.0.211）。** 进场/拖动/吸附/垂直回弹只由 `LCOSBackgroundView` 的 `CADisplayLink` 逐帧写 model，拖动起手先落定进场并撤掉卡/标签在途动画；卡片几何以 `task.superview.bounds` 为全屏基准并归一 `task.bounds`。触摸门禁（同/跨进程门禁、客盾、触摸幕、冻结识别器）与遮挡层保持不变；无任务在台上时桌面必须在宿主任务容器之上，桌面入口退后台走 `restoreDesktopFromSwitcher` 完整恢复；边缘手势整段 `beginHostTransformHold`，否则按住 0.35s 被回弹看门狗掰回全屏 [代码事实·v1.0.211；待真机验证]。
 
+28. **后台拖动：显示链接只泵事件，跨进程桥只读完整行（v1.0.212）。** 卡片 relay 拖动期间 `motionTick` 不得跑 deck 吸附/进场/回弹，否则同一帧先跟手又被起手 `deckTargetPos` 拉回（左右来回跳）；轴锁拖动中 10pt 且两轴差 ≥2pt；松手速度按 80–120ms 采样窗。`touchbridge.dat` 只消费 `\n` 结尾的完整行、半行不推进偏移，并校验 phase/hash/u,v；坏行解析成 `c` 或任意 u/v 会让卡片突然跳。冷启动 `presentTask` 先置 task.alpha=0，桌面层序只有 `launcherVisible && !anyTaskVisible` 才置前，其余一律把桌面垫在任务容器下面并在揭盖后重排 [代码事实·v1.0.212；待真机验证]。
+
 ## B. 已否决方案（不得再提）
 
 1. **只做圆角前置 + 缩 gate 超时。** 根因未消除，已否决。
