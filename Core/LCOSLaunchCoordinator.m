@@ -1400,12 +1400,6 @@ static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fr
         timeline.active ? 1 : 0, now]];
 }
 
-+ (CFTimeInterval)hotLaunchAnimationRemainingDuration {
-    LCOSLaunchTimelineState *timeline = [LCOSLaunchTimelineState sharedState];
-    if (!timeline.active || timeline.cold || timeline.beginTime <= 0 || timeline.duration <= 0) return 0;
-    return MAX(0.0, timeline.beginTime + timeline.duration - CACurrentMediaTime());
-}
-
 + (BOOL)startHotLaunchAnimationForTask:(UIView *)task
                             fromCenter:(CGPoint)fromCenter
                              fromScale:(CGFloat)fromScale
