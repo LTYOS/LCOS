@@ -46,7 +46,8 @@ static __weak LCOSLaunchCurtain *LCOSMountedCurtain = nil;
     curtain.userInteractionEnabled = NO;
     curtain.clipsToBounds = YES;
     curtain.layer.cornerCurve = kCACornerCurveContinuous;
-    // 常驻圆角：整段缩放一个像素都不改它，屏幕上看到的是 60 × scale。
+    // v1.0.209：整段缩放保持显示安全圆角不变（看到的弧随整体缩放），落地瞬间由 Shell
+    // 把卡片与客窗口圆角一起写 0，不做圆角动画。
     curtain.layer.cornerRadius = LCOSDisplayCornerRadius();
     curtain.opaqueBase = opaqueBase;
     // 卡自己永远透明：底色在 baseView 一层，整张卡的 opacity 由动画组推进。
