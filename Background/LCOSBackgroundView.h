@@ -29,11 +29,6 @@ typedef NSDictionary<NSString *, id> *LCOSCardInfo;
 @property (nonatomic, assign, readonly) NSUInteger focusIndex;
 /// 从桌面进入：3 张、整排从左侧滑入；从应用进入：4 张、当前应用在右缘外。
 @property (nonatomic, assign) BOOL desktopEntry;
-/// 焦点卡的最终缩放比例：导航条收缩到这个比例再淡出。
-- (CGFloat)focusCardScale;
-/// 某张卡（nil = 焦点卡）的最终矩形 / 缩放：导航条缩进这张卡的位置。
-- (CGRect)cardRectForTask:(UIView *)task;
-- (CGFloat)cardScaleForTask:(UIView *)task;
 /// 退出后台：卡片按各自速度从屏幕左侧滑出，背景淡化，完成后回调。
 - (void)animateExitToLeftWithCompletion:(void (^)(void))completion;
 /// 退出后台的统一收尾：卡片与背景一起淡出（不再瞬间消失），完成后回调。
@@ -43,8 +38,8 @@ typedef NSDictionary<NSString *, id> *LCOSCardInfo;
 /// 后台页被展示的时刻（CACurrentMediaTime）。刚展示的一小段里拒绝输入：
 /// 那时落在页面上的只可能是"打开后台的那根手指"的尾巴。
 @property (nonatomic, assign) NSTimeInterval presentedAt;
-/// 进场中那张卡：setLiveTaskViews 先保持它在手势里的尺寸，
-/// 由 animateEntryForTask 从当前位置弹簧到卡片位。
+/// 进场中那张卡（v1.0.211 起统一显示链接驱动）：setLiveTaskViews 前由壳写入，
+/// 记下它手势里的尺寸/位置作为进场起点；标签随卡片同一进度移动并淡入。
 @property (nonatomic, weak) UIView *entryTask;
 /// 卡片就是真实任务视图：按卡片矩形做 transform，不截图、不隐藏。
 - (void)setLiveTaskViews:(NSArray<UIView *> *)taskViews;

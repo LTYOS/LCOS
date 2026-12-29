@@ -72,6 +72,36 @@
     }
 }
 
+// 后台退场回桌面（v1.0.211）：桌面入口进后台时 isLauncherVisible 本来就是 YES，
+// showLauncher 的早退会跳过完整恢复。这里无条件把桌面恢复齐全，再刷新交互与层级。
+- (void)restoreDesktopFromSwitcher {
+    if (!self.launcherContainer || !self.launcherView) return;
+    BOOL animations = UIView.areAnimationsEnabled;
+    [UIView setAnimationsEnabled:NO];
+    @try {
+        self.overlayWindow.hidden = NO;
+        self.launcherContainer.view.hidden = NO;
+        self.launcherContainer.view.alpha = 1.0;
+        self.launcherContainer.view.transform = CGAffineTransformIdentity;
+        if (self.launcherView.isViewLoaded) {
+            self.launcherView.view.hidden = NO;
+            self.launcherView.view.alpha = 1.0;
+        }
+        [self setLauncherRoundedCorners:NO];
+        self.isLauncherVisible = YES;
+        self.launcherSuspended = NO;
+        self.launcherTransitionActive = NO;
+        self.launcherDismissActive = NO;
+        self.overlayLongPressGesture.enabled = NO;
+        [self saveLauncherState];
+        [self updateInteractionState];
+    } @finally {
+        [UIView setAnimationsEnabled:animations];
+    }
+    [[LCOSLogManager sharedManager] forceLog:@"LCOS Launcher: presentation resumed reason=switcher"];
+    [LCOSLaunchCoordinator prewarmLaunchCoverWithLauncher:self.launcherView];
+}
+
 - (BOOL)mountDesktopInHostWindow {
     if (self.isGuestNavigation) return NO;
     if (self.desktopInHostWindow) return YES;

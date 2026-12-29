@@ -54,6 +54,8 @@
 
 25. **setter 内写 self 同名属性会无限递归；崩溃保护只降级出问题的那一步。** v1.0.205 setter 递归致冷启崩溃留 `launch.step=3`；下次安全模式禁掉热动画/跟飞、圆角靠 4s 兜底。v1.0.206 直写 ivar；audit 只置一次性 `LCOSLaunchPlaceholderSkipPending` 跳过下一张占位卡，`startHotAnimation` 返回 BOOL，无 token 立即 `animation-skipped`；不得整进程掩盖单步 [代码事实·v1.0.205/206；待真机验证]。
 
+27. **后台动效单一驱动，门禁分层不动（v1.0.211）。** 进场/拖动/吸附/垂直回弹只由 `LCOSBackgroundView` 的 `CADisplayLink` 逐帧写 model，拖动起手先落定进场并撤掉卡/标签在途动画；卡片几何以 `task.superview.bounds` 为全屏基准并归一 `task.bounds`。触摸门禁（同/跨进程门禁、客盾、触摸幕、冻结识别器）与遮挡层保持不变；无任务在台上时桌面必须在宿主任务容器之上，桌面入口退后台走 `restoreDesktopFromSwitcher` 完整恢复；边缘手势整段 `beginHostTransformHold`，否则按住 0.35s 被回弹看门狗掰回全屏 [代码事实·v1.0.211；待真机验证]。
+
 ## B. 已否决方案（不得再提）
 
 1. **只做圆角前置 + 缩 gate 超时。** 根因未消除，已否决。

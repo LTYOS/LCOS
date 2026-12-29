@@ -1,74 +1,53 @@
-# LCOS v1.0.210
+# LCOS v1.0.211
 
-主题：**无容器数据应用首次打开恢复完整缩放动画（所有未运行点击都走冷启动卡）；新建任务 `fullscreen corner confirm` 改用当前 presenter 的 FBScene 直接更新并补登记 guest scene；冷启动落地不再白等 40ms 客回执；按主人确认的 B 方案，过渡/卡片安全圆角改用设备默认圆角（本机 62、回退 44），全屏落定仍瞬间 0。**
+主题：**后台动效统一为单一 CADisplayLink 驱动，修复后台五项问题：卡片偶发左上角极小、桌面进后台点空白回桌面后操作被屏蔽、滑导航条进卡片按住闪回全屏、滑卡片位置来回跳、进场标签从左上角闪现；并清除永久 `edgeBarRetractPending`。**
 
 ## 1. 根因与需求
 
-- **无容器数据应用首开没有缩放动画**
-  - 真机日志：无容器数据应用首次打开（Porthole 08:42:32、黄果短剧 08:42:54、百度网盘 08:42:57）均为 `cachedUUID=none`、`running=0`、`host remains launch owner`。
-  - 根因（`UI/LCOSLauncherView.m:133`）：视觉准备条件为 `(cachedUUID.length > 0 || running)`，对无容器数据首开为 false，跳过 `prepareLaunchCurtainForModel:` / `kickoffLaunchVisuals` / `noteLaunchTapForModel:`，不建冷启动卡也不记时间轴 anchor。
-  - `Background/LCOSShellController.m:374` 的 `BOOL cold = tapCurtain != nil` 因此为 false，`presentTask:` 按热启动走 `startHotAppearanceIfSceneReadyForTask:`，由 `Core/LCOSLaunchCoordinator.m:1403-1416` 在 `task.layer` 上挂 0.34s 缩放动画；但这张新任务视图还没有客首帧（`task appearance deferred until ready` / `appearance blocked host presenter rebuild`），动画实际播在空任务层上。
-  - 真机时间线：Porthole 动画 begin `1724714.668`、landing `1724715.011`，客首帧 `1724715.034`（落地后 23ms）；黄果短剧首帧 `1724736.807`，动画已进行 230/340ms；百度网盘 landing `1724739.826`，首帧 `1724741.441`（晚 1.615s）。用户只看到应用直接全屏出现，没有缩放。
-  - 需求：无容器数据应用首次打开也必须走与普通冷启动一致的图标→启动卡→等客首帧→揭盖淡出动画。
-- **新建任务 `fullscreen corner confirm` 仍失败（日志其他问题）**
-  - 真机旧日志 4 次新建/首建任务启动全部 `match=0 rewrite=1 current=62.0 expected=0.0 verify=+50ms` → `match=0 rewrite=1 fixed=0 current=62.0 expected=0.0`；新日志已运行任务 i短剧热启动为 `match=1 current=0.0 expected=0.0`。
-  - 主人在 v1.0.209 真机确认圆角视觉正常。已证实新建任务伴随 `LCOS Window: appearance blocked host presenter rebuild`，`radius-confirm` 写 0 被调用但读回仍 62；［推测］新建任务在 `setUpAppPresenter` 重建 presenter/scene 后未重新登记到 `pinnedGuestScenes`，且 `confirm` 通过 `orig_appSceneUpdateSettings` 补写没有落到当前 presenter 的 FBScene，或 `fbScene.settings` 快照未刷新。
-- **首建任务落地时客进程尚未启动，白等 40ms**
-  - 百度网盘 landing `1724739.826` 时 guest 还没 `+load`（`1724740.322`），落地 `requestGuestCornerRadius:0 timeout:0.04` 产生 `host corner ack timeout reason=fullscreen-hot timeout=40ms polls=19` 并阻塞主线程约 40ms。
-- **B 方案：过渡圆角改用设备默认值**
-  - 主人确认：把 `LCOSDisplayCornerRadius()` 的 −2pt 安全余量去掉，过渡/卡片直接用设备默认圆角（系统 `_displayCornerRadius`，本机 62、回退 44）；全屏落定瞬间 0 的契约不变，需真机确认四角无细缝漏光。
-- **圆角视觉反馈**：主人确认 v1.0.209 圆角目前正常，未发现问题；本版只按 B 方案改过渡数值并修复核/首开，不改全屏 0 契约。
+- **卡片偶尔很小在左上角**
+  - `Background/LCOSBackgroundView.m -applyCardRect:delta:toPlacement:` 用活的 `task.bounds` 求卡片 scale/center，没有合法性门禁、也不归一 task（历史 transform/frame 混写可把 bounds 反算成 2820×6128 一类）；`-animateEntryForTask:fromRect:cornerRadius:` 提前 return 时不清 `entryTask`，而旧 `layoutCards` 会永久跳过该卡，停在手势里的小尺寸位置。
+  - 修复：全屏参考尺寸改取 `task.superview.bounds`（`-fullscreenSizeForTask:`），`setLiveTaskViews` 归一 `task.bounds`、仅 `entryTask` 保留手势 transform；尺寸非法不写 transform/center；新增限量 `BG card rect` 判据日志。本 4 份日志未抓到该次现象，真机按新日志确认。
+- **桌面进后台→点空白回桌面→操作被屏蔽**
+  - `finishHideBackground` 调 `restoreLCOShomeRefreshingInteraction:NO` → `showLauncher`；桌面入口时 `isLauncherVisible` 本就为 YES，`showLauncher` 早退，跳过完整桌面恢复。日志：退出后只有 `restoring LCOS home`/`background closed`，无 `presentation resumed`；随后点击只到 overlay（`HIT win=overlay … launcher=1 task=0`）、无 `icon tap`；进后台→回应用→回桌面出现 `presentation resumed` 后恢复。
+  - `LCOSDesktopMount -reassert` 原先把宿主任务容器永远置在桌面上方；无任务在台上时该容器会吞桌面点击。
+  - 修复：新增 `LCOSCore -restoreDesktopFromSwitcher` 完整恢复桌面；`LCOSDesktopMount -reassert` 按 `anyTaskViewOnScreen` 定层序，无任务且桌面可见时桌面置前。
+- **滑动右边导航条进卡片不放手，卡片闪回全屏，再拖又变回卡片**
+  - `LCOSShellController+Edge.m` 只用 `noteInteractiveTransition` 留 0.35s 宽限；手指按住不动超过后，`LCOSVirtualWindowCoordinator -hostTransformWatchdogTick:` 看到任务非 identity 就写回全屏。日志：`host transform cancelled scale=0.771/0.365/0.327 (native bounce)` 均发生在 `EDGE pan ended` 之前。
+  - 修复：`armEdgeTransition`（有任务在台上）`beginHostTransformHold`，`resetTransition`/切后台/dealloc `endHostTransformHold` 并保留 0.35s 宽限；日志 `edge transform hold begin/end`。
+- **后台界面上下左右滑卡片位置来回跳，滑卡片下方空白不会**
+  - 空白走宿主 UIPan，卡片走客盾 relay，两条输入都进 `-handleDragState:`；旧 `Began` 只停 deck 显示链接，未取消卡片/标签在途 UIView/CA 动画（进场、垂直回弹、删卡重排），旧动画按旧终点写 presentation、手势写 model 互相拉扯。
+  - 修复：`LCOSBackgroundView` 新增唯一 `CADisplayLink`（`motionLink`/`-motionTick:`），进场、整排吸附、垂直 0.45s ease-out 回弹全部逐帧写 model；拖动起手先 `finishEntryImmediately`、`cancelCardSpring` 并撤掉所有卡/标签/shield 在途动画；relay 每帧只留最后一点（`relayMovePending`）在 `motionTick` 消费，起手按 hash 锁定 placement（`relayPlacement`），不再按点二次命中。
+- **进入后台卡片标签从左上角闪现到卡片上方**
+  - 旧 `animateEntryForTask:` 只动画 task，label 停在手势时的 liveRect，0.40s completion 后 `layoutCards` 才跳位。修复：label 与卡片按同一进场进度位移并淡入；`badgeForTask` 初始 alpha=0 等首次布局后再显示。
+- **日志其他问题：`edgeBarRetractPending` 永不清**
+  - `showBackground` 置 YES 后全仓无清除点（`retract=1` 整份日志不恢复）。修复：后台退场与点卡回应用时清零。
+- **圆角/无容器冷启动**：这 4 份日志全是热启动（无 `cold=1`），日志只能确认圆角正常（`fullscreen corner confirm` 首次 `match=0 rewrite=1` → `fixed=1 current=0.0`，回执 2–3ms，无 timeout）；冷启动由主人真机反馈正常。
 
 ## 2. 改动清单
 
-- `Core/LCOSAppearanceBridge.h/.m`：`LCOSDisplayCornerRadius()` 直接返回系统 `_displayCornerRadius`（本机 62），读不到回退 44，不再减 2pt；更新圆角契约注释。
-- `UI/LCOSLauncherView.m`：`onAppTapped` 去掉 `(cachedUUID.length > 0 || running)` 对视觉准备的拦截，所有未运行点击（含 `cachedUUID=none`）都走 `prepareLaunchCurtainForModel:` + `kickoffLaunchVisuals`；`LCOSHostSetGuestCornerRadius` 预写仍只在 `cornerTarget.length > 0` 时执行，不向所有客进程广播。
-- `Background/LCOSShellController.m`：
-  - 冷启动自然落地 `fullscreen-cold` 改为 `timeout:0.0` 瞬时写 0，不再等待客回执；
-  - `revealAppearanceContentForTask:` 在首帧就绪、揭盖淡出前调用 `confirmFullscreenSceneCornerRadiusForTaskView:reason:@"fullscreen-cold"` 复核 scene settings；
-  - 更新“第一次打开应用没有缩放”旧注释。
-- `Core/LCOSVirtualWindowCoordinator.m`：
-  - 新增 `-registerGuestSceneForController:`，统一由 `settleSceneSettingsForTaskView:` 和 `LCOSSetUpAppPresenter`（`zooming`/`locked` 分支）调用，确保 presenter 重建后的当前 guestScene 在 `pinnedGuestScenes` 中；`guestSceneForController:` 在控制器本身即 AppSceneViewController 时也能直接取 presenter.scene；
-  - `confirmFullscreenSceneCornerRadiusForTaskView:reason:` 的补写优先直接对当前 presenter 的 `FBScene` 调 `updateSettingsWithBlock:`（不响应时才回退 `orig_appSceneUpdateSettings`）；复核时如发现当前 FBScene 未登记会自动补登记并记 `guest scene re-registered during corner confirm`。
-- 更新过期圆角注释（60/42/−2pt → 设备默认 62/回退 44）：`Background/LCOSShellController.m`、`+Edge.m`、`Background/LCOSBackgroundView.h/.m`、`Core/LCOSLaunchCoordinator.h/.m`、`UI/LCOSLaunchCurtain.h/.m`。
-- `RELEASE_VERSION`：`1.0.209` → `1.0.210`；`RELEASE_NOTES.md` 整文件替换为本正文。
-- **文档同步**：`docs/INDEX.md`、`docs/01-architecture.md`、`docs/02-mechanisms.md`、`docs/03-lessons.md`、`docs/05-history.md`。
-- 共 12 个源码文件修改，无文件新增/删除；另有 `RELEASE_VERSION`、`RELEASE_NOTES.md` 与 `docs/` 同步（合计 19 个文件）。
+- `Background/LCOSBackgroundView.h/.m`：唯一显示链接驱动（进场/吸附/回弹）；`entryActive/entryStart*`、`cardSpring*`、`dragOffsetY`、`labelLifted`、`relayPlacement/relayMovePending*`；`-fullscreenSizeForTask:`；`setLiveTaskViews` 归一 `task.bounds`；`-prepareSlideInForPlacement:index:atTime:`；`-finishEntryImmediately`/`-cancelCardSpring`/`-applyPendingRelayMove`；`BG card rect` 判据日志。
+- `Background/LCOSShellController.m`：`finishHideBackground` 改走 `restoreDesktopFromSwitcher` 并清 `edgeBarRetractPending`；`onTaskPresented` 清 `edgeBarRetractPending`；新增 `beginEdgeTransformHold/endEdgeTransformHold`，`resetTransition`/切后台/dealloc 释放。
+- `Background/LCOSShellController+Private.h`：`edgeTransformHeld` 与 hold 方法声明。
+- `Background/LCOSShellController+Edge.m`：`armEdgeTransition` 有任务起手 `beginEdgeTransformHold`；删除旧的 `noteInteractiveTransition` 起手宽限。
+- `Core/LCOSCore+Private.h`、`Core/LCOSCore+Lifecycle.m`：新增 `restoreDesktopFromSwitcher`。
+- `UI/LCOSDesktopMount.m`：`reassert` 按真实任务可见性定层序，日志补 `tasks=%d`。
+- `RELEASE_VERSION`=1.0.211；`RELEASE_NOTES.md` 整文件替换；`docs/` 同步。
 
-### 删除清单
+## 3. 删除清单
 
-- 无方法/文件删除。
-- 删除 `LCOSDisplayCornerRadius()` 中 `radius - 2.0` 的安全余量（`Core/LCOSAppearanceBridge.m`）。
-- 删除 `LCOSLauncherView.m` 中 `(cachedUUID.length > 0 || running)` 对冷启动视觉准备的门槛。
-- 删除冷启动落地 `fullscreen-cold` 的客回执等待（`timeout:0.04` → `timeout:0.0`）。
-- 无只写不读变量、死分支、无调用声明残留。
+- `LCOSBackgroundView.m`：删除 `stopDeckAnimation`/`animateDeckTo:`/`deckTick:`/`deckLink`、`animateCardsInFromLeftExcluding:`、`draggedBaseCenter`、`layoutCards` 的 `entryTask` 特判分支、`restoreOtherCardsForActivation:`（无调用）；`layoutLabelForPlacement:` 不再给 `label.alpha` 叠 0.18s UIView 动画。
+- `LCOSBackgroundView.h/.m`：删除无调用声明/实现 `focusCardScale`、`cardRectForTask:`、`cardScaleForTask:`。
+- 更新 `layoutLabel` 标签淡入与桌面层序过期注释。
 
-### 未改项
+## 4. 判据日志
 
-- 安全区 `{62,0,34,0}`；启动时间轴 0.34s、图标跟飞、冷/热启动动画、揭盖 0.12s 淡出与等首帧门禁。
-- 全屏落定瞬间 0（v1.0.209 契约）；卡片返回应用/edge-cancel/热启动清理路径不变。
-- 宿主任务层 `masksToBounds=NO`；阴影、Dock、启动状态机、导航手势、宿主 LiveContainer 源码不改。
+- `BG card rect=… scale=… taskBounds=… stage=… window=… entry=…`（稳定布局限量 24 条）。
+- `LCOSShell: edge transform hold begin/end t=…`。
+- `LCOS Launcher: presentation resumed reason=switcher`。
+- `LCOS Desktop: mount re-asserted index=… hosting=… tasks=…`。
+- 保留 `BG drag axis=…`、`BG card drag y=… v=… remove=…`、`BG deck settle pos=…`、`BG relay touch …`。
 
-## 3. 判据日志
+## 5. 未改项与真机验收
 
-- **无容器数据首开**：应出现 `LCOS Launch: curtain prepared base=... from=... cover=1`、`curtain up base=... from=0.156 ... total=0.34s fill=50ms`、`card committed`、`animation token installed ... cold=1`、`cover hold base=...`，客首帧后才是 `appearance reveal seam`；不再出现 `appearance start cold=0 ... anchor=0.000` 与 `desktop handoff ... active=0`。
-- **圆角写入**：过渡/卡片 `host set guest corner radius=62.0 ...`（本机设备默认，回退 44）；全屏落定 `host set guest corner radius=0.0 ...`；客回执 `guest corner ack radius=...`。
-- **冷启动复核**：落地只有 `host set guest corner radius=0.0 ...`（`reason=fullscreen-cold` 不在落地同步等回执），揭盖前 `LCOS Window: fullscreen corner confirm reason=fullscreen-cold radius=0.0 match=1 current=0.0 expected=0.0`。
-- **新建任务复核**：不再出现 `match=0 rewrite=1 fixed=0 current=62.0 expected=0.0`；必要补写时 `match=0 rewrite=1 ... verify=+50ms` → `fixed=1`；未登记场景补登记见 `guest scene re-registered during corner confirm`。
-- **首建任务落地**：不再出现 `host corner ack timeout reason=fullscreen-hot radius=0.0 ... timeout=40ms`（无容器首开不再走热启动落地；其他路径保持）。
-- **不回归**：热启动落地第一拍写 0；edge-cancel/卡片返回/露出式兜底写 0 与复核正常；阴影/Dock/启动状态机不改动。
-
-## 4. 真机验收点（`[待真机验证]`）
-
-1. **无容器数据应用首开**：卸载/清空一个应用的容器数据后从 LCOS 桌面首次点击，60fps 录屏应看到完整“图标→启动卡放大→（黑卡/启动图 hold）→客首帧→0.12s 淡出揭盖”，覆盖 Porthole、黄果短剧、百度网盘这类场景；无容器应用仍不得出现二次点击/点击穿透。
-2. **B 方案圆角**：iPhone 17 Pro Max 及其他形态设备上启用高对比壁纸，检查冷启动卡、进入后台、回桌面、edge 跟手、卡片返回放大时四角无细缝/漏光；过渡圆角为设备默认（本机 62、回退 44），全屏落定仍立刻无软件圆角。
-3. **scene settings 复核**：新建任务启动（无容器首开与有容器冷启）与已运行任务热启动都应见到 `fullscreen corner confirm ... radius=0.0 match=1 current=0.0 expected=0.0`；不再出现 `current=62.0`/`fixed=0`。
-4. **首建任务落地等待**：无容器首开、客进程慢启动时不再出现 `host corner ack timeout ... timeout=40ms`；落地到揭盖期间无额外 40ms 主线程停顿。
-5. **不回归**：有容器冷/热启动、启动图标跟飞、返回桌面动画、阴影、Dock、无新 ips；无 `animation-skipped`/`fallback-4s`/`timeout-8s` 误触发。
-
-## 5. 不改项与已知边界
-
-- B 方案把过渡圆角从 60 改回设备默认 62（回退 44），若真机四角出现细缝或漏光，需回退 −2pt 余量；全屏终态 0 不因此改变。
-- 新建任务 `confirm` 若排查发现只是 `fbScene.settings` 快照未刷新而客窗口/scene 实际已为 0，本版补写与补登记仍保留，日志会给出 `current`/`fixed` 实测值，不改变圆角视觉。
-- 无容器数据首开仍受宿主创建任务/客进程启动耗时影响：本版只保证冷启动卡覆盖这段等待，不缩短宿主/客进程启动耗时。
-- 以上真机效果与日志判据均以主人真机复测为准，发布后回填 `docs/05-history.md`。
+- 未改：后台门禁（同/跨进程门禁、客盾、触摸幕、冻结识别器、0.12s 输入拒绝、0.5s 心跳/2s 超时）；卡片视觉规格（440×956 基准、0.681、1 号 80%、26pt 高斯）；点卡回应用/点空白退场/上滑关闭/删卡 0.45s 重排既有动画；启动/圆角/图标跟飞/导航条淡入/原生后台；`fullscreen corner confirm` 首次 mismatch、热启动 main stall。
+- 真机待验：导航条按住 1–2 秒不松卡片不闪回、无 `host transform cancelled`；桌面→后台→点空白→连点图标 5 次全出 `icon tap` 且有 `presentation resumed reason=switcher`；卡片区/空白区上下左右滑动同手感、位置单调、松手只吸附一次；进场标签与卡片同曲线落位；`BG card rect` 无异常小 scale；旧穿透回归场景（卡片区点/滑不触发应用内容、空白正常、退出后台后应用立刻可操作、桌面/应用两个入口都测、上滑关闭不播宿主翻页）；关最后一个任务回桌面、圆角/冷启动不回归。

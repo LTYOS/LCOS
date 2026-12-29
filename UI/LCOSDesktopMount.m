@@ -2,6 +2,7 @@
 #import "LCOSHostingViewLift.h"
 #import "LCOSLogManager.h"
 #import "LCOSCore.h"
+#import "LCOSCore+Private.h"
 
 @implementation LCOSDesktopMount {
     __weak UIView *_mountView;
@@ -81,20 +82,26 @@
         [root addSubview:view];
         moved = YES;
     }
-    // 任务在台上时桌面只是"垫在下面的一张画"：它可以留在窗口里，但绝不能
-    // 因为这里的一次重排跑到最前面。以前找不到任务容器就 bringSubviewToFront，
-    // 桌面一旦在前，应用的所有指点都被它吃掉（应用内点了没反应）。
+    // v1.0.211：按真实任务可见性决定层序。有任务在台上时桌面垫在宿主任务容器下面，
+    // 命中让给任务；无任务在台上（桌面/后台）时桌面必须压过宿主任务容器，否则容器
+    // 会吞掉桌面点击（桌面→后台→点空白回桌面后"操作被屏蔽"）。
+    BOOL anyTaskVisible = [[LCOSCore sharedInstance] anyTaskViewOnScreen];
     BOOL launcherVisible = [LCOSCore sharedInstance].isLauncherVisible;
     if (hosting && hosting.superview == root) {
-        NSUInteger hostingIndex = [root.subviews indexOfObjectIdenticalTo:hosting];
-        NSUInteger viewIndex = [root.subviews indexOfObjectIdenticalTo:view];
-        if (viewIndex == NSNotFound || hostingIndex == NSNotFound || viewIndex > hostingIndex) {
-            [root insertSubview:view belowSubview:hosting];
-            moved = YES;
-        }
-        // 宿主自己的 SwiftUI 子视图会不时冒到最前，任务容器必须保持在桌面之上。
-        if (root.subviews.lastObject != hosting) {
-            [root bringSubviewToFront:hosting];
+        if (anyTaskVisible) {
+            NSUInteger hostingIndex = [root.subviews indexOfObjectIdenticalTo:hosting];
+            NSUInteger viewIndex = [root.subviews indexOfObjectIdenticalTo:view];
+            if (viewIndex == NSNotFound || hostingIndex == NSNotFound || viewIndex > hostingIndex) {
+                [root insertSubview:view belowSubview:hosting];
+                moved = YES;
+            }
+            // 宿主自己的 SwiftUI 子视图会不时冒到最前，任务容器必须保持在桌面之上。
+            if (root.subviews.lastObject != hosting) {
+                [root bringSubviewToFront:hosting];
+                moved = YES;
+            }
+        } else if (launcherVisible && root.subviews.lastObject != view) {
+            [root bringSubviewToFront:view];
             moved = YES;
         }
     } else if (launcherVisible) {
@@ -111,8 +118,9 @@
     _reassertCount += 1;
     if (_reassertCount <= 8) {
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"LCOS Desktop: mount re-asserted index=%lu hosting=%d",
-            (unsigned long)[root.subviews indexOfObjectIdenticalTo:view], hosting != nil]];
+            @"LCOS Desktop: mount re-asserted index=%lu hosting=%d tasks=%d",
+            (unsigned long)[root.subviews indexOfObjectIdenticalTo:view], hosting != nil,
+            anyTaskVisible ? 1 : 0]];
     }
 }
 

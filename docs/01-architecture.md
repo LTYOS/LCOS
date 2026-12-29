@@ -35,7 +35,7 @@
 
 ## 4 源码地图
 
-- `Background/`：`LCOSShellController`（+`Edge`、+`Navigation`、+`Private.h`）负责启动/揭盖/回桌面/后台切换；`LCOSBackgroundView` 负责 4 卡后台页、卡片手势、触摸桥手势与背景渐入。
+- `Background/`：`LCOSShellController`（+`Edge`、+`Navigation`、+`Private.h`）负责启动/揭盖/回桌面/后台切换；`LCOSBackgroundView` 负责 4 卡后台页、卡片手势、触摸桥手势与背景渐入；v1.0.211 起进场/拖动/吸附/垂直回弹由唯一 `CADisplayLink`（`motionLink`）驱动，卡片几何参考尺寸取 `task.superview.bounds`。
 - `Core/LCOSCore`（+`Edge`/`Gesture`/`Lifecycle`/`Transition`/`Window`）：单例、窗口创建、桌面挂载、hitTest/sendEvent 门禁、手势注册、背景门禁心跳与客盾、导航条计算。
 - `Core/LCOSVirtualWindowCoordinator`：任务全屏几何、几何锁、安全区唯一来源、`appearanceZoomActive`/`appearanceLaunchPending`/`switcherActive`/host transform hold、客窗口 presenter hook；v1.0.201 起结构式全屏同时唯一清空宿主任务视图底色（`view.backgroundColor=clearColor`，日志 `bg=%.2f`）[代码事实·v1.0.196/201]。
 - `Core/LCOSTaskRegistry`（+`Private`/`Records`）、`LCOSTaskRecord`、`LCOSAppModel`：运行任务、启动来源、最近使用、任务↔模型挂接。

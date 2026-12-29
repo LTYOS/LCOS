@@ -89,6 +89,9 @@ FOUNDATION_EXPORT void LCOSBootStepFinish(void);
 - (BOOL)mountDesktopInHostWindow;
 - (void)unmountDesktopFromHostWindow;
 - (void)reassertDesktopLayerOrder;
+/// 后台点空白/退场回桌面（v1.0.211）：不因 isLauncherVisible 已为 YES 而早退，
+/// 完整恢复桌面可见状态、圆角/裁剪、层级、交互区域与启动覆盖层预热。
+- (void)restoreDesktopFromSwitcher;
 /// 初始化阶段主动扫描宿主主窗口（swizzle 之前就已 makeKeyAndVisible，收不到）。
 + (nullable UIWindow *)resolveHostMainWindowEarly;
 - (void)finishHidingLauncher;
