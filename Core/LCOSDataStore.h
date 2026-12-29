@@ -15,7 +15,6 @@ FOUNDATION_EXPORT BOOL LCOSReadDesktopVisible(void);
 FOUNDATION_EXPORT void LCOSSaveDesktopVisible(BOOL visible);
 FOUNDATION_EXPORT BOOL LCOSRecordLaunchRequest(NSString *uuid, BOOL fromLCOS);
 FOUNDATION_EXPORT BOOL LCOSConsumeLaunchRequest(NSString *uuid);
-FOUNDATION_EXPORT BOOL LCOSPeekLaunchRequest(NSString *uuid);
 FOUNDATION_EXPORT void LCOSClearLaunchRequest(void);
 FOUNDATION_EXPORT BOOL LCOSRecordHostReturnRequest(void);
 FOUNDATION_EXPORT BOOL LCOSConsumeHostReturnRequest(void);
