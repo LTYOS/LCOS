@@ -133,11 +133,6 @@ BOOL LCOSConsumeLaunchRequest(NSString *uuid) {
     return YES;
 }
 
-BOOL LCOSPeekLaunchRequest(NSString *uuid) {
-    NSDictionary *state = LCOSReadPropertyListDictionary(LCOSSharedStateFile(@"LCOSLaunchRequest.plist"));
-    return [state[@"uuid"] isEqualToString:uuid] && LCOSValidRequest(state, @"Launching");
-}
-
 void LCOSClearLaunchRequest(void) {
     [NSFileManager.defaultManager removeItemAtPath:LCOSSharedStateFile(@"LCOSLaunchRequest.plist") error:nil];
 }
