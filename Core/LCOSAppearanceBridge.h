@@ -45,7 +45,18 @@ FOUNDATION_EXPORT CGFloat LCOSDisplayCornerRadius(void);
 /// 没有时传客进程 pid（客进程用 getpid() 比）。bundleIdentifier 不能用——
 /// LiveContainer 的每个客进程跑的都是同一份宿主可执行文件，它在这 8 个进程里
 /// 是同一个值，传了等于全系统广播，每次出场都要让所有应用重渲染一遍整窗。
-FOUNDATION_EXPORT CFTimeInterval LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable guestIdentifier);
+typedef NS_ENUM(NSInteger, LCOSCornerAnimationCurve) {
+    LCOSCornerAnimationCurveLinear = 0,
+    LCOSCornerAnimationCurveEaseInOut = 1,
+    LCOSCornerAnimationCurveEaseOut = 2,
+};
+
+/// 宿主：把圆角目标写给客进程。duration>0 时客进程用 CABasicAnimation 从当前圆角
+/// 动画到目标（delay 秒后开始），duration<=0 立即落值。delay 只用于把归零排进
+/// 放大/回弹动画的最后一段；任何更晚的请求都会取消旧动画。
+FOUNDATION_EXPORT CFTimeInterval LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable guestIdentifier,
+                                                               CFTimeInterval duration, CFTimeInterval delay,
+                                                               LCOSCornerAnimationCurve curve);
 
 /// 宿主：等客进程确认已把 radius 写到自己的窗口上。stamp 是上面写圆角返回的戳。
 /// 主线程短轮询 ack 文件（每次 2ms，不跑 runloop），最多等 timeout 秒；
