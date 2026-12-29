@@ -402,6 +402,9 @@ static CGFloat LCOSGestureProgressForScale(CGFloat scale, CGFloat cardScale) {
         [self requestGuestCornerRadius:LCOSDisplayCornerRadius() forTask:self.activeTask
                                 reason:@"edge-begin" timeout:0.06];
     }
+    // v1.0.211：整段手势都保护任务 transform。以前只有 0.35 秒宽限，手指按住不动
+    // 超过它，原生回弹看门狗就会把刚缩成卡片的任务掰回全屏；松手/收尾由 resetTransition 释放。
+    if (taskOnStage) [self beginEdgeTransformHold];
     [self prepareTaskStage];
     if (self.hasActiveTask && !self.taskState) {
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: edge begin rejected (no verified task stage)", self.name]];
@@ -430,8 +433,6 @@ static CGFloat LCOSGestureProgressForScale(CGFloat scale, CGFloat cardScale) {
     }
     self.navigationBar.transform = CGAffineTransformIdentity;
     self.navigationBar.alpha = 1;
-    // 接下来这 0.26 秒是我们自己在改任务 transform：让原生回弹看门狗让路。
-    [[LCOSVirtualWindowCoordinator shared] noteInteractiveTransition];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: navigation began", self.name]];
 }
 
