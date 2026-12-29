@@ -1987,7 +1987,7 @@ static void LCOSAppSceneUpdateSettings(id self, SEL _cmd, id block) {
             reason, radius, CACurrentMediaTime()]];
         return;
     }
-    UIViewController *window = scene.parentViewController;
+    UIViewController *window = ((UIViewController *)scene).parentViewController;
     CGRect frame = CGRectZero;
     UIEdgeInsets insets = UIEdgeInsetsZero;
     BOOL locked = window && [self lockedGeometryForController:window frame:&frame insets:&insets];
