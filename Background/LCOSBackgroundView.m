@@ -261,6 +261,12 @@ static const CGFloat kLCOSCompactTravel = 80.0;
 @property (nonatomic, assign) BOOL relayMovePending;
 @property (nonatomic, assign) CGPoint relayPendingPoint;
 @property (nonatomic, assign) CFTimeInterval relayPendingTime;
+/// 最近 0.12s 的 relay 采样点：松手速度按时间窗算，不再拿最后两点除 0.016s 放大。
+@property (nonatomic, strong) NSMutableArray<NSValue *> *relaySamplePoints;
+@property (nonatomic, strong) NSMutableArray<NSNumber *> *relaySampleTimes;
+@property (nonatomic, assign) NSUInteger relayMoveCount;
+/// 本实例已打的卡片几何判据条数（替代 static 计数，避免被早先会话耗尽）。
+@property (nonatomic, assign) NSUInteger cardGeometryLogCount;
 - (UIView *)commonHostForTasks:(NSArray<UIView *> *)tasks;
 - (LCOSCardBadge *)badgeForTask:(UIView *)task;
 - (void)layoutCards;
@@ -306,6 +312,9 @@ static const CGFloat kLCOSCompactTravel = 80.0;
 - (void)cancelCardSpring;
 /// 进程桥 pending 点按帧消费；ended/cancelled 时先同步消费最后一个点再收尾。
 - (void)applyPendingRelayMove;
+/// 记录 relay 采样点并按 80–120ms 时间窗算松手速度（v1.0.212）。
+- (void)recordRelaySampleForPoint:(CGPoint)point time:(CFTimeInterval)time;
+- (CGPoint)relayVelocityToPoint:(CGPoint)point time:(CFTimeInterval)time;
 /// 给一张非焦点卡准备从左侧滑入的进场段（起点由最终卡片位左移得到）。
 - (void)prepareSlideInForPlacement:(LCOSCardPlacement *)placement index:(NSUInteger)index atTime:(CFTimeInterval)now;
 /// 端点橡皮筋：越界位移按 0.45 收窄，松手弹回。
@@ -985,6 +994,49 @@ static uint32_t LCOSBridgeHashString(NSString *text) {
     if (had && !self.presentingTask) [self layoutCards];
 }
 
+// 记录最近 0.2s 的 relay 采样，供松手速度按 80–120ms 时间窗计算（v1.0.212）。
+- (void)recordRelaySampleForPoint:(CGPoint)point time:(CFTimeInterval)time {
+    if (!self.relaySamplePoints) self.relaySamplePoints = [NSMutableArray array];
+    if (!self.relaySampleTimes) self.relaySampleTimes = [NSMutableArray array];
+    CFTimeInterval stamp = time > 0 ? time : CACurrentMediaTime();
+    [self.relaySamplePoints addObject:[NSValue valueWithCGPoint:point]];
+    [self.relaySampleTimes addObject:@(stamp)];
+    while (self.relaySampleTimes.count > 1 &&
+           stamp - self.relaySampleTimes.firstObject.doubleValue > 0.2) {
+        [self.relaySampleTimes removeObjectAtIndex:0];
+        [self.relaySamplePoints removeObjectAtIndex:0];
+    }
+    while (self.relaySampleTimes.count > 16) {
+        [self.relaySampleTimes removeObjectAtIndex:0];
+        [self.relaySamplePoints removeObjectAtIndex:0];
+    }
+}
+
+- (CGPoint)relayVelocityToPoint:(CGPoint)point time:(CFTimeInterval)time {
+    CFTimeInterval stamp = time > 0 ? time : CACurrentMediaTime();
+    CGPoint base = point;
+    CFTimeInterval baseTime = stamp;
+    if (self.relaySamplePoints.count && self.relaySampleTimes.count == self.relaySamplePoints.count) {
+        NSUInteger index = self.relaySamplePoints.count;
+        for (NSInteger i = (NSInteger)self.relaySampleTimes.count - 1; i >= 0; i--) {
+            CFTimeInterval sampleTime = self.relaySampleTimes[(NSUInteger)i].doubleValue;
+            CFTimeInterval age = stamp - sampleTime;
+            if (age <= 0.0) continue;
+            index = (NSUInteger)i;
+            if (age >= 0.08) break;   // 取离现在最近、且已过约 80ms 的采样当基准
+        }
+        if (index < self.relaySamplePoints.count) {
+            base = self.relaySamplePoints[index].CGPointValue;
+            baseTime = self.relaySampleTimes[index].doubleValue;
+        }
+    }
+    CFTimeInterval dt = MAX(0.016, MIN(0.12, stamp - baseTime));
+    CGPoint velocity = CGPointMake((point.x - base.x) / dt, (point.y - base.y) / dt);
+    velocity.x = MAX(-3000.0, MIN(3000.0, velocity.x));
+    velocity.y = MAX(-3000.0, MIN(3000.0, velocity.y));
+    return velocity;
+}
+
 // 进程桥的移动事件按帧只在 motionTick 里消费最后一次点，和宿主 UIPan 一样一帧一算。
 - (void)applyPendingRelayMove {
     if (!self.relayMovePending) return;
@@ -994,14 +1046,11 @@ static uint32_t LCOSBridgeHashString(NSString *text) {
     CGPoint point = self.relayPendingPoint;
     CFTimeInterval time = self.relayPendingTime;
     CGPoint translation = CGPointMake(point.x - self.relayStart.x, point.y - self.relayStart.y);
-    CFTimeInterval elapsed = (time > 0 ? time : now) - self.relayLastTime;
-    elapsed = MAX(0.016, MIN(0.12, elapsed));
-    CGPoint velocity = CGPointMake((point.x - self.relayLast.x) / elapsed,
-                                   (point.y - self.relayLast.y) / elapsed);
-    velocity.x = MAX(-3000.0, MIN(3000.0, velocity.x));
-    velocity.y = MAX(-3000.0, MIN(3000.0, velocity.y));
+    CGPoint velocity = [self relayVelocityToPoint:point time:time];
+    [self recordRelaySampleForPoint:point time:time];
+    self.relayMoveCount += 1;
     self.relayLast = point;
-    self.relayLastTime = (time > 0 ? time : now);
+    self.relayLastTime = time > 0 ? time : now;
     [self handleDragState:UIGestureRecognizerStateChanged translation:translation velocity:velocity location:point];
 }
 
@@ -1028,10 +1077,18 @@ static uint32_t LCOSBridgeHashString(NSString *text) {
     placement.entryStartTime = now;
 }
 
-// 位置、形态、进场、垂直回弹共用一条时间轴：每帧只调一次 layoutCards。
+// v1.0.212：relay 拖动期间显示链接只做事件泵。以前同一帧里先跟手改 deckPos，
+// 紧接着 deck 吸附段又用起手时的 deckTargetPos 把 deckPos 拉回去，卡片左右来回跳；
+// 空白区不走 motionTick 所以没有这个问题。垂直拖卡、松手 spring、吸附都等拖动结束后再跑。
 - (void)motionTick:(CADisplayLink *)link {
     CFTimeInterval now = CACurrentMediaTime();
     if (self.relayMovePending) [self applyPendingRelayMove];
+    if (self.relayActive || self.deckDragging) return;
+    if (self.draggedPlacement && !self.cardSpringActive) {
+        // 垂直拖动中（宿主 pan 路径本来就不跑链接）或上滑关闭的 UIView 动画期间：停表。
+        [self stopMotion];
+        return;
+    }
     BOOL entryRunning = NO;
     for (LCOSCardPlacement *placement in self.placements) {
         if (!placement.entryActive) continue;
@@ -1250,10 +1307,9 @@ static uint32_t LCOSBridgeHashString(NSString *text) {
     }
 }
 
-// 判据日志：中心卡的实际矩形/缩放与参考尺寸。只在稳定布局（非进场/拖动/回弹）记，限 24 条。
+// 判据日志：中心卡的实际矩形/缩放与参考尺寸。稳定布局前 6 条 + 任何异常几何必打，
+// 每实例最多 24 条（v1.0.212：不再用 static 计数，避免被早先会话耗尽）。
 - (void)logCardGeometryIfNeeded {
-    static NSUInteger LCOSCardGeometryLogs = 0;
-    if (LCOSCardGeometryLogs >= 24) return;
     if (self.deckDragging || self.draggedPlacement || self.cardSpringActive) return;
     if (self.focusIndex >= self.placements.count) return;
     LCOSCardPlacement *placement = self.placements[self.focusIndex];
@@ -1261,10 +1317,13 @@ static uint32_t LCOSBridgeHashString(NSString *text) {
     UIView *task = placement.task;
     CGSize full = [self fullscreenSizeForTask:task];
     CGFloat scale = (full.height > 1) ? placement.cardRect.size.height / full.height : 0.0;
-    LCOSCardGeometryLogs += 1;
+    BOOL suspicious = CGRectIsEmpty(placement.cardRect) || !isfinite(scale) || scale < 0.05 || scale > 1.2;
+    if (!suspicious && self.cardGeometryLogCount >= 6) return;
+    if (self.cardGeometryLogCount >= 24) return;
+    self.cardGeometryLogCount += 1;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"BG card rect=%@ scale=%.3f taskBounds=%@ stage=%@ window=%d entry=%d t=%.3f",
-        NSStringFromCGRect(placement.cardRect), scale, NSStringFromCGRect(task.bounds),
+        @"BG card rect=%@ scale=%.3f bad=%d taskBounds=%@ stage=%@ window=%d entry=%d t=%.3f",
+        NSStringFromCGRect(placement.cardRect), scale, suspicious ? 1 : 0, NSStringFromCGRect(task.bounds),
         NSStringFromCGRect(task.superview ? task.superview.bounds : CGRectZero),
         task.window ? 1 : 0, placement.entryActive ? 1 : 0, CACurrentMediaTime()]];
 }
@@ -1308,6 +1367,9 @@ static uint32_t LCOSBridgeHashString(NSString *text) {
     self.relayActive = NO;
     self.relayMovePending = NO;
     self.relayPlacement = nil;
+    self.relayMoveCount = 0;
+    [self.relaySamplePoints removeAllObjects];
+    [self.relaySampleTimes removeAllObjects];
     self.deckDragging = NO;
     self.deckTargetPos = self.deckPos;
     self.entryTask = nil;
@@ -1690,7 +1752,12 @@ static uint32_t LCOSBridgeHashString(NSString *text) {
         return;
     }
     if (self.dragAxisUndecided) {
-        if (fabs(translation.x) < 4.0 && fabs(translation.y) < 4.0) return;
+        // v1.0.212：首帧 4pt 就定轴会被横向抖动误锁成 deck；拖动中要求 10pt 且两轴差 ≥2pt，
+        // 松手/取消时仍允许 4pt 短滑判定。
+        BOOL released = (state == UIGestureRecognizerStateEnded || state == UIGestureRecognizerStateCancelled);
+        CGFloat threshold = released ? 4.0 : 10.0;
+        if (fabs(translation.x) < threshold && fabs(translation.y) < threshold) return;
+        if (!released && fabs(fabs(translation.x) - fabs(translation.y)) < 2.0) return;
         self.dragAxisUndecided = NO;
         self.deckDragging = fabs(translation.x) > fabs(translation.y);
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
@@ -1839,6 +1906,10 @@ static uint32_t LCOSBridgeHashString(NSString *text) {
         self.relayStartTime = time > 0 ? time : now;
         self.relayLastTime = self.relayStartTime;
         self.relayMovePending = NO;
+        self.relayMoveCount = 0;
+        [self.relaySamplePoints removeAllObjects];
+        [self.relaySampleTimes removeAllObjects];
+        [self recordRelaySampleForPoint:point time:self.relayStartTime];
         [self handleDragState:UIGestureRecognizerStateBegan translation:CGPointZero velocity:CGPointZero location:point];
         // Began 里停掉了旧驱动；客进程的移动事件要由显示链接按帧消费。
         [self startMotion];
@@ -1853,15 +1924,18 @@ static uint32_t LCOSBridgeHashString(NSString *text) {
         [self startMotion];
         return;
     }
-    // 结束/取消：先按旧口径算终点速度（相对上次已消费的点），再同步消费最后一个 pending 点。
-    CFTimeInterval elapsed = (time > 0 ? time : now) - self.relayLastTime;
-    elapsed = MAX(0.016, MIN(0.12, elapsed));
-    CGPoint velocity = CGPointMake((point.x - self.relayLast.x) / elapsed,
-                                   (point.y - self.relayLast.y) / elapsed);
-    velocity.x = MAX(-3000.0, MIN(3000.0, velocity.x));
-    velocity.y = MAX(-3000.0, MIN(3000.0, velocity.y));
+    // 结束/取消：先同步消费最后一个 pending 点，再用 80–120ms 采样窗算松手速度。
     CGPoint translation = CGPointMake(point.x - self.relayStart.x, point.y - self.relayStart.y);
     if (self.relayMovePending) [self applyPendingRelayMove];
+    CGPoint velocity = [self relayVelocityToPoint:point time:time];
+    static NSUInteger LCOSRelayPhaseEndLogs = 0;
+    if (LCOSRelayPhaseEndLogs < 80) {
+        LCOSRelayPhaseEndLogs += 1;
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"BG relay end phase=%ld trans=(%.0f,%.0f) vel=(%.0f,%.0f) moves=%lu t=%.3f",
+            (long)phase, translation.x, translation.y, velocity.x, velocity.y,
+            (unsigned long)self.relayMoveCount, CACurrentMediaTime()]];
+    }
     self.relayActive = NO;
     self.relayMovePending = NO;
     self.relayPlacement = nil;
