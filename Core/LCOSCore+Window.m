@@ -6,6 +6,9 @@
 #import <CoreFoundation/CoreFoundation.h>
 #import <fcntl.h>
 #import <stdio.h>
+#import <stdlib.h>
+#import <string.h>
+#import <math.h>
 #import <sys/stat.h>
 #import <unistd.h>
 #import "LCOSDataStore.h"
@@ -354,6 +357,8 @@ static void LCOSGateNotificationCallback(CFNotificationCenterRef center, void *o
 void LCOSBackgroundGateHeartbeatBegin(void) {
     LCOSRemoteGateActive = NO;
     LCOSRemoteGateStamp = 0;
+    // v1.0.212：每轮后台开始先清桥文件和读偏移，防上一轮残行在下一轮被当成幽灵拖动事件。
+    LCOSResetGuestBridge();
     LCOSPostGateNotification(LCOSGateOnNotification);
     if (LCOSGateHeartbeatTimer) return;
     LCOSGateHeartbeatTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *timer) {
@@ -560,6 +565,9 @@ static void LCOSHostApplyRelayedTouch(NSInteger phase, uint32_t hash, CGFloat u,
     [(LCOSBackgroundView *)background relayTouchPhase:phase hash:hash u:u v:v time:time];
 }
 
+// v1.0.212：只消费完整行（以最后一个 \n 为界），半行原样留给下一轮。
+// 旧实现用 fgets 读到半行也照样解析并把读偏移推过半行，残余被当新行 sscanf，
+// 可能解析出任意 phase（含 c 取消）和任意 u/v → 卡片上下左右突然跳。
 static void LCOSHostDrainGuestBridge(void) {
     NSString *path = LCOSGuestTouchBridgePath();
     if (!path.length) return;
@@ -569,26 +577,63 @@ static void LCOSHostDrainGuestBridge(void) {
     unsigned long long size = (unsigned long long)info.st_size;
     if (size < LCOSBridgeReadOffset) LCOSBridgeReadOffset = 0;
     if (size == LCOSBridgeReadOffset) return;
-    if (size > 512 * 1024) LCOSBridgeReadOffset = 0;
+    if (size - LCOSBridgeReadOffset > 512 * 1024) {
+        // 积压过大：整段丢弃，避免从旧事件回放出幽灵拖动。
+        LCOSBridgeReadOffset = size;
+        return;
+    }
     FILE *file = fopen(filePath, "r");
     if (!file) return;
     if (fseeko(file, (off_t)LCOSBridgeReadOffset, SEEK_SET) != 0) { fclose(file); return; }
-    char buffer[256];
-    while (fgets(buffer, sizeof(buffer), file)) {
-        char phase[4] = {0};
-        unsigned int hash = 0;
-        double u = 0.0, v = 0.0, stamp = 0.0;
-        int fields = sscanf(buffer, "%3s %u %lf %lf %lf", phase, &hash, &u, &v, &stamp);
-        if (fields < 4) continue;
-        NSInteger state = 3;
-        if (phase[0] == 'b') state = 0;
-        else if (phase[0] == 'm') state = 1;
-        else if (phase[0] == 'e') state = 2;
-        LCOSHostApplyRelayedTouch(state, (uint32_t)hash, (CGFloat)u, (CGFloat)v,
-                                  fields >= 5 ? (CFTimeInterval)stamp : 0.0);
-    }
-    LCOSBridgeReadOffset = (unsigned long long)ftello(file);
+    size_t want = (size_t)(size - LCOSBridgeReadOffset);
+    char *buffer = malloc(want + 1);
+    if (!buffer) { fclose(file); return; }
+    size_t got = fread(buffer, 1, want, file);
     fclose(file);
+    if (got == 0) { free(buffer); return; }
+    buffer[got] = '\0';
+    NSInteger lastNewline = -1;
+    for (size_t index = got; index > 0; index--) {
+        if (buffer[index - 1] == '\n') { lastNewline = (NSInteger)index; break; }
+    }
+    if (lastNewline <= 0) { free(buffer); return; }   // 只有半行：不推进偏移
+    char *cursor = buffer;
+    char *end = buffer + lastNewline;
+    static NSUInteger LCOSBridgeBadLineLogs = 0;
+    while (cursor < end) {
+        char *newline = memchr(cursor, '\n', (size_t)(end - cursor));
+        if (!newline) break;
+        size_t lineLength = (size_t)(newline - cursor);
+        if (lineLength > 0 && lineLength < 256) {
+            char line[256];
+            memcpy(line, cursor, lineLength);
+            line[lineLength] = '\0';
+            char phase[4] = {0};
+            unsigned int hash = 0;
+            double u = 0.0, v = 0.0, stamp = 0.0;
+            int fields = sscanf(line, "%3s %u %lf %lf %lf", phase, &hash, &u, &v, &stamp);
+            BOOL phaseOK = (phase[0] == 'b' || phase[0] == 'm' || phase[0] == 'e' || phase[0] == 'c');
+            BOOL valuesOK = isfinite(u) && isfinite(v) &&
+                u >= -0.0001 && u <= 1.0001 && v >= -0.0001 && v <= 1.0001;
+            if (fields >= 4 && phaseOK && hash != 0 && valuesOK) {
+                NSInteger state = 3;
+                if (phase[0] == 'b') state = 0;
+                else if (phase[0] == 'm') state = 1;
+                else if (phase[0] == 'e') state = 2;
+                LCOSHostApplyRelayedTouch(state, (uint32_t)hash, (CGFloat)u, (CGFloat)v,
+                                          fields >= 5 && stamp > 0 ? (CFTimeInterval)stamp : 0.0);
+            } else if (LCOSBridgeBadLineLogs < 12) {
+                LCOSBridgeBadLineLogs += 1;
+                [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                    @"BG relay bad line fields=%d phase=%@ len=%lu",
+                    fields, phaseOK ? [NSString stringWithUTF8String:phase] : @"?",
+                    (unsigned long)lineLength]];
+            }
+        }
+        cursor = newline + 1;
+    }
+    LCOSBridgeReadOffset += (unsigned long long)lastNewline;
+    free(buffer);
 }
 
 static void LCOSGuestBridgeCallback(CFNotificationCenterRef center, void *observer,

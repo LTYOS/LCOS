@@ -727,6 +727,9 @@ static NSString *LCOSProbeViewLayerSummary(NSString *name, UIView *view) {
     }];
     [CATransaction commit];
     [CATransaction flush];
+    // v1.0.212：task 已 alpha=1 可见，就地重排一次宿主窗口层序（桌面回到任务容器下面），
+    // 防冷启动期间任何一次 reassert 把模糊桌面提到最上后没人再纠正。
+    [[LCOSCore sharedInstance] refreshInteractionState];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"%@: appearance reveal seam card=%@ cover=%@ task=frame=%@ bounds=%@ alpha=%.2f interaction=%d t=%.3f",
         self.name, curtain.opaqueBase ? @"opaque" : @"live", cover ? @"present" : @"absent",
@@ -1008,6 +1011,7 @@ static NSString *LCOSProbeViewLayerSummary(NSString *name, UIView *view) {
         [self stopAppearanceFinishProbe];
         [LCOSVirtualWindowCoordinator shared].appearanceZoomActive = NO;
         [self resetAppearanceState];
+        [[LCOSCore sharedInstance] refreshInteractionState];
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
             @"%@: appearance finish reason=animation-complete cold=0 natural=1 card=0 task=%@ alpha=%.2f interaction=%d t=%.3f",
             self.name, task ? NSStringFromClass(task.class) : @"nil",
@@ -1051,6 +1055,7 @@ static NSString *LCOSProbeViewLayerSummary(NSString *name, UIView *view) {
     [self removeAppearanceCurtain];
     [self stopAppearanceFinishProbe];
     [LCOSVirtualWindowCoordinator shared].appearanceZoomActive = NO;
+    [[LCOSCore sharedInstance] refreshInteractionState];
     // v1.0.209：露出式兜底立即写 0 圆角并复核 scene settings（含 animation-skipped）。
     [self requestGuestCornerRadius:0.0 forTask:task
                            reason:[NSString stringWithFormat:@"expose-%@", reason ?: @"unspecified"]
