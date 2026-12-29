@@ -149,16 +149,14 @@
 /// 日志前缀：LCOSShell / NativeShell。
 - (NSString *)name;
 - (LCOSTaskRegistry *)tasks;
-/// v1.0.204：把圆角写到任务对应的客进程窗口，并在 timeout>0 时等客进程回执
-/// （有上限，超时/无线索时记录后返回 NO，调用方继续，不能卡住手势）。
+/// 把圆角写到任务对应的客进程窗口，timeout>0 时等客进程回执（有上限，超时/无线索时
+/// 记录后返回 NO，调用方继续，不能卡住手势）；radius<=0.5 且 timeout>0 时，
+/// 回执后还会复核并补写客 scene settings。duration>0 表示客进程从当前圆角动画到目标，
+/// delay 秒后开始；最终落定必须再发一次 duration=0、timeout=0.04 的归零请求完成回执确认。
 - (BOOL)requestGuestCornerRadius:(CGFloat)radius forTask:(UIView *)task
-                          reason:(NSString *)reason timeout:(CFTimeInterval)timeout;
-/// v1.0.205：全屏落地后的圆角归零统一延迟 0.5 秒；新请求/显式出口会取消上一份 pending。
-- (void)scheduleGuestCornerRadiusZeroForTask:(UIView *)task
-                                     reason:(NSString *)reason delay:(CFTimeInterval)delay;
-- (void)cancelScheduledGuestCornerZero;
-@property (nonatomic, assign) NSUInteger cornerZeroGeneration;
-@property (nonatomic, weak) UIView *cornerZeroTask;
+                          reason:(NSString *)reason timeout:(CFTimeInterval)timeout
+                        duration:(CFTimeInterval)duration delay:(CFTimeInterval)delay
+                           curve:(LCOSCornerAnimationCurve)curve;
 /// 边缘手势与转场（实现在 +Edge）。热区几何不在这里，永远留在 overlay 原位。
 - (void)handleEdge:(UIPanGestureRecognizer *)gesture;
 - (void)armEdgeTransition;
