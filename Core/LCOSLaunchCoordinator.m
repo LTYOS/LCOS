@@ -30,6 +30,11 @@
 + (void)prewarmLaunchImagesForLauncher:(LCOSLauncherView *)launcher;
 + (void)prewarmLaunchImages:(NSArray<LCOSAppModel *> *)apps index:(NSUInteger)index generation:(NSUInteger)generation;
 + (void)cancelKickoffSceneRetry;
++ (void)restoreDesktopForFailedLaunch;
++ (BOOL)showLaunchFailure:(NSString *)message reason:(NSString *)reason;
++ (void)resolvePendingVirtualLaunchForRunningApp:(LCOSAppModel *)app
+                                      bundleName:(NSString *)bundleName
+                                     runningUUID:(NSString *)runningUUID;
 + (BOOL)startLaunchIconFollowForModel:(LCOSAppModel *)model
                           animatePage:(BOOL)animatePage
                                reason:(NSString *)reason;
@@ -46,6 +51,7 @@ static id LCOSKickoffSceneObserver = nil;
 static LCOSAppModel *LCOSPendingVirtualApp = nil;
 static NSString *LCOSPendingVirtualUUID = nil;
 static NSUInteger LCOSPendingVirtualGeneration = 0;
+static NSMutableArray<NSString *> *LCOSHostLaunchCallbackHistory = nil;
 // 1 = the host previously wanted windowed launches, 0 = already maximized,
 // -1 = no preset is active. Restored as soon as the host has built its window.
 static NSInteger LCOSPreviousMaximizePreference = -1;
@@ -65,6 +71,28 @@ static CFTimeInterval LCOSLaunchRequestTime = 0;
     return LCOSPendingVirtualApp;
 }
 
++ (void)noteResolvedVirtualLaunchUUID:(NSString *)uuid {
+    if (![uuid isKindOfClass:NSString.class] || !uuid.length) return;
+    if (!LCOSPendingVirtualApp) return;
+    LCOSPendingVirtualUUID = [uuid copy];
+    [LCOSPendingVirtualApp noteResolvedContainerFolderName:uuid];
+}
+
++ (void)recordHostLaunchCallbackWithName:(NSString *)name uuid:(NSString *)uuid {
+    if (!LCOSHostLaunchCallbackHistory) LCOSHostLaunchCallbackHistory = [NSMutableArray array];
+    NSString *entry = [NSString stringWithFormat:@"name=%@ uuid=%@ t=%.3f",
+        name ?: @"none", uuid ?: @"none", CACurrentMediaTime()];
+    [LCOSHostLaunchCallbackHistory addObject:entry];
+    while (LCOSHostLaunchCallbackHistory.count > 8) {
+        [LCOSHostLaunchCallbackHistory removeObjectAtIndex:0];
+    }
+}
+
++ (NSString *)hostLaunchCallbackHistory {
+    if (!LCOSHostLaunchCallbackHistory.count) return @"none";
+    return [LCOSHostLaunchCallbackHistory componentsJoinedByString:@" | "];
+}
+
 + (NSUserDefaults *)hostAppDefaults {
     SEL defaultsSelector = NSSelectorFromString(@"lcUserDefaults");
     if (![NSUserDefaults respondsToSelector:defaultsSelector]) return [NSUserDefaults standardUserDefaults];
@@ -81,13 +109,15 @@ static CFTimeInterval LCOSLaunchRequestTime = 0;
     LCOSPreviousMaximizePreference = [defaults boolForKey:@"LCLaunchMultitaskMaximized"] ? 1 : 0;
     [defaults setBool:YES forKey:@"LCLaunchMultitaskMaximized"];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launch: host window preset fullscreen previous=%ld", (long)LCOSPreviousMaximizePreference]];
+        @"LCOS Launch: host window preset fullscreen previous=%ld t=%.3f",
+        (long)LCOSPreviousMaximizePreference, CACurrentMediaTime()]];
 }
 
 + (void)restoreHostMaximizePreference {
     if (LCOSPreviousMaximizePreference < 0) return;
     [[self hostAppDefaults] setBool:LCOSPreviousMaximizePreference == 1 forKey:@"LCLaunchMultitaskMaximized"];
-    [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: host window preference restored"];
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Launch: host window preference restored t=%.3f", CACurrentMediaTime()]];
     LCOSPreviousMaximizePreference = -1;
 }
 
@@ -97,13 +127,16 @@ static CFTimeInterval LCOSLaunchRequestTime = 0;
 // this step only records that chrome is suppressed for this launch.
 + (void)suppressHostChromeForLaunch {
     [[LCOSVirtualWindowCoordinator shared] setHostChromeSuppressed:YES controller:nil];
-    [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: host chrome suppressed for fullscreen creation"];
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Launch: host chrome suppressed for fullscreen creation t=%.3f",
+        CACurrentMediaTime()]];
 }
 
 + (void)restoreHostChromeAfterFailedLaunch {
     if ([[LCOSTaskRegistry shared] hasRunningTasksFromLCOS:YES]) return;
     [[LCOSVirtualWindowCoordinator shared] setHostChromeSuppressed:NO controller:nil];
-    [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: host Dock restored after failed launch"];
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Launch: host Dock restored after failed launch t=%.3f", CACurrentMediaTime()]];
 }
 
 + (void)clearPendingVirtualApp:(LCOSAppModel *)app {
@@ -113,49 +146,132 @@ static CFTimeInterval LCOSLaunchRequestTime = 0;
     LCOSPendingVirtualGeneration++;
 }
 
-+ (void)showLaunchFailure:(NSString *)message {
++ (void)restoreDesktopForFailedLaunch {
     // 点击那一刻就把桌面页压到 0.93、整页失焦；启动失败要还原，否则用户看到的
     // 是一张缩着且模糊的桌面。点击那一刻建好的占位卡也一起撤掉（它是 alpha=0 的，
     // 留着只会等 1.6 秒超时）。
     [self cancelLaunchCurtain];
     [[LCOSCore sharedInstance] setDesktopPageScale:1.0 animated:YES duration:0.20];
     [[LCOSCore sharedInstance] setDesktopBackdropBlurProgress:0 animated:YES duration:0.20];
+}
+
++ (BOOL)showLaunchFailure:(NSString *)message reason:(NSString *)reason {
+    [self restoreDesktopForFailedLaunch];
     UIViewController *presenter = LCOSCore.sharedInstance.overlayWindow.rootViewController;
-    if (!presenter || presenter.presentedViewController) return;
+    if (!presenter || presenter.presentedViewController) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Launch: failure alert skipped reason=%@ presenter=%d presentedVC=%d t=%.3f",
+            reason, presenter != nil, presenter.presentedViewController != nil, CACurrentMediaTime()]];
+        return NO;
+    }
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"无法打开应用" message:message preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleCancel handler:nil]];
     [presenter presentViewController:alert animated:YES completion:nil];
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Launch: failure alert presented=1 reason=%@ t=%.3f", reason, CACurrentMediaTime()]];
+    return YES;
+}
+
++ (void)resolvePendingVirtualLaunchForRunningApp:(LCOSAppModel *)app
+                                      bundleName:(NSString *)bundleName
+                                     runningUUID:(NSString *)runningUUID {
+    LCOSAppModel *pending = LCOSPendingVirtualApp;
+    if (!pending) return;
+    if (!LCOSBundleNamesEqual(pending.bundlePath.lastPathComponent, bundleName)) return;
+    NSString *pendingUUID = LCOSPendingVirtualUUID;
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Launch: pending launch matched running task bundle=%@ UUID=%@ cachedUUID=%@ t=%.3f",
+        bundleName ?: @"none", runningUUID ?: @"none", pending.containerFolderName ?: @"none", CACurrentMediaTime()]];
+    [self noteResolvedVirtualLaunchUUID:runningUUID];
+    [[LCOSTaskRegistry shared] cancelVirtualLaunchForUUID:pendingUUID];
+    LCOSClearLaunchRequest();
+    [self clearPendingVirtualApp:pending];
+    if (pending != app) [pending finishLaunch];
 }
 
 + (void)armVirtualLaunchTimeout:(LCOSAppModel *)app {
     NSUInteger generation = LCOSPendingVirtualGeneration;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (generation != LCOSPendingVirtualGeneration || LCOSPendingVirtualApp != app) return;
-        [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: no verified virtual task after 15 seconds; desktop retained"];
+        NSString *bundleName = LCOSNormalizedBundleName(app.bundlePath.lastPathComponent);
+        NSString *cachedUUID = app.containerFolderName;
+        [app refreshContainerFolderNameFromHostInfo];
+        NSString *refreshedUUID = app.containerFolderName;
+        LCOSTaskRegistry *registry = [LCOSTaskRegistry shared];
+        BOOL uuidHit = refreshedUUID.length > 0 && [registry hasRunningTaskWithUUID:refreshedUUID];
+        NSString *bundleRunningUUID = bundleName.length ? [registry runningTaskUUIDForBundleName:bundleName] : nil;
+        BOOL bundleHit = bundleRunningUUID.length > 0;
+        NSString *runningUUID = uuidHit ? refreshedUUID : bundleRunningUUID;
+        BOOL pending = bundleName.length > 0 && [registry hasPendingVirtualLaunchForBundleName:bundleName];
+        NSString *callbacks = [self hostLaunchCallbackHistory];
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Launch: timeout check bundle=%@ cachedUUID=%@ refreshedUUID=%@ uuidHit=%d bundleHit=%d runningUUID=%@ pending=%d callbacks=%@ t=%.3f",
+            bundleName ?: @"none", cachedUUID ?: @"none", refreshedUUID ?: @"none", uuidHit, bundleHit,
+            runningUUID ?: @"none", pending, callbacks, CACurrentMediaTime()]];
+        if (runningUUID.length) {
+            [self resolvePendingVirtualLaunchForRunningApp:app bundleName:bundleName runningUUID:runningUUID];
+            [self restoreHostMaximizePreference];
+            BOOL activated = [[LCOSTaskRegistry shared] activateTaskWithUUID:runningUUID fromLCOS:YES];
+            if (activated) {
+                [app finishLaunch];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    BOOL dismissed = [LCOSCore.sharedInstance hideLauncherForLaunchHandoff];
+                    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                        @"LCOS Launch: timeout recovered existing task UUID=%@ foreground=1 alert=suppressed dismissed=%d t=%.3f",
+                        runningUUID, dismissed, CACurrentMediaTime()]];
+                });
+            } else {
+                [app finishLaunch];
+                [self restoreHostChromeAfterFailedLaunch];
+                [self restoreDesktopForFailedLaunch];
+                [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                    @"LCOS Launch: timeout recovered existing task UUID=%@ foreground=0 alert=suppressed t=%.3f",
+                    runningUUID, CACurrentMediaTime()]];
+            }
+            return;
+        }
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Launch: no verified virtual task after 15 seconds; desktop retained bundle=%@ cachedUUID=%@ refreshedUUID=%@ uuidHit=%d bundleHit=%d pending=%d callbacks=%@ t=%.3f",
+            bundleName ?: @"none", cachedUUID ?: @"none", refreshedUUID ?: @"none", uuidHit, bundleHit,
+            pending, callbacks, CACurrentMediaTime()]];
         LCOSClearLaunchRequest();
-        [[LCOSTaskRegistry shared] cancelVirtualLaunchForUUID:LCOSPendingVirtualUUID];
+        [registry cancelVirtualLaunchForUUID:LCOSPendingVirtualUUID];
         [self clearPendingVirtualApp:app];
         [self restoreHostMaximizePreference];
         [self restoreHostChromeAfterFailedLaunch];
         [app finishLaunch];
-        [self showLaunchFailure:@"LiveContainer 尚未确认应用已启动，请稍后重试；若问题持续，请导出日志。"];
+        [self showLaunchFailure:@"LiveContainer 尚未确认应用已启动，请稍后重试；若问题持续，请导出日志。" reason:@"timeout-no-callback"];
     });
 }
 
 + (void)cancelPendingVirtualLaunch {
     LCOSAppModel *app = LCOSPendingVirtualApp;
     if (!app) return;
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"LCOS Launch: host initialization failed, cancel pending bundle=%@ cachedUUID=%@ t=%.3f",
+        app.bundlePath.lastPathComponent ?: @"none", app.containerFolderName ?: @"none", CACurrentMediaTime()]];
     [self clearPendingVirtualApp:app];
     [self restoreHostMaximizePreference];
     [self restoreHostChromeAfterFailedLaunch];
     [app finishLaunch];
-    [self showLaunchFailure:@"LiveContainer 未能初始化该应用，请检查宿主状态或稍后重试。"];
+    [self showLaunchFailure:@"LiveContainer 未能初始化该应用，请检查宿主状态或稍后重试。" reason:@"host-init-failed"];
 }
 
 + (void)completeLaunchIfTaskReady:(UIView *)task {
     LCOSAppModel *app = LCOSPendingVirtualApp;
-    if (!app || ![[LCOSTaskRegistry shared] completeVirtualLaunchForTask:task]) return;
-    if (LCOSPendingVirtualUUID.length && ![app.containerFolderName isEqualToString:LCOSPendingVirtualUUID]) return;
+    if (!app) return;
+    // 只认这次启动挂到任务上的模型；不再比较点击时的缓存 UUID（首次创建容器时
+    // 宿主回调给出的真实 UUID 可能和缓存不同，不能因此挡住完成）。
+    LCOSAppModel *taskModel = [[LCOSTaskRegistry shared] appModelForTask:task];
+    if (taskModel != app) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Launch: completion skipped (not pending task) bundle=%@ taskBundle=%@ pendingUUID=%@ t=%.3f",
+            app.bundlePath.lastPathComponent ?: @"none",
+            taskModel.bundlePath.lastPathComponent ?: @"none",
+            LCOSPendingVirtualUUID ?: @"none", CACurrentMediaTime()]];
+        return;
+    }
+    if (![[LCOSTaskRegistry shared] completeVirtualLaunchForTask:task]) return;
     [self clearPendingVirtualApp:app];
     [app finishLaunch];
     // 结构式层级：桌面挂载在宿主窗口、任务层之下，任务窗口自己盖住它。
@@ -165,13 +281,16 @@ static CFTimeInterval LCOSLaunchRequestTime = 0;
     dispatch_async(dispatch_get_main_queue(), ^{
         BOOL dismissed = [LCOSCore.sharedInstance hideLauncherForLaunchHandoff];
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"LCOS Launch: desktop handoff complete (structural, dismissed=%d)", dismissed]];
+            @"LCOS Launch: desktop handoff complete (structural, dismissed=%d) t=%.3f",
+            dismissed, CACurrentMediaTime()]];
     });
 }
 
 + (void)launchApp:(LCOSAppModel *)app {
     LCOSLaunchRequestTime = CACurrentMediaTime();
+    [app refreshContainerFolderNameFromHostInfo];
     if (![app prepareLaunch]) return;
+    NSString *bundleName = LCOSNormalizedBundleName(app.bundlePath.lastPathComponent);
     NSString *uuid = app.containerFolderName;
     BOOL fromLCOS = app.launchFromLCOSDesktop;
     BOOL multitask = [self shouldUseMultitask:app];
@@ -182,27 +301,46 @@ static CFTimeInterval LCOSLaunchRequestTime = 0;
         id sharedDefaults = ((id (*)(id, SEL))objc_msgSend)(NSUserDefaults.class, sharedDefaultsSelector);
         if ([sharedDefaults isKindOfClass:NSUserDefaults.class]) windowMode = [sharedDefaults integerForKey:@"LCMultitaskMode"];
     }
+    LCOSTaskRegistry *registry = [LCOSTaskRegistry shared];
+    BOOL uuidHit = uuid.length > 0 && [registry hasRunningTaskWithUUID:uuid];
+    NSString *bundleRunningUUID = bundleName.length ? [registry runningTaskUUIDForBundleName:bundleName] : nil;
+    BOOL bundleHit = bundleRunningUUID.length > 0;
+    NSString *runningUUID = uuidHit ? uuid : bundleRunningUUID;
+    BOOL pendingSameBundle = virtualLaunch && bundleName.length > 0 &&
+        [registry hasPendingVirtualLaunchForBundleName:bundleName];
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launch: request mode multitask=%d windowMode=%ld UUID=%@; host remains launch owner",
-        multitask, (long)windowMode, uuid.length ? uuid : @"host-will-create"]];
-    if (uuid.length > 0 && [[LCOSTaskRegistry shared] hasRunningTaskWithUUID:uuid] && virtualLaunch) {
+        @"LCOS Launch: request mode multitask=%d windowMode=%ld bundle=%@ cachedUUID=%@ runningUUID=%@ uuidHit=%d bundleHit=%d pendingSameBundle=%d fromLCOS=%d t=%.3f; host remains launch owner",
+        multitask, (long)windowMode, bundleName ?: @"none", uuid ?: @"none",
+        runningUUID ?: @"none", uuidHit, bundleHit, pendingSameBundle, fromLCOS, CACurrentMediaTime()]];
+    if (virtualLaunch && runningUUID.length) {
+        [self resolvePendingVirtualLaunchForRunningApp:app bundleName:bundleName runningUUID:runningUUID];
+        if (![runningUUID isEqualToString:app.containerFolderName]) {
+            [app noteResolvedContainerFolderName:runningUUID];
+        }
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Launch: existing task hit bundle=%@ UUID=%@ match=%@ t=%.3f",
+            bundleName ?: @"none", runningUUID, uuidHit ? @"uuid" : @"bundle", CACurrentMediaTime()]];
         // An already running task still needs the host's chrome state settled
         // before the desktop uncovers it, otherwise its old window bar shows for
         // the 0.3s the host spends collapsing the Dock.
         [[LCOSVirtualWindowCoordinator shared] prepareHostForFullscreenCreationWithCompletion:^(BOOL hidden) {
             if (!hidden) {
-                [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: host Dock still visible for existing task; window bar may appear"];
+                [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                    @"LCOS Launch: host Dock still visible for existing task; window bar may appear t=%.3f",
+                    CACurrentMediaTime()]];
             }
-            if ([[LCOSTaskRegistry shared] activateTaskWithUUID:uuid fromLCOS:fromLCOS]) {
+            if ([[LCOSTaskRegistry shared] activateTaskWithUUID:runningUUID fromLCOS:fromLCOS]) {
                 [app finishLaunch];
                 dispatch_async(dispatch_get_main_queue(), ^{
                     BOOL dismissed = [LCOSCore.sharedInstance hideLauncherForLaunchHandoff];
                     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                        @"LCOS Launch: existing task handoff (structural, dismissed=%d)", dismissed]];
+                        @"LCOS Launch: existing task handoff (structural, dismissed=%d) t=%.3f", dismissed, CACurrentMediaTime()]];
                 });
                 return;
             }
-            [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: existing task foreground unavailable, retaining real task and desktop"];
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"LCOS Launch: existing task foreground unavailable, retaining real task and desktop t=%.3f",
+                CACurrentMediaTime()]];
             // prepareHostForFullscreenCreation 已经收起并强制隐藏了宿主 Dock；
             // 激活没走到协调器，必须在这里恢复，否则 Dock 会被留在隐藏态。
             [self restoreHostChromeAfterFailedLaunch];
@@ -210,18 +348,45 @@ static CFTimeInterval LCOSLaunchRequestTime = 0;
         }];
         return;
     }
+    if (virtualLaunch && pendingSameBundle) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Launch: duplicate tap merged into pending launch bundle=%@ cachedUUID=%@ t=%.3f",
+            bundleName ?: @"none", uuid ?: @"none", CACurrentMediaTime()]];
+        [app finishLaunch];
+        return;
+    }
 
     NSURLComponents *components = [NSURLComponents componentsWithURL:app.launchURL resolvingAgainstBaseURL:NO];
     components.scheme = [self hostURLScheme];
     NSURL *url = components.URL;
-    BOOL stateReady = !virtualLaunch || (LCOSRecordLaunchRequest(uuid, YES) &&
-        [[LCOSTaskRegistry shared] beginVirtualLaunchForBundleName:app.bundlePath.lastPathComponent uuid:uuid]);
-    if (!url || !stateReady) {
-        [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: invalid URL or launch-state write failed"];
+    if (!url) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Launch: invalid launch URL bundle=%@ cachedUUID=%@ t=%.3f",
+            bundleName ?: @"none", uuid ?: @"none", CACurrentMediaTime()]];
+        [app finishLaunch];
+        return;
+    }
+    BOOL requestReady = YES;
+    if (virtualLaunch) {
+        if (uuid.length) {
+            requestReady = LCOSRecordLaunchRequest(uuid, YES);
+        } else {
+            // 首次安装还没有容器 UUID：不能把占位值写进请求文件，清掉旧文件后由宿主回调按 bundle 认领。
+            LCOSClearLaunchRequest();
+        }
+    }
+    BOOL stateReady = !virtualLaunch ||
+        (requestReady && [registry beginVirtualLaunchForBundleName:bundleName uuid:uuid]);
+    if (!stateReady) {
+        if (virtualLaunch) LCOSClearLaunchRequest();
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Launch: launch-state write failed bundle=%@ cachedUUID=%@ requestReady=%d t=%.3f",
+            bundleName ?: @"none", uuid ?: @"none", requestReady, CACurrentMediaTime()]];
         [app finishLaunch];
         return;
     }
     if (virtualLaunch) {
+        [LCOSHostLaunchCallbackHistory removeAllObjects];
         LCOSPendingVirtualApp = app;
         LCOSPendingVirtualUUID = uuid;
         LCOSPendingVirtualGeneration++;
@@ -233,8 +398,9 @@ static CFTimeInterval LCOSLaunchRequestTime = 0;
         BOOL stampCleared = stampPath.length
             && [[NSFileManager defaultManager] removeItemAtPath:stampPath error:&stampError];
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"LCOS Launch: appearance stamp reset=%d exists=%d err=%ld",
-            stampCleared ? 1 : 0, stampExisted ? 1 : 0, (long)stampError.code]];
+            @"LCOS Launch: appearance stamp reset=%d exists=%d err=%ld t=%.3f",
+            stampCleared ? 1 : 0, stampExisted ? 1 : 0, (long)stampError.code,
+            CACurrentMediaTime()]];
         [self preserveHostMaximizePreference];
         [self armVirtualLaunchTimeout:app];
         // The host's own rule is hideWindowBar = isCollapsed && isMaximized,
@@ -242,7 +408,9 @@ static CFTimeInterval LCOSLaunchRequestTime = 0;
         // published state before dispatching, then let the host hide its bar.
         [[LCOSVirtualWindowCoordinator shared] prepareHostForFullscreenCreationWithCompletion:^(BOOL hidden) {
             if (!hidden) {
-                [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: host Dock still visible at dispatch; window bar may appear"];
+                [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                    @"LCOS Launch: host Dock still visible at dispatch; window bar may appear t=%.3f",
+                    CACurrentMediaTime()]];
             }
             [self suppressHostChromeForLaunch];
             [self dispatchLaunchURL:url app:app fromLCOS:fromLCOS multitask:multitask virtualLaunch:YES];
@@ -256,8 +424,9 @@ static CFTimeInterval LCOSLaunchRequestTime = 0;
                 multitask:(BOOL)multitask virtualLaunch:(BOOL)virtualLaunch {
     NSString *uuid = app.containerFolderName;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Launch: deep link dispatch %@ UUID=%@ desktop=%d tap=%.0fms", app.displayName,
-        uuid ?: @"host-will-create", fromLCOS, [self millisecondsSinceLaunchRequest]]];
+        @"LCOS Launch: deep link dispatch %@ UUID=%@ desktop=%d tap=%.0fms t=%.3f", app.displayName,
+        uuid ?: @"host-will-create", fromLCOS, [self millisecondsSinceLaunchRequest],
+        CACurrentMediaTime()]];
     [self logLaunchWindowStateWithReason:@"before dispatch"];
     if (virtualLaunch) {
         [LCOSCore beginLaunchDispatch];
@@ -270,7 +439,8 @@ static CFTimeInterval LCOSLaunchRequestTime = 0;
             [self clearPendingVirtualApp:app];
             [self restoreHostMaximizePreference];
             [self restoreHostChromeAfterFailedLaunch];
-            [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: host key restore failed, dispatch aborted"];
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"LCOS Launch: host key restore failed, dispatch aborted t=%.3f", CACurrentMediaTime()]];
             [app finishLaunch];
             return;
         }
@@ -282,11 +452,14 @@ static CFTimeInterval LCOSLaunchRequestTime = 0;
     // the registry reports a real initialized, presented and running task.
     [UIApplication.sharedApplication openURL:url options:@{} completionHandler:^(BOOL success) {
         [LCOSCore endLaunchDispatch];
-        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"LCOS Launch: deep link accepted=%d", success]];
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Launch: deep link accepted=%d t=%.3f", success, CACurrentMediaTime()]];
         if (success) {
             if (fromLCOS && !multitask) {
                 LCOSMarkStandardGuestSession();
-                [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: host selected standard mode; session persisted"];
+                [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                    @"LCOS Launch: host selected standard mode; session persisted t=%.3f",
+                    CACurrentMediaTime()]];
             }
             if (!virtualLaunch) [app finishLaunch];
             return;
@@ -298,7 +471,9 @@ static CFTimeInterval LCOSLaunchRequestTime = 0;
             [self restoreHostMaximizePreference];
             [self restoreHostChromeAfterFailedLaunch];
         }
-        [[LCOSLogManager sharedManager] forceLog:@"LCOS Launch: host rejected deep link; no private launch fallback"];
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"LCOS Launch: host rejected deep link; no private launch fallback t=%.3f",
+            CACurrentMediaTime()]];
         [app finishLaunch];
     }];
 }
@@ -1223,6 +1398,12 @@ static CAAnimationGroup *LCOSLaunchAnimationGroup(CGPoint fromCenter, CGFloat fr
         @"LCOS Launch: desktop handoff scale=%.2f blur=1 duration=%.2fs delay=%.0fms active=%d t=%.3f",
         LCOSDesktopPageScale, LCOSLaunchTimelineTotalDuration, delay * 1000.0,
         timeline.active ? 1 : 0, now]];
+}
+
++ (CFTimeInterval)hotLaunchAnimationRemainingDuration {
+    LCOSLaunchTimelineState *timeline = [LCOSLaunchTimelineState sharedState];
+    if (!timeline.active || timeline.cold || timeline.beginTime <= 0 || timeline.duration <= 0) return 0;
+    return MAX(0.0, timeline.beginTime + timeline.duration - CACurrentMediaTime());
 }
 
 + (BOOL)startHotLaunchAnimationForTask:(UIView *)task
