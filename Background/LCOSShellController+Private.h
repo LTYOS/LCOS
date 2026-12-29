@@ -33,6 +33,11 @@
 @property (nonatomic, assign) BOOL transitionActive;
 /// 本次触摸是否还在手指下（Began..Ended）。转场自愈要用它区分"正在滑"和"卡住"。
 @property (nonatomic, assign) BOOL edgeGestureActive;
+/// 边缘手势期间对宿主任务 transform 的整段保护（v1.0.211）：手指按住不动也不会被
+/// "原生回弹"看门狗掰回全屏；起手时 begin、resetTransition/退场时 end。
+@property (nonatomic, assign) BOOL edgeTransformHeld;
+- (void)beginEdgeTransformHold;
+- (void)endEdgeTransformHold;
 /// 桌面无后台任务时按下边缘：整次手势都不响应。
 @property (nonatomic, assign) BOOL edgeRejected;
 /// 桌面没有后台任务时的边缘滑动：只缩放桌面页、不打开后台、不出模糊。
