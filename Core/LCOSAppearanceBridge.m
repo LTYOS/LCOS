@@ -1,6 +1,7 @@
 #import "LCOSAppearanceBridge.h"
 #import "LCOSDataStore.h"
 #import "LCOSLogManager.h"
+#import "LCOSVirtualWindowCoordinator.h"
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
@@ -229,22 +230,47 @@ CGFloat LCOSDisplayCornerRadius(void) {
     return radius;
 }
 
-CFTimeInterval LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable guestIdentifier) {
+static NSString *LCOSCornerCurveName(LCOSCornerAnimationCurve curve) {
+    if (curve == LCOSCornerAnimationCurveEaseInOut) return @"easeInOut";
+    if (curve == LCOSCornerAnimationCurveEaseOut) return @"easeOut";
+    return @"linear";
+}
+
+static LCOSCornerAnimationCurve LCOSCornerCurveFromName(NSString *name) {
+    if ([name isEqualToString:@"easeInOut"]) return LCOSCornerAnimationCurveEaseInOut;
+    if ([name isEqualToString:@"easeOut"]) return LCOSCornerAnimationCurveEaseOut;
+    return LCOSCornerAnimationCurveLinear;
+}
+
+static CAMediaTimingFunctionName LCOSCornerTimingFunctionName(LCOSCornerAnimationCurve curve) {
+    if (curve == LCOSCornerAnimationCurveEaseInOut) return kCAMediaTimingFunctionEaseInOut;
+    if (curve == LCOSCornerAnimationCurveEaseOut) return kCAMediaTimingFunctionEaseOut;
+    return kCAMediaTimingFunctionLinear;
+}
+
+CFTimeInterval LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable guestIdentifier,
+                                            CFTimeInterval duration, CFTimeInterval delay,
+                                            LCOSCornerAnimationCurve curve) {
     NSString *path = LCOSAppearanceCornerPath();
     if (!path.length) return 0;
     NSString *target = guestIdentifier.length ? guestIdentifier : @"-";
     CFTimeInterval stamp = CACurrentMediaTime();
-    NSString *line = [NSString stringWithFormat:@"%@ %.2f %.6f\n", target, radius, stamp];
+    if (duration <= 0.001) { duration = 0.0; delay = 0.0; }
+    if (delay < 0.0) delay = 0.0;
+    [LCOSVirtualWindowCoordinator shared].expectedSceneCornerRadius = MAX(0.0, radius);
+    NSString *curveName = LCOSCornerCurveName(curve);
+    NSString *line = [NSString stringWithFormat:@"%@ %.2f %.6f %.3f %.3f %@\n",
+                      target, radius, stamp, duration, delay, curveName];
     BOOL written = [line writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL];
     if (!written) {
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"LCOS Appearance: host set guest corner FAILED radius=%.1f guest=%@ stamp=%.3f t=%.3f",
-            radius, target, stamp, CACurrentMediaTime()]];
+            @"LCOS Appearance: host set guest corner FAILED radius=%.1f guest=%@ stamp=%.3f duration=%.3f delay=%.3f curve=%@ t=%.3f",
+            radius, target, stamp, duration, delay, curveName, CACurrentMediaTime()]];
         return 0;
     }
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Appearance: host set guest corner radius=%.1f guest=%@ stamp=%.3f t=%.3f",
-        radius, target, stamp, CACurrentMediaTime()]];
+        @"LCOS Appearance: host set guest corner radius=%.1f guest=%@ stamp=%.3f duration=%.3f delay=%.3f curve=%@ t=%.3f",
+        radius, target, stamp, duration, delay, curveName, CACurrentMediaTime()]];
     CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
         (__bridge CFStringRef)LCOSAppearanceCornerNotification, NULL, NULL, true);
     return stamp;
@@ -318,6 +344,8 @@ BOOL LCOSHostWaitForGuestCornerAck(CFTimeInterval stamp, NSString * _Nullable gu
 - (NSArray<UIWindow *> *)appWindows;
 - (void)applyFromDisk;
 - (void)applyRadius:(CGFloat)radius;
+- (void)applyRadius:(CGFloat)radius duration:(CFTimeInterval)duration delay:(CFTimeInterval)delay
+              curve:(LCOSCornerAnimationCurve)curve animated:(BOOL)animated;
 - (void)writeCornerAckIfNeededForRadius:(CGFloat)radius windows:(NSUInteger)windowsCount;
 - (void)applyEarlyIfPossible;
 - (void)armGeometryProbe;
@@ -350,41 +378,59 @@ BOOL LCOSHostWaitForGuestCornerAck(CFTimeInterval stamp, NSString * _Nullable gu
 }
 
 - (void)applyRadius:(CGFloat)radius {
+    [self applyRadius:radius duration:0 delay:0 curve:LCOSCornerAnimationCurveLinear animated:NO];
+}
+
+- (void)applyRadius:(CGFloat)radius duration:(CFTimeInterval)duration delay:(CFTimeInterval)delay
+              curve:(LCOSCornerAnimationCurve)curve animated:(BOOL)animated {
     CFTimeInterval start = CACurrentMediaTime();
     CGFloat value = MAX(0.0, radius);
     self.targetRadius = value;
     self.hasTargetRadius = YES;
-    BOOL rounded = value > 0.5;
     NSArray<UIWindow *> *windows = [self appWindows];
     // 窗口还没创建时只记住目标值，绝不把它标成"已应用"：否则第一个 window 出现后
     // 会因为值相同而永远跳过，首帧就按未圆角的全屏窗口渲染。
     if (!windows.count) return;
-    // 逐窗判断是否需要写：同一个值不重复改 masksToBounds / cornerRadius，避免整窗重渲染；
-    // 新出现的 window（键盘、弹窗、场景重建）没被改过时会在这里补上。
+    BOOL animate = animated && duration > 0.001;
+    if (!animate) { duration = 0.0; delay = 0.0; }
+    BOOL rounded = value > 0.5;
     NSUInteger count = 0;
     for (UIWindow *window in windows) {
+        CALayer *layers[2] = { window.layer, window.rootViewController.view.layer };
         BOOL changed = NO;
-        CALayer *layer = window.layer;
-        BOOL layerRound = fabs(layer.cornerRadius - value) < 0.5 &&
-            layer.masksToBounds == rounded &&
-            [layer.cornerCurve isEqualToString:kCACornerCurveContinuous];
-        if (!layerRound) {
-            layer.cornerRadius = value;
-            layer.cornerCurve = kCACornerCurveContinuous;
-            layer.masksToBounds = rounded;
-            changed = YES;
-        }
-        UIView *root = window.rootViewController.view;
-        if (root) {
-            CALayer *rootLayer = root.layer;
-            BOOL rootRound = fabs(rootLayer.cornerRadius - value) < 0.5 &&
-                rootLayer.masksToBounds == rounded &&
-                [rootLayer.cornerCurve isEqualToString:kCACornerCurveContinuous];
-            if (!rootRound) {
-                rootLayer.cornerRadius = value;
-                rootLayer.cornerCurve = kCACornerCurveContinuous;
-                rootLayer.masksToBounds = rounded;
+        for (NSUInteger i = 0; i < 2; i++) {
+            CALayer *layer = layers[i];
+            if (!layer) continue;
+            if (animate) {
+                CALayer *presentation = layer.presentationLayer;
+                CGFloat from = presentation ? presentation.cornerRadius : layer.cornerRadius;
+                [layer removeAnimationForKey:@"lcos.cornerRadius"];
+                layer.cornerRadius = value;
+                layer.cornerCurve = kCACornerCurveContinuous;
+                // 动画收缩期间必须保持裁剪，否则圆角动画第一帧就会露出方形内容。
+                layer.masksToBounds = YES;
+                CABasicAnimation *animation = [CABasicAnimation animationWithKeyPath:@"cornerRadius"];
+                animation.fromValue = @(from);
+                animation.toValue = @(value);
+                animation.duration = duration;
+                animation.beginTime = CACurrentMediaTime() + delay;
+                animation.timingFunction = [CAMediaTimingFunction functionWithName:
+                    LCOSCornerTimingFunctionName(curve)];
+                animation.fillMode = kCAFillModeBoth;
+                animation.removedOnCompletion = YES;
+                [layer addAnimation:animation forKey:@"lcos.cornerRadius"];
                 changed = YES;
+            } else {
+                [layer removeAnimationForKey:@"lcos.cornerRadius"];
+                BOOL layerRound = fabs(layer.cornerRadius - value) < 0.5 &&
+                    layer.masksToBounds == rounded &&
+                    [layer.cornerCurve isEqualToString:kCACornerCurveContinuous];
+                if (!layerRound) {
+                    layer.cornerRadius = value;
+                    layer.cornerCurve = kCACornerCurveContinuous;
+                    layer.masksToBounds = rounded;
+                    changed = YES;
+                }
             }
         }
         if (changed) count += 1;
@@ -403,8 +449,9 @@ BOOL LCOSHostWaitForGuestCornerAck(CFTimeInterval stamp, NSString * _Nullable gu
     UIEdgeInsets insets = key ? key.safeAreaInsets : UIEdgeInsetsZero;
     CFTimeInterval end = CACurrentMediaTime();
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Appearance: guest window corner radius=%.1f windows=%lu bounds=%@ insets=%@ start=%.3f elapsed=%.2fms t=%.3f",
+        @"LCOS Appearance: guest window corner radius=%.1f windows=%lu bounds=%@ insets=%@ duration=%.3f delay=%.3f curve=%@ animated=%d start=%.3f elapsed=%.2fms t=%.3f",
         value, (unsigned long)count, NSStringFromCGRect(bounds), NSStringFromUIEdgeInsets(insets),
+        duration, delay, LCOSCornerCurveName(curve), animate ? 1 : 0,
         start, (end - start) * 1000.0, end]];
 }
 
@@ -536,11 +583,19 @@ BOOL LCOSHostWaitForGuestCornerAck(CFTimeInterval stamp, NSString * _Nullable gu
     for (NSString *part in [text componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]) {
         if (part.length) [values addObject:part];
     }
-    // 格式：<guest 标识 或 -（通配）> <radius> <stamp>
+    // 格式：<guest 标识 或 -（通配）> <radius> <stamp> [duration delay curve]
+    // 旧 3 字段文件按立即落值处理；同一请求戳已经落到窗口时不重放（避免窗口 hook
+    // 或重复通知把动画目标瞬间写死）。新格式的 4/5/6 字段都是可选的向后扩展。
     if (values.count < 3) return;
     NSString *target = values[0];
     CGFloat radius = values[1].doubleValue;
     CFTimeInterval stamp = values[2].doubleValue;
+    CFTimeInterval duration = values.count >= 5 ? values[3].doubleValue : 0.0;
+    CFTimeInterval delay = values.count >= 5 ? values[4].doubleValue : 0.0;
+    LCOSCornerAnimationCurve curve = values.count >= 6 ?
+        LCOSCornerCurveFromName(values[5]) : LCOSCornerAnimationCurveLinear;
+    if (duration < 0.001) { duration = 0.0; delay = 0.0; }
+    if (delay < 0.0) delay = 0.0;
     // 只认 3 秒内写下的值：上一次出场没收尾就崩了的话，别把旧半径带到下一次启动。
     if (stamp <= 0 || fabs(CACurrentMediaTime() - stamp) > 3.0) return;
     // 只给"这次要打开的应用"应用。这里不能用 bundleIdentifier：LiveContainer 的
@@ -562,11 +617,14 @@ BOOL LCOSHostWaitForGuestCornerAck(CFTimeInterval stamp, NSString * _Nullable gu
     // 不是本进程：静默返回。这里以前每个客进程都会写一条 "guest corner skipped"，
     // 一次出场 6–7 条，纯噪音（v1.0.173 的删除清单写了、代码里漏删）。
     if (!match) return;
+    if (self.hasTargetRadius && fabs(stamp - self.cornerStamp) < 1e-6 && self.appliedToWindows) {
+        return;
+    }
     // 先落圆角再挂探针：通知到达当拍就把窗口圆角设好，探针负责记之后有没有几何漂移。
     // v1.0.204：requestTarget 必须早于 applyRadius 写入，回执要用它原样写回。
     self.requestTarget = target;
     self.cornerStamp = stamp;
-    [self applyRadius:radius];
+    [self applyRadius:radius duration:duration delay:delay curve:curve animated:(duration > 0.001)];
     [self armGeometryProbe];
 }
 
