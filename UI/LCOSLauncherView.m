@@ -133,8 +133,7 @@ static const CGFloat kLCOSDesktopBlurRadius = 26.0;
         if (launcher && launcher.view.window && (cachedUUID.length > 0 || running)) {
             // v1.0.200：点击当下就把本轮出场圆角写进共享文件，客进程冷启动建窗时能更早拿到。
             if (cornerTarget.length > 0) {
-                LCOSHostSetGuestCornerRadius(LCOSDisplayCornerRadius(), cornerTarget, 0.0, 0.0,
-                                             LCOSCornerAnimationCurveLinear);
+                LCOSHostSetGuestCornerRadius(LCOSDisplayCornerRadius(), cornerTarget);
             }
             CGRect tapIcon = [launcher.grid iconFrameForAppModel:appModel inView:launcher.view.window];
             if (running) {

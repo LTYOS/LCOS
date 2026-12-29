@@ -36,32 +36,21 @@ FOUNDATION_EXPORT NSString *LCOSAppearanceCornerPath(void);
 FOUNDATION_EXPORT CGFloat LCOSDisplayCornerRadius(void);
 
 /// 宿主：把出场圆角告诉客进程，返回这次请求的共享文件戳（写失败返回 0）。
-/// v1.0.207 起圆角契约是"卡片及过渡为显示安全半径（系统回报值 − 2，本机 60），
-/// 全屏落定 0"：一次出场会写多次（起播/离开全屏前写安全半径，全屏落定后写 0），
-/// 每次写都会覆盖共享文件并广播，
+/// 圆角契约（v1.0.209）：缩放/过渡期间保持显示安全半径（系统回报值 − 2，本机 60），
+/// 全屏落定那一拍直接写 0；两者都是瞬时写值，不做圆角动画。一次出场会写多次
+/// （起播/离开全屏前写安全半径，全屏落定后写 0），每次写都会覆盖共享文件并广播，
 /// 客进程应用后把回执写进 appearance.cornerack；宿主可用下面的 Wait 等回执。
 /// guestIdentifier 是这次要打开的应用标识，客进程只认"是我"的那一个：
 /// 优先传 LCDataUUID（客进程用 NSHomeDirectory().lastPathComponent 比），
 /// 没有时传客进程 pid（客进程用 getpid() 比）。bundleIdentifier 不能用——
 /// LiveContainer 的每个客进程跑的都是同一份宿主可执行文件，它在这 8 个进程里
 /// 是同一个值，传了等于全系统广播，每次出场都要让所有应用重渲染一遍整窗。
-typedef NS_ENUM(NSInteger, LCOSCornerAnimationCurve) {
-    LCOSCornerAnimationCurveLinear = 0,
-    LCOSCornerAnimationCurveEaseInOut = 1,
-    LCOSCornerAnimationCurveEaseOut = 2,
-};
-
-/// 宿主：把圆角目标写给客进程。duration>0 时客进程用 CABasicAnimation 从当前圆角
-/// 动画到目标（delay 秒后开始），duration<=0 立即落值。delay 只用于把归零排进
-/// 放大/回弹动画的最后一段；任何更晚的请求都会取消旧动画。
-FOUNDATION_EXPORT CFTimeInterval LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable guestIdentifier,
-                                                               CFTimeInterval duration, CFTimeInterval delay,
-                                                               LCOSCornerAnimationCurve curve);
+FOUNDATION_EXPORT CFTimeInterval LCOSHostSetGuestCornerRadius(CGFloat radius, NSString * _Nullable guestIdentifier);
 
 /// 宿主：等客进程确认已把 radius 写到自己的窗口上。stamp 是上面写圆角返回的戳。
 /// 主线程短轮询 ack 文件（每次 2ms，不跑 runloop），最多等 timeout 秒；
 /// 返回 YES 表示客进程已确认，NO 表示超时/请求无效（调用方记录后继续，不能卡住手势）。
-/// reason 只用于日志（例如 fullscreen-landed / edge-begin / present）。
+/// reason 只用于日志（例如 fullscreen-cold / fullscreen-hot / edge-begin / present）。
 FOUNDATION_EXPORT BOOL LCOSHostWaitForGuestCornerAck(CFTimeInterval stamp, NSString * _Nullable guestIdentifier, CGFloat radius, CFTimeInterval timeout, NSString * _Nullable reason);
 
 /// 客进程：监听圆角通知，把半径应用到自己进程的所有窗口。只对客应用调用。

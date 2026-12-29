@@ -14,6 +14,9 @@ typedef NSDictionary<NSString *, id> *LCOSCardInfo;
 @property (nonatomic, copy) void (^onTaskPresented)(UIView *taskView);
 /// 卡片开始放大成全屏之前回调（几何变化前）：壳层在这里把客窗口圆角写回显示安全半径（系统回报值 − 2，本机 60）并等回执。
 @property (nonatomic, copy) void (^onTaskWillPresent)(UIView *taskView);
+/// v1.0.209：卡片放大成全屏的完成点回调（在 restoreTaskGeometry 撤掉卡片圆角/遮罩之前）：
+/// 壳层在这里把客窗口圆角直接写 0，随后宿主再撤卡片遮罩。
+@property (nonatomic, copy) void (^onTaskReachedFullscreen)(UIView *taskView);
 /// 退场第一帧回调（带本次退场时长）：桌面页要和卡片同步开始放大，
 /// 不能等卡片飞完才动。两条退场路径（左滑、整体淡出）都会触发。
 @property (nonatomic, copy) void (^onExitBegan)(NSTimeInterval duration);

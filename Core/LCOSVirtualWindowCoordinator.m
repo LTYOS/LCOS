@@ -104,6 +104,7 @@ static CGFloat LCOSViewBackgroundAlpha(UIView *view) {
 - (void)refreshHostTransformWatchdog;
 - (void)hostTransformWatchdogTick:(NSTimer *)timer;
 - (void)reapplyLockedSettingsForSceneController:(UIViewController *)scene;
+- (void)verifyFullscreenSceneCornerForTaskView:(UIView *)view reason:(NSString *)reason attempt:(NSInteger)attempt;
 - (void)installSceneSafeAreaHooksIfPossible;
 - (void)installSceneConfigureHookIfPossible;
 - (CGRect)expectedFullscreenFrame;
@@ -295,6 +296,19 @@ static BOOL LCOSGuestSettingsCornerMatches(id settings, CGFloat radius) {
         if (fabs(value - radius) > 0.01) return NO;
     }
     return YES;
+}
+
+// 复核日志用：读回 scene settings 当前的圆角左上值；读不到返回 "?"。
+static NSString *LCOSGuestSettingsCornerValueString(id settings) {
+    if (!settings) return @"?";
+    SEL getter = NSSelectorFromString(@"cornerRadiusConfiguration");
+    if (![settings respondsToSelector:getter]) return @"?";
+    id config = ((id (*)(id, SEL))objc_msgSend)(settings, getter);
+    if (!config) return @"?";
+    SEL topLeft = NSSelectorFromString(@"topLeft");
+    if (![config respondsToSelector:topLeft]) return @"?";
+    double value = ((double (*)(id, SEL))objc_msgSend)(config, topLeft);
+    return [NSString stringWithFormat:@"%.1f", value];
 }
 
 static BOOL LCOSGuestSettingsStatusBarMatches(id settings) {
@@ -1954,37 +1968,75 @@ static void LCOSAppSceneUpdateSettings(id self, SEL _cmd, id block) {
     return YES;
 }
 
-// 全屏归零回执后复核 scene settings：只读 presenter.scene.settings，不一致才补写一次。
+// 全屏归零回执后复核 scene settings：写入与 settings 快照提交不在同一拍，立即读回
+// 可能是旧值（v1.0.208 真机 6/6 都是 match=0 rewrite=1 fixed=0）。v1.0.209 改为
+// 延后 0.05s（约 3 帧）再读；不一致才补写一次，再延后 0.05s 复读并记 fixed=1|0。
+// 等待期间 expectedSceneCornerRadius 变了（已进入下一段转场）就放弃本次复核。
 - (void)confirmFullscreenSceneCornerRadiusForTaskView:(UIView *)view reason:(NSString *)reason {
     if (![view isKindOfClass:UIView.class]) return;
+    if (self.expectedSceneCornerRadius > 0.5) return;
+    NSString *trace = reason.length ? reason : @"fullscreen";
+    __weak typeof(self) weakSelf = self;
+    __weak UIView *weakView = view;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        LCOSVirtualWindowCoordinator *strongSelf = weakSelf;
+        UIView *strongView = weakView;
+        if (!strongSelf || !strongView) return;
+        if (strongSelf.expectedSceneCornerRadius > 0.5) {
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"LCOS Window: fullscreen corner confirm reason=%@ skipped=expected-radius-changed expected=%.1f t=%.3f",
+                trace, strongSelf.expectedSceneCornerRadius, CACurrentMediaTime()]];
+            return;
+        }
+        [strongSelf verifyFullscreenSceneCornerForTaskView:strongView reason:trace attempt:0];
+    });
+}
+
+- (void)verifyFullscreenSceneCornerForTaskView:(UIView *)view reason:(NSString *)reason attempt:(NSInteger)attempt {
+    if (![view isKindOfClass:UIView.class]) return;
+    CGFloat expected = self.expectedSceneCornerRadius;
+    if (expected > 0.5) return;
     UIViewController *controller = [self controllerForTaskView:view];
-    if (!controller) return;
-    id scene = nil;
-    @try { scene = [controller valueForKey:@"appSceneVC"]; } @catch (NSException *exception) { return; }
-    if (![scene isKindOfClass:UIViewController.class]) return;
-    id presenter = nil, fbScene = nil, settings = nil;
-    @try { presenter = [scene valueForKey:@"presenter"]; } @catch (NSException *exception) {}
-    @try { fbScene = [presenter valueForKey:@"scene"]; } @catch (NSException *exception) {}
-    @try { settings = [fbScene valueForKey:@"settings"]; } @catch (NSException *exception) {}
-    CGFloat radius = self.expectedSceneCornerRadius;
+    id scene = nil, presenter = nil, fbScene = nil, settings = nil;
+    if (controller) {
+        @try { scene = [controller valueForKey:@"appSceneVC"]; } @catch (NSException *exception) {}
+    }
+    if ([scene isKindOfClass:UIViewController.class]) {
+        @try { presenter = [scene valueForKey:@"presenter"]; } @catch (NSException *exception) {}
+        @try { fbScene = [presenter valueForKey:@"scene"]; } @catch (NSException *exception) {}
+        @try { settings = [fbScene valueForKey:@"settings"]; } @catch (NSException *exception) {}
+    }
+    NSString *current = LCOSGuestSettingsCornerValueString(settings);
     CFTimeInterval now = CACurrentMediaTime();
     if (!settings) {
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"LCOS Window: fullscreen corner confirm reason=%@ radius=%.1f readable=0 t=%.3f",
-            reason, radius, now]];
+            @"LCOS Window: fullscreen corner confirm reason=%@ radius=%.1f readable=0 current=%@ attempt=%ld t=%.3f",
+            reason, expected, current, (long)attempt, now]];
         return;
     }
-    if (LCOSGuestSettingsCornerMatches(settings, radius)) {
+    if (LCOSGuestSettingsCornerMatches(settings, expected)) {
+        if (attempt == 0) {
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"LCOS Window: fullscreen corner confirm reason=%@ radius=%.1f match=1 current=%@ expected=%.1f t=%.3f",
+                reason, expected, current, expected, now]];
+        } else {
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"LCOS Window: fullscreen corner confirm reason=%@ radius=%.1f match=0 rewrite=1 fixed=1 current=%@ expected=%.1f t=%.3f",
+                reason, expected, current, expected, now]];
+        }
+        return;
+    }
+    if (attempt > 0) {
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"LCOS Window: fullscreen corner confirm reason=%@ radius=%.1f match=1 t=%.3f",
-            reason, radius, now]];
+            @"LCOS Window: fullscreen corner confirm reason=%@ radius=%.1f match=0 rewrite=1 fixed=0 current=%@ expected=%.1f t=%.3f",
+            reason, expected, current, expected, now]];
         return;
     }
     SEL update = NSSelectorFromString(@"updateSettingsWithBlock:");
     if (![scene respondsToSelector:update]) {
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-            @"LCOS Window: fullscreen corner confirm reason=%@ radius=%.1f match=0 rewrite=0 fixed=0 update=unavailable t=%.3f",
-            reason, radius, CACurrentMediaTime()]];
+            @"LCOS Window: fullscreen corner confirm reason=%@ radius=%.1f match=0 rewrite=0 fixed=0 current=%@ expected=%.1f update=unavailable t=%.3f",
+            reason, expected, current, expected, now]];
         return;
     }
     UIViewController *window = ((UIViewController *)scene).parentViewController;
@@ -1996,27 +2048,39 @@ static void LCOSAppSceneUpdateSettings(id self, SEL _cmd, id block) {
         SEL peripherySel = NSSelectorFromString(@"peripheryInsets");
         if (![settings respondsToSelector:frameSel] || ![settings respondsToSelector:peripherySel]) {
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                @"LCOS Window: fullscreen corner confirm reason=%@ radius=%.1f match=0 rewrite=0 fixed=0 geometry=unavailable t=%.3f",
-                reason, radius, CACurrentMediaTime()]];
+                @"LCOS Window: fullscreen corner confirm reason=%@ radius=%.1f match=0 rewrite=0 fixed=0 current=%@ expected=%.1f geometry=unavailable t=%.3f",
+                reason, expected, current, expected, now]];
             return;
         }
         frame = ((CGRect (*)(id, SEL))objc_msgSend)(settings, frameSel);
         insets = ((UIEdgeInsets (*)(id, SEL))objc_msgSend)(settings, peripherySel);
     }
     void (^apply)(id) = ^(id targetSettings) {
-        NSString *applied = LCOSApplyFinalGuestSettings(targetSettings, frame, insets, radius);
-        LCOSLogGuestSettingsBeat(@"radius-confirm", frame, insets, radius, applied);
+        NSString *applied = LCOSApplyFinalGuestSettings(targetSettings, frame, insets, expected);
+        LCOSLogGuestSettingsBeat(@"radius-confirm", frame, insets, expected, applied);
     };
     @try {
         if (orig_appSceneUpdateSettings) orig_appSceneUpdateSettings(scene, update, apply);
         else ((void (*)(id, SEL, id))objc_msgSend)(scene, update, apply);
     } @catch (NSException *exception) {}
-    id updatedSettings = nil;
-    @try { updatedSettings = [fbScene valueForKey:@"settings"]; } @catch (NSException *exception) {}
-    BOOL fixed = LCOSGuestSettingsCornerMatches(updatedSettings, radius);
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"LCOS Window: fullscreen corner confirm reason=%@ radius=%.1f match=0 rewrite=1 fixed=%d t=%.3f",
-        reason, radius, fixed ? 1 : 0, CACurrentMediaTime()]];
+        @"LCOS Window: fullscreen corner confirm reason=%@ radius=%.1f match=0 rewrite=1 current=%@ expected=%.1f verify=+50ms t=%.3f",
+        reason, expected, current, expected, CACurrentMediaTime()]];
+    NSString *trace = [reason copy];
+    __weak typeof(self) weakSelf = self;
+    __weak UIView *weakView = view;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        LCOSVirtualWindowCoordinator *strongSelf = weakSelf;
+        UIView *strongView = weakView;
+        if (!strongSelf || !strongView) return;
+        if (strongSelf.expectedSceneCornerRadius > 0.5) {
+            [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+                @"LCOS Window: fullscreen corner confirm reason=%@ skipped=expected-radius-changed expected=%.1f t=%.3f",
+                trace, strongSelf.expectedSceneCornerRadius, CACurrentMediaTime()]];
+            return;
+        }
+        [strongSelf verifyFullscreenSceneCornerForTaskView:strongView reason:trace attempt:attempt + 1];
+    });
 }
 
 // 用锁定值再写一次 scene settings。直接调原始实现，绕开上面那条 swizzle。
@@ -2262,7 +2326,7 @@ static void LCOSFBSceneUpdate(id self, SEL _cmd, id block) {
         // 让这个应用回到原始的方角窗口。客进程可能已经在退出，拿不到就算了。
         NSInteger guestPID = [self guestPIDForTaskView:view];
         if (guestPID > 0) {
-            LCOSHostSetGuestCornerRadius(0.0, [NSString stringWithFormat:@"%ld", (long)guestPID], 0.0, 0.0, LCOSCornerAnimationCurveLinear);
+            LCOSHostSetGuestCornerRadius(0.0, [NSString stringWithFormat:@"%ld", (long)guestPID]);
         }
         [self unlockGeometryForTaskView:view];
         [self.configuredTasks removeObject:view];
@@ -2356,7 +2420,7 @@ static void LCOSFBSceneUpdate(id self, SEL _cmd, id block) {
 - (void)leaveLCOSForeground {
     self.LCOSForeground = NO;
     // 退回 LiveContainer 原生界面：所有常驻圆角一起清掉（通配），原生界面里不该有圆角窗口。
-    LCOSHostSetGuestCornerRadius(0.0, nil, 0.0, 0.0, LCOSCornerAnimationCurveLinear);
+    LCOSHostSetGuestCornerRadius(0.0, nil);
     BOOL hadLocks = self.geometryLockedWindows.count > 0;
     [self unlockAllGeometry];
     [self setHostChromeSuppressed:NO controller:nil];

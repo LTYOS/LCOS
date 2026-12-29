@@ -1435,11 +1435,13 @@ static uint32_t LCOSBridgeHashString(NSString *text) {
         task.transform = CGAffineTransformIdentity;
         task.center = center;
         task.alpha = 1.0;
-        task.layer.cornerRadius = 0;
+        // v1.0.209：缩放期间不改圆角，卡片圆角半径整段保持不变；
+        // 全屏完成点在下方 completion 里先写客圆角 0，再由 restoreTaskGeometry 撤卡片遮罩。
         task.layer.zPosition = 100;
     } completion:^(BOOL finished) {
         LCOSBackgroundView *strongSelf = weakSelf;
         if (!strongSelf) return;
+        if (strongSelf.onTaskReachedFullscreen) strongSelf.onTaskReachedFullscreen(task);
         [strongSelf restoreTaskGeometry];
         [strongSelf removeFromSuperview];
         strongSelf.presentingTask = NO;

@@ -384,8 +384,7 @@ static CGFloat LCOSGestureProgressForScale(CGFloat scale, CGFloat cardScale) {
             // v1.0.204：离开全屏、几何要被手势缩成卡片之前，先确认客窗口圆角是显示安全半径（系统回报值 − 2，本机 60）
             // （有上限地等回执；normal 路径在起播时就是安全半径，这里兜底重写一次）。
             [self requestGuestCornerRadius:LCOSDisplayCornerRadius() forTask:self.activeTask
-                                    reason:@"edge-begin-revealed" timeout:0.06 duration:0.0 delay:0.0
-                                      curve:LCOSCornerAnimationCurveLinear];
+                                    reason:@"edge-begin-revealed" timeout:0.06];
             [LCOSLaunchCoordinator invalidateLaunchAnimationWithReason:@"gesture-handoff"];
             [self stopAppearanceFinishProbe];
             [LCOSVirtualWindowCoordinator shared].appearanceZoomActive = NO;
@@ -394,24 +393,21 @@ static CGFloat LCOSGestureProgressForScale(CGFloat scale, CGFloat cardScale) {
         } else {
             // v1.0.204：热出场中途接管：先把圆角确认在显示安全半径（本机 60；等回执，有上限），再采样移交。
             [self requestGuestCornerRadius:LCOSDisplayCornerRadius() forTask:self.activeTask
-                                    reason:@"edge-begin-hot" timeout:0.06 duration:0.0 delay:0.0
-                                      curve:LCOSCornerAnimationCurveLinear];
+                                    reason:@"edge-begin-hot" timeout:0.06];
             [self handoffHotAppearanceForGesture];
         }
     } else if (taskOnStage) {
         // v1.0.204：全屏落定后客窗口圆角是 0；任何边缘手势把应用缩成卡片之前，
         // 必须在几何变化前写回显示安全半径（系统回报值 − 2，本机 60）并等客进程回执（有上限，超时记录后继续）。
         [self requestGuestCornerRadius:LCOSDisplayCornerRadius() forTask:self.activeTask
-                                reason:@"edge-begin" timeout:0.06 duration:0.0 delay:0.0
-                                  curve:LCOSCornerAnimationCurveLinear];
+                                reason:@"edge-begin" timeout:0.06];
     }
     [self prepareTaskStage];
     if (self.hasActiveTask && !self.taskState) {
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:@"%@: edge begin rejected (no verified task stage)", self.name]];
         // 起手前为过渡预写的安全半径不能留在还在全屏的应用上：撤销回全屏契约的 0。
         [self requestGuestCornerRadius:0.0 forTask:self.activeTask
-                                reason:@"edge-rejected" timeout:0.04 duration:0.0 delay:0.0
-                                  curve:LCOSCornerAnimationCurveLinear];
+                                reason:@"edge-rejected" timeout:0.04];
         [self resetTransition];
         return;
     }
@@ -752,8 +748,8 @@ static CGFloat LCOSGestureProgressForScale(CGFloat scale, CGFloat cardScale) {
         CGAffineTransform original = self.taskState ? [self.taskState[@"transform"] CGAffineTransformValue] : CGAffineTransformIdentity;
         CGPoint originalCenter = self.taskState ? [self.taskState[@"center"] CGPointValue] : self.activeTask.center;
         CGFloat originalAlpha = self.taskState ? [self.taskState[@"alpha"] doubleValue] : 1;
-        // v1.0.208：手势取消＝弹回全屏 0.20s，最后 0.12s（delay 0.08s）客窗口圆角
-        // 从显示安全半径连续收到 0，落地立即归零回执并复核 scene settings，不再等 0.5s。
+        // v1.0.209：手势取消＝弹回全屏 0.20s，缩放/回弹期间保持显示安全半径不变；
+        // 回弹完成（全屏落定）第一拍直接写 0 并复核 scene settings，不做圆角动画。
         // v1.0.199：取消回应用同时写 transform/center/alpha；center 回 taskState 里
         // 记录的规范全屏中心（prepareTaskStage 不再记接管瞬间的 S0/C0/A0）。
         [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
@@ -761,19 +757,15 @@ static CGFloat LCOSGestureProgressForScale(CGFloat scale, CGFloat cardScale) {
             self.name, originalCenter.x, originalCenter.y, original.a, originalAlpha, CACurrentMediaTime()]];
         [self.activeTask.layer removeAnimationForKey:kLCOSHomeFadeKey];
         UIView *returningTask = self.activeTask;
-        [self requestGuestCornerRadius:0.0 forTask:returningTask reason:@"edge-cancel"
-                               timeout:0.0 duration:0.12 delay:0.08 curve:LCOSCornerAnimationCurveEaseInOut];
         [UIView animateWithDuration:0.20 animations:^{
             self.activeTask.transform = original;
             self.activeTask.center = originalCenter;
             self.activeTask.alpha = originalAlpha;
-            self.activeTask.layer.cornerRadius = 0;
             self.navigationBar.transform = CGAffineTransformIdentity;
         } completion:^(BOOL finished) {
+            // 回弹完成（全屏落定）立即写 0 圆角、等回执并复核，再做其余收尾。
+            [self requestGuestCornerRadius:0.0 forTask:returningTask reason:@"edge-cancel" timeout:0.04];
             [self cancelTransition];
-            // v1.0.208：回弹完成（全屏落定）立即发归零请求，等回执并复核 scene settings。
-            [self requestGuestCornerRadius:0.0 forTask:returningTask reason:@"edge-cancel"
-                                   timeout:0.04 duration:0.0 delay:0.0 curve:LCOSCornerAnimationCurveLinear];
             // 手势没走成也要留下"条在这里"的提示：交给 core 的单一调度，1.5 秒后淡出，
             // 而不是自己再排一个没人取消的定时器。
             self.navigationBar.transform = CGAffineTransformIdentity;
