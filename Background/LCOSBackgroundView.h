@@ -7,6 +7,9 @@ extern CGFloat const LCOSSwitcherCardScale;
 
 typedef NSDictionary<NSString *, id> *LCOSCardInfo;
 
+/// 后台页（v1.0.213 全量重写）：卡片几何/动画由后台页内唯一 CADisplayLink 逐帧写 layer，
+/// 输入只有两条来源——宿主 UIPan 与自动轮询的客进程固定记录触摸桥（LCOSBackgroundTouchBridge）——
+/// 两条来源产出相同的原始样本，进同一个手势状态机，按按下点命中卡片/空白。
 @interface LCOSBackgroundView : UIView
 @property (nonatomic, copy) void (^onHome)(void);
 @property (nonatomic, copy) BOOL (^onActivateTask)(UIView *taskView);
@@ -38,10 +41,10 @@ typedef NSDictionary<NSString *, id> *LCOSCardInfo;
 /// 后台页被展示的时刻（CACurrentMediaTime）。刚展示的一小段里拒绝输入：
 /// 那时落在页面上的只可能是"打开后台的那根手指"的尾巴。
 @property (nonatomic, assign) NSTimeInterval presentedAt;
-/// 进场中那张卡（v1.0.211 起统一显示链接驱动）：setLiveTaskViews 前由壳写入，
-/// 记下它手势里的尺寸/位置作为进场起点；标签随卡片同一进度移动并淡入。
+/// 进场中那张卡：setLiveTaskViews 前由壳写入，记下它手势里的尺寸/位置作为进场起点；
+/// 标签随卡片同一进度移动并淡入。进场/拖动/回弹/点卡放大/退场/删卡补位全部由同一驱动写 layer。
 @property (nonatomic, weak) UIView *entryTask;
-/// 卡片就是真实任务视图：按卡片矩形做 transform，不截图、不隐藏。
+/// 卡片就是真实任务视图：按卡片矩形写 layer transform/position，不截图、不隐藏。
 - (void)setLiveTaskViews:(NSArray<UIView *> *)taskViews;
 - (void)setTransitionProgress:(CGFloat)progress;
 - (void)restoreTaskGeometry;
@@ -53,9 +56,4 @@ typedef NSDictionary<NSString *, id> *LCOSCardInfo;
 - (void)animateEntryForTask:(UIView *)taskView fromRect:(CGRect)rect cornerRadius:(CGFloat)radius;
 /// 桌面进入后台：整排卡片从屏幕左侧滑入。
 - (void)animateDeckEntryFromLeft;
-/// 跨进程触摸桥：客进程把落在卡片上的手指回传过来。
-/// phase：0 began / 1 moved / 2 ended / 3 cancelled；u、v 是客应用窗口内的归一化坐标，
-/// hash 用来认出这是哪一张卡，time 是客进程自己的采样时刻（求速度用，不能用宿主收包时间）。
-/// 卡片区域与后台空白处走同一套手势。
-- (void)relayTouchPhase:(NSInteger)phase hash:(uint32_t)hash u:(CGFloat)u v:(CGFloat)v time:(CFTimeInterval)time;
 @end
