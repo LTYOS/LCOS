@@ -54,9 +54,9 @@
 
 25. **setter 内写 self 同名属性会无限递归；崩溃保护只降级出问题的那一步。** v1.0.205 setter 递归致冷启崩溃留 `launch.step=3`；下次安全模式禁掉热动画/跟飞、圆角靠 4s 兜底。v1.0.206 直写 ivar；audit 只置一次性 `LCOSLaunchPlaceholderSkipPending` 跳过下一张占位卡，`startHotAnimation` 返回 BOOL，无 token 立即 `animation-skipped`；不得整进程掩盖单步 [代码事实·v1.0.205/206；待真机验证]。
 
-27. **后台动效单一驱动，门禁分层不动（v1.0.211）。** 进场/拖动/吸附/垂直回弹只由 `LCOSBackgroundView` 的 `CADisplayLink` 逐帧写 model，拖动起手先落定进场并撤掉卡/标签在途动画；卡片几何以 `task.superview.bounds` 为全屏基准并归一 `task.bounds`。触摸门禁（同/跨进程门禁、客盾、触摸幕、冻结识别器）与遮挡层保持不变；无任务在台上时桌面必须在宿主任务容器之上，桌面入口退后台走 `restoreDesktopFromSwitcher` 完整恢复；边缘手势整段 `beginHostTransformHold`，否则按住 0.35s 被回弹看门狗掰回全屏 [代码事实·v1.0.211；待真机验证]。
+27. **后台交互层单一驱动＋固定槽触摸桥＋layer 直写（v1.0.213）。** 后台页唯一 `CADisplayLink` 常驻：每帧轮询 `LCOSBackgroundTouchBridge`（`touchbridge.bin` 固定槽，每应用哈希一槽，host `pread` 校验 session/seqHead==seqTail）并消费宿主 UIPan 原始样本，两条来源进同一个 `ingestTouchPhase:` 状态机；卡片/标签/shield 几何动画只写 layer（`CATransaction disableActions`），不得再每帧写 `task.transform/center/frame`、`label.frame`、`shield.center/transform`——实测会触发 62–265 次/s FBScene settings 更新，`LCOSLogManager` 每条全量重写 256KB JSON 拖慢主线程并放大触摸批处理；`LCOSLogGuestSettingsBeat` 同掩码 0.5s 内只留一条。触摸门禁五层（同/跨进程门禁、客盾、触摸幕、冻结识别器、0.5s 心跳）保持不变；无任务在台上时桌面必须在宿主任务容器之上，桌面入口退后台走 `restoreDesktopFromSwitcher` 完整恢复；边缘手势整段 `beginHostTransformHold` [代码事实·v1.0.213；待真机验证]。
 
-28. **后台拖动：显示链接只泵事件，跨进程桥只读完整行（v1.0.212）。** 卡片 relay 拖动期间 `motionTick` 不得跑 deck 吸附/进场/回弹，否则同一帧先跟手又被起手 `deckTargetPos` 拉回（左右来回跳）；轴锁拖动中 10pt 且两轴差 ≥2pt；松手速度按 80–120ms 采样窗。`touchbridge.dat` 只消费 `\n` 结尾的完整行、半行不推进偏移，并校验 phase/hash/u,v；坏行解析成 `c` 或任意 u/v 会让卡片突然跳。冷启动 `presentTask` 先置 task.alpha=0，桌面层序只有 `launcherVisible && !anyTaskVisible` 才置前，其余一律把桌面垫在任务容器下面并在揭盖后重排 [代码事实·v1.0.212；待真机验证]。
+28. **后台命中与轴锁按按下点、不做轴锁死区（v1.0.213）。** 按下点按 `cardRect`+z 顺序命中卡片/空白（宿主 pan 用 `location-translation` 还原真实按下点；桥按归一化坐标乘 bounds；不再按 hash 锁卡），空白竖拖无效、不误拖卡/误开卡；轴锁取首个 `max(|dx|,|dy|)≥6pt`（80ms 后≥3pt）样本，从按下点算位移、锁轴当帧应用到手指位置，去掉 10pt+2pt 差规则；松手速度按 80–120ms 采样窗计算，预测限 ±1.2 张。冷启动 `presentTask` 先置 task.alpha=0，桌面层序只有 `launcherVisible && !anyTaskVisible` 才置前，其余一律把桌面垫在任务容器下面并在揭盖后重排（保留 v1.0.212 结论）[代码事实·v1.0.213；待真机验证]。
 
 ## B. 已否决方案（不得再提）
 
