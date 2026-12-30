@@ -1,48 +1,49 @@
-# LCOS v1.0.215
+# LCOS v1.0.216
 
-主题：**后台滑动跳动根治——触摸桥坐标反算改用批处理时最近渲染 transform（删除按事件时间戳挑 16 条渲染历史）；普通态左滑直接进入收缩态；两张卡片收缩态槽位 5,7；删卡补位改 per-placement rect 混合动画。**
+主题：**后台手势闭环根治——触摸桥改用“手指锚点误差”跟手（不再用实时 transform 反算客盾 local）；松手按 UIKit 惯性公式翻页（慢拖一张、快甩多张、左右对称）；收缩态最右继续左滑拉伸后回弹到普通槽位；收缩态 2 卡槽位改 6,7。**
 
 ## 1. 根因与需求
 
-v1.0.214 真机反馈：点卡已正常对应卡片；后台上下左右滑动仍跳动、不丝滑（问是否弹簧拉伸）；普通态左滑未直接进入收缩态；桌面进入后台 2 张卡片第一张一半在左屏外（应槽 5,7）；收缩态删到 2 张同样；退出卡片补位动画不平滑。
+v1.0.215 真机反馈：上下滑动卡片仍上下跳、左右也一样不跟手；按速度快滑有问题（快右滑直接到最左、快左滑一张张滑）；弹簧拉伸期望与 iOS 后台一致（右端两张态 8,9 越界回弹正常；收缩态 5,6,7 最右继续左滑 5 号固定、其余拉伸后回弹普通 1,2,3,4）；收缩态 2 卡显示 5,7 要改 6,7；退出 7 号剩 2 张同样改 6,7。
 
-- **滑动跳动：坐标反算按事件时间戳逐条挑 16 条渲染历史，和系统实际 transform 错位形成闭环（不是弹簧）**
-  - `Background/LCOSBackgroundView.m -convertBridgePointU:v:windowSize:hash:time:outScreen:outPlacement:`（v1.0.214 :2035-2056）用 `-[LCOSCardPlacement transformAtTime:center:scale:]` 按客进程 `touch.timestamp` 在 16 条 `(time,center,scale)` 渲染历史里选 transform；历史由 `-renderCard:...` 每次渲染写入。
-  - `-motionTick:` 先 `LCOSBackgroundTouchBridgeHostDrain` 批处理移动记录、帧尾才 `renderCards` 一次。同一批多条记录的时间戳会落在不同历史条目上，被用**不同旧 transform** 反算；而系统转发整批触摸进客窗用的是同一份“最近一次上屏”的 transform。误差 `e=C_hist−C_sys` 直接进 `P_est`，再驱动同一张卡的 center/scale，形成闭环。槽位 3→4 斜率 229.2pt / page 233.72pt ≈0.98，4 号位往外 544.8/233.72≈2.33；增益 >1 后逐帧放大。
-  - 日志实证（466 条，8 任务）：`BG bridge map` 73 条中 **40 条 `inside=0`（55%）**、25 条 `hitCard=0`；反算 screen x 范围 **71…692**（屏宽 440）、y 139…877；同手势 local x 在 0…402 间反复跳；按 local/screen 反推的卡片中心 Cx 在同一手势出现 `410→596→606→410→770→841→220`。`BG gesture end` 出现 trans=(-163,1) 但 v=(-3000,-38)、trans=(463,-26) v=(2764,-65)、trans=(2,159) v=(30,408)、trans=(-8,254) v=(18,-1043)（位移与速度反向）。
-  - 弹簧/橡皮筋不是原因：`cardSpringActive`（松手后 0.45s 回弹）与 `rubberDeckPos`（越界 0.45 阻尼）只在松手/端点生效；跳动在按住拖动的每个 `BG bridge map` 帧已发生。本版保留这两个机制。
-- **普通态左滑未直接进入收缩态**：`-settleDeckWithVelocity:samples:`（:2363-2397）`compactTarget = compactness>=0.35 ? 1 : 0; if target<maxPos → 0`；普通态 compactness=0、左滑到最后一卡 `target==maxPos` 时 compactTarget 仍为 0 → 停在普通 1,2,3 槽位，再左滑一次才进 5,6,7。日志 11:15:41 `BG deck settle pos=6.70 -> 7 ... count=8 pose=normal compact=0.00` 复现。
-- **两张卡片收缩态槽位错误**：`-deckSlotXForDelta:`（:969-1013）`count==2` 分支 `spacing=0.48W+18=229.2`、`anchors[2]=center-spacing=70.18-229.2=-159.0`（d=-1 左卡左边缘），卡宽约 300pt → 左半张在屏外。桌面进入后台 2 卡 focus=count-1=1/deckPos=1、收缩 3 卡删 7 以外剩 2 张 newFocus=1、都走 anchors[2]；应用进入 2 卡 focus=0/deckPos=0 走 delta 0/1（8,9 槽位）所以正常。另 `count==2` 时 `applyDeckDragDX` 仍走 compactness 展开：收缩 2 卡右滑前 80pt 只消耗 compactness、槽位表不读 compactness → 80pt 死区。
-- **退出卡片补位动画不平滑**：`-removeTaskFromCards:`（:1727-1785）删后重排 placement 索引并立即改 focusIndex，再用 deckPos 从旧值缓到 newFocus；`renderCards` 用“新索引+旧 deckPos”求位置。日志 11:15:53 `remain=7 focus=5 removed=6`（删 focus）：原 4 号卡 old7→new6，首帧 delta=6-6=0 → x=106，而删除前在 4 号槽 x=335.2，**首帧跳 229pt**，随后 deckPos 6→5 才滑回；11:15:55 第二次删除同。另 `self.compactness = targetCompact` 在 reflow 开始即被改写（:1780）。
+- **上下/左右跳动、不跟手：桥坐标反算闭环（v1.0.214/215 两次“换 transform 来源”都未打断）**
+  - `Background/LCOSBackgroundView.m -convertBridgePointU:...` 用 `placement.task.layer.position` + `transform.m11`（当前渲染几何）把客盾归一化 local 反算成屏幕点；该点经 `-ingestTouchPhase:` 算 `dx/dy = point - touchOrigin`，再由 `-applyActiveDragWithDX:dy:` 写 `dragOffsetY=dy` / `-applyDeckDragDX:` 写 `deckPos`，`-renderCards:` 又改 `task.layer.position`。客盾 local 是系统按转发时的客窗几何算出的（与宿主写回的实时 layer 不是同一时刻），于是“卡片自身位移”被计入下一次反算，形成正反馈。
+  - 日志实证（563 条，5 任务）：16:51:55 竖拖一张卡（hash 2410730713）起连续 107 条 `BG bridge map` 全部 `inside=0`，`local y` 在 956/0 间跳、`screen y` 895→1046→-936→+948，录屏同段卡片上下出屏，4s 后 `trans=(69,-632) v=(522,-3000)` 被当上滑关闭；整份日志 176/216 `inside=0`，全部始于这次竖拖。横向右滑（槽位增益 229.2/233.72≈0.98）：16:51:44 `trans=(672,-10) v=3000`、16:51:52 `trans=(825,-31)`、16:52:04 `trans=(892,-25) samples=10`（0.13s 走 892pt，屏宽仅 440pt）→ settle `4→1.12→1`、`2→-0.82→0`，即“快右滑直接到最左”。普通态左滑焦点槽增益 0.34 → 误差按 1/(1−0.34)≈1.5 放大，卡片只走约一半手指距离（不跟手）。
+  - v1.0.214 按事件时间戳挑 16 条渲染历史（40/73 inside=0）、v1.0.215 改用当前 layer（176/216 inside=0）都仍是“用移动中的实时卡片几何反算 local”，闭环未断；v1.0.215 文档“C 精确抵消”假设被真机推翻。弹簧/`cardSpringActive`/`rubberDeckPos` 不是跳动根因（只在松手/端点执行）。
+- **快滑左右不对称**：`-applyDeckDragDX:` 无惯性预测（`deckPos=deckStart-dx/page`），`-settleDeckWithVelocity:` 仅 `v*0.12/page` 限 ±0.35 张；收缩态右滑还要先耗 80pt 展开 compactness，导致右滑一次跨 2–3 张、左滑每次一张。主人确认：慢拖跟手一张，快甩可翻多张，与 iOS 一致。
+- **弹簧拉伸**：`-rubberDeckPos:` 只在 `applyDeckDragDX` 最后一个 `else` 分支；收缩态最右继续左滑走 `raw>maxPos` 分支，`deckPos=maxPos`、`compactness` 已 1，两量都不变 → 左划不动。普通态左端 `raw<0` 直接进橡皮筋，且竖拖闭环下橡皮筋并非问题根因。
+- **收缩态 2 卡槽位**：`-deckSlotXForDelta:` `count==2` 的 `anchors[2]=0`（槽 5）、`anchors[3]=center`（槽 7）；桌面进入 2 卡和收缩态删槽 7 后剩 2 卡都是 `deckPos=1`（delta −1,0）→ 5,7。应用进入普通 2 卡 `deckPos=0` → 8,9。
 
 ## 2. 改动清单
 
 - **`Background/LCOSBackgroundView.m`**
-  - 删除 `LCOSCardPlacement` 的 16 条渲染历史（`_renderTimes/_renderCenters/_renderScales/_renderCount/_renderNext`、`recordRenderTime:center:scale:`、`transformAtTime:center:scale:`）及 `renderCard:` 里的历史写入；`-convertBridgePointU:...` 直接用 `placement.task.layer.position` 与 `layer.transform.m11`（当前最近一次渲染的 transform）。
-  - 依据与防线：`motionTick` 先 drain 整批再帧尾 `renderCards`，整批触摸都由系统用同一份最近 transform 换算，宿主用同一 transform 反算时 C 精确抵消；`layoutSubviews` 在 `batchingInput` 时只置 `needsRender` 不渲染，确保一批内 transform 不变。`BG bridge map` 继续作判据（期望 `inside=1`、screen 在屏内/卡内）。
-  - 普通态左滑入收缩：`settleDeckWithVelocity:samples:` 中 `count>=3 && target==maxPos` 时，`compactnessStart<0.35`（普通态起手）→ `compactTarget=1.0`；`compactnessStart>=0.35`（收缩态起手）沿用 `compactness>=0.35 ?1:0`；其他情况/两张态/一张态 → 0。日志补 `toCompact=%.2f`。
-  - 两张态槽位：`deckSlotXForDelta:` 的 `count==2` 分支改 `anchors[2]=0.0`（delta -1 → 槽 5=1 左缘）、`anchors[3]=center`（槽 8=0=7 居中）、`anchors[4]=center+spacing`（槽 9=299.38）；按 deckPos 得位：应用进入普通 2 卡 deckPos=0 → 8,9；桌面进入/收缩删到 2 卡 deckPos=1 → 5,7；1 卡仍居中（0 槽）。`applyDeckDragDX` 对 `count<=2` 直接 `deckPos = rubberDeckPos(raw)`（跳过 compactness 展开，消除 80pt 死区）；删卡后 `count<=2` 时 `targetCompact=0`。
-  - 删卡补位动画：`LCOSCardPlacement` 增加 `reflowFromRect/reflowFromRectValid/reflowFromAlpha`；`removeTaskFromCards:` 删除前记录每张剩余卡当前 `cardRect`（连续接管未结束的补位），删后算 newFocus/targetCompact 并**直接落终态** `deckPos/compactness`，置 `reflowActive=YES; reflowDuration=0.40`；删除 `reflowFromDeckPos/reflowFromCompactness` 与 deckPos/compactness 补位动画分支。`renderCards` 对 target rect 与 `reflowFromRect` 按 0.40s easeInOutCubic 做 x/y/w/h 混合（`LCOSRectLerp`），`renderCard:` 同步混合 alpha；标签/shield/scale 全部由混合 rect 推导；补位结束 motionTick 清 flag 并记 `BG reflow end`。`ingestTouchPhase` Began 不再硬切 `reflowActive`（保持自然收尾，deckPos 已是终态）；`prepareForTaskActivation`/`resetInteractionState` 清 reflow；`logCardGeometryIfNeeded` 在补位期间跳过。
-  - 日志：新增 `BG reflow end remain=… focus=… t=…`，`BG remove card animated … toCompact=…`、`BG deck settle … toCompact=…`；保留 `BG bridge map`、`BG gesture end`、`BG tap`、`BG card drag`。
-- **`RELEASE_VERSION`=1.0.215；`RELEASE_NOTES.md` 整文件替换；`docs/` 同步。**
+  - 删除桥绝对反算路径 `-convertBridgePointU:...`、`-hitPlacementForPoint:bridgePlacement:`、`-applyDeckDragDX:`、`-rubberDeckPos:`、`-applyActiveDragWithDX:dy:`、`cardRectForDelta:`、`aspectForTask:`；`-ingestBridgePhase:` 只按 hash 找来源卡片并把归一化 `u/v` 交给统一输入状态机，不再计算屏幕绝对点。
+  - **锚点误差跟手**：新状态 `anchorIndex/anchorLocalU/anchorLocalV/anchorStartCenter`。起手记录来源卡片与客盾本地锚点 (u0,v0)；锁轴后每个桥事件按 `err=(local-anchor)*当前卡片宽/高` 计算手指在卡上的锚点偏差，卡片向偏差方向移动 `0.5×err`（单事件上限 40pt）。竖向 `-applyActiveDragWithFingerPoint:...` 累加 `dragOffsetY`；横向将“让抓住的卡片中心落到手指处”的目标中心 X 用二分反解为连续状态 `u`（见下），不再读 `task.layer.position/transform.m11`。宿主裸触摸仍用屏幕位移，走同一连续状态。
+  - **连续状态 `u`**：新状态 普通态 `u=deckPos∈[0,maxPos]`，收缩态 `u=maxPos+compactness∈(maxPos,maxPos+1]`（`maxDeckU`）；`cardRectForIndex:deckPos:compactness:` 纯函数、`layoutCenterXForIndex:u:`、`uForIndex:centerX:` 二分、`applyDeckU:overscroll:`；`deckSlotXForDelta:compactness:` 拆出 compactness 参数。拖动中卡片 1:1 跟手，收缩态进入/退出也沿同一连续状态。
+  - **松手惯性（iOS 式）**：`-settleDeckWithVelocity:samples:` 用 UIKit `UIScrollView` 默认 `decelerationRate=0.998/ms` 的滑行时间常数 `T=d/(1-d)/1000≈0.499s`：`targetFloat = u − v.x×T/page`（page=0.78×卡宽=233.72pt），`target=round(clamp(targetFloat,[0,maxPos]))`；`|v|≥300pt/s` 的甩动至少翻一张（方向对称），慢拖按最近页吸附。普通态左滑到最后一卡（`d>=maxPos` 且 `v.x<=0`）仍进收缩态；收缩态右甩至少退回一张；左/右端越界按端点规则回弹。
+  - **弹簧拉伸独立状态**：新增 `deckOverscrollX/deckOverscrollTargetX`，视觉位移不混进 `deckPos`。普通态在 1–4 槽之间拖动无橡皮筋；左端（`u=0`，含两张态 8,9）继续右滑整排右拉、松手回 8,9；收缩态最右（`u=maxPos+1`）继续左滑时槽 5 卡片（delta −2）钉在 x=0，槽 6/7 向左拉伸（阻尼 0.45、上限 200pt），松手 `compactnessTarget=1→0、deckPos=maxPos`，回弹到普通态槽位（5 号卡固定成普通 1 号 x=0，6/7 回普通 2/3 号；最右端无下一张，4 号空）。滑块动画在 `motionTick` 的 settle 分支同时推进 `deckPos/compactness/deckOverscrollX`。
+  - **两卡槽位**：`deckSlotXForDelta:compactness:` `count==2` 的 `anchors[2]=kLCOSCompactMiddleX(13)`（槽 6）；`anchors[3]=center`（槽 7/8）、`anchors[4]=center+229.2`（槽 9）；应用进入 2 卡仍 8,9，收缩态 2 卡/删槽 7 后剩 2 卡为 6,7。
+  - **日志**：新增 `BG touch begin … anchor=(u,v) u=…`、`BG gesture lock … u=…`、`BG gesture end … anchorErr=(…,…) u=… over=…`、`BG deck settle … u=…->… coast=… over=… leftOver=… rightOver=…`；保留 `BG tap`、`BG card drag y/v/samples/remove`、`BG reflow end`、`BG remove card animated`、`BG bridge stale/unmapped`。
+- **`RELEASE_VERSION`=1.0.216；`RELEASE_NOTES.md` 整文件替换；`docs/` 同步**（INDEX/01/02/03/05，05-history 补 v1.0.215 真机失败结果与 v1.0.216 条目）。
 
 ## 3. 删除清单
 
-- `Background/LCOSBackgroundView.m`：删除 16 条渲染历史相关 ivar/方法/写入（`recordRenderTime:center:scale:`、`transformAtTime:center:scale:`、`kLCOSCardRenderHistory`）；删除 `reflowFromDeckPos/reflowFromCompactness` 及 deckPos/compactness 补位动画路径；删除旧 `count==2` 的 `anchors[2]=center-spacing` 与过期注释；删除 `removeTaskFromCards` 中提前写 `self.compactness = targetCompact` 的写法；删除 ingest Began 里的 `self.reflowActive = NO`。
-- 未改：后台五层门禁（同/跨进程门禁、客盾接住、触摸幕、冻结识别器、0.5s 心跳）、`LCOSBackgroundTouchBridge` 保序环协议、卡片视觉规格（除两张态槽位）、`LCOSShellController` 进退场/回调/边缘手势、启动时间轴/圆角/图标跟飞/导航条/桌面层序、弹簧/橡皮筋；冷启动 `fullscreen corner confirm` 首次 mismatch、`main stall`、原生后台不在本版范围。
+- `Background/LCOSBackgroundView.m`：删除 `convertBridgePointU:v:windowSize:hash:outScreen:outPlacement:`、`hitPlacementForPoint:bridgePlacement:`、`applyActiveDragWithDX:dy:`、`applyDeckDragDX:`、`rubberDeckPos:`、`cardRectForDelta:index:task:`、`aspectForTask:`、`kLCOSCompactTravel`、`deckSlotXForDelta:` 单参数版；删除 `layoutSubviews` 里“整批换算同一 transform”的过期注释、`convertBridgePointU` 上方“C 精确抵消”注释。
+- 未改：后台五层门禁与 `LCOSBackgroundTouchBridge` 保序环协议、卡片视觉规格（除两卡槽位）、删卡 `reflowFromRect` 0.40s 补位、`LCOSShellController` 进退场/回调/边缘手势、启动时间轴/圆角/图标跟飞/导航条/桌面层序；竖拖取消的 `cardSpringActive` 0.45s 回弹保留。
 
 ## 4. 判据日志
 
-- `BG bridge map hash=… local=(…) screen=(…) srcCard=… hitCard=… inside=… t=…`（前 40 条＋inside=0 必打；期望 inside=1、screen 在屏内/卡内）
-- `BG gesture end source=… trans=(…) samples=… v=(…) cancelled=… t=…`（trans 与 v 同向、无 ±3000 噪声）
-- `BG deck settle pos=… -> … v=… samples=… count=… pose=… compact=… toCompact=…`
-- `BG remove card animated remain=… focus=… pose=… removed=… toCompact=…`、`BG reflow end remain=… focus=… t=…`
-- 保留 `BG card drag y=… v=… samples=… remove=…`、`BG tap x=… y=… card=… source=… t=…`、`BG touch begin …`、`BG gesture lock …`、`BG bridge stale/gap/bad record`
+- `BG touch begin source=bridge x=… y=… card=1 hash=… anchor=(u,v) u=… t=…`
+- `BG gesture lock axis=deck|card trans=(…) delay=…ms u=… t=…`
+- `BG gesture end source=bridge trans=(…) samples=… v=(…) anchorErr=(dx,dy) u=… over=… cancelled=0 t=…`（期望 `anchorErr` 收敛到 0 附近，`|trans|` 不超屏，v 与 trans 同向、无 892/±3000 假值）
+- `BG deck settle pos=… -> … v=… samples=… count=… pose=… compact=… toCompact=… u=…->… coast=… over=… leftOver=… rightOver=…`（快甩 coast 按 0.499s×v/233.72 换算，目标页在 [0,maxPos] 或收缩态）
+- `BG touch begin source=host …`、`BG card drag y=… v=… samples=… remove=…`、`BG tap x=… y=… card=… source=…`、`BG bridge stale/unmapped`、`BG reflow end`、`BG remove card animated`
 
 ## 5. 待真机验证
 
-- 8+ 卡普通态左滑一次：松手后直接进入收缩态 5,6,7（不是停在普通 1,2,3）；日志 `BG deck settle … toCompact=1.00`。
-- 桌面进入后台剩 2 卡：第一张在 5 号槽 x=0 完整可见、第二张在 7 号槽居中；收缩 3 卡删 7 以外剩 2 卡同样 5,7；应用进入 2 卡仍 8,9；1 卡仍 0。
-- 删卡补位：右侧卡保持原地（整段位移 ≤2pt），左侧卡 0.40s 平滑右移一槽，无首帧跳变（旧实现 4 号卡 229pt 跳）；`BG reflow end` 出现。
-- 任意方向慢拖/快甩：卡片中心逐帧连续跟手、无反向抖动；`BG bridge map` `inside=0` 接近 0、screen 不越屏；`BG gesture end` trans 与 v 同向且量级合理（无 ±3000 假值）；松手只吸附一次。
-- 点卡回应用/点空白退场/上滑关闭（等 closeTask 确认才删卡、不播宿主原生翻页）/右缘回桌面/删卡/关最后任务/圆角/标签/进场不回归；无 `APP touch` 穿透。
+- 竖拖卡片慢拖、快拖、松手取消：卡片跟手不上下跳；`BG gesture end anchorErr` 收敛到 ≤0.05，无 local 夹 0/956 的持续大偏差；松手取消回位约 0.45s；上滑关闭阈值 `dy<-100 或 vy<-800` 不误触发。
+- 横向普通态慢拖/慢滑：抓住的卡片 1:1 跟手，松手按最近页吸附（慢拖一张）；左右方向对称；无 `trans` 超屏或 `v=±3000` 假值。
+- 快甩：左/右快速甩动按速度可翻多张（0.499s×v/page），速度越快翻得越多，但不超过 0..maxPos/收缩态；`BG deck settle` 的 `coast` 与目标页和录屏逐帧一致；不再出现“快右滑直接最左、快左滑一张张”。
+- 收缩态：普通态左滑到最后一卡仍进 5,6,7；收缩态右滑退出普通；收缩态最右再左滑：槽 5 卡片 x=0 固定，6/7 向左拉伸，松手回弹到普通槽位（5→普通 1 号、6/7→普通 2/3 号）；左端两张态 8,9 继续右滑拉伸回 8,9；普通态 1–4 槽拖动无橡皮筋。
+- 两卡：桌面进入 2 卡与收缩态删槽 7 后剩 2 卡显示 6,7（左卡 x=13 露 13pt）；应用进入 2 卡仍 8,9；1 卡居中。
+- 不回归：点卡回应用/点空白退场/上滑关闭/右缘回桌面/删卡 0.40s 补位/圆角/标签/进场/门禁五层。
