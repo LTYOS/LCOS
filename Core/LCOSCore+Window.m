@@ -446,9 +446,11 @@ static void LCOSWindowSendEventGate(id self, SEL _cmd, UIEvent *event) {
 
 // 卡片上的手指落在客应用自己的窗口里（空白处进 LCOSPassThroughWindow，卡片区进客进程
 // UIWindow），宿主任何视图都接不到。客进程用一块透明接收层接住它——应用仍然收不到
-// 任何事件——把阶段和归一化坐标写进固定槽二进制记录（LCOSBackgroundTouchBridge）；
-// 宿主后台页的显示链接每帧读取，驱动同一套手势。v1.0.213 起不再写文本行、不再发
-// Darwin 通知：没有通知合并/主队列排队/半行解析，结束阶段也不再依赖通知是否送达。
+// 任何事件——把阶段和归一化本地坐标写进本应用专属槽的环形记录（LCOSBackgroundTouchBridge）；
+// 宿主后台页的显示链接每帧读取槽头表与新记录，按 seq 顺序消费全部事件，再按来源卡片
+// 的 center/scale 把本地坐标还原为屏幕坐标驱动同一套手势。v1.0.214 起不再写文本行、
+// 不再发 Darwin 通知，也不再用单槽覆盖写（Began/Moved/Ended 同帧批量也不会互覆盖）。
+// 注意：u/v 是客窗 440×956 本地坐标（中心 220,478），不是宿主屏幕坐标。
 
 static uint32_t LCOSGuestBridgeHashString(NSString *text) {
     if (!text.length) return 0;
