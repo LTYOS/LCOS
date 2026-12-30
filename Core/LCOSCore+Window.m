@@ -13,13 +13,13 @@
 #import <unistd.h>
 #import "LCOSDataStore.h"
 #import "LCOSBackgroundView.h"
+#import "LCOSBackgroundTouchBridge.h"
 #import "LCOSPassThroughWindow.h"
 
 // 跨进程触摸桥：这几个函数与键在文件里先被用到，统一声明一次。
 static const void *kLCOSGuestShieldKey = &kLCOSGuestShieldKey;
 static UIView *LCOSGuestShieldForWindow(UIWindow *window);
 static void LCOSRemoveGuestShields(void);
-static void LCOSResetGuestBridge(void);
 
 // Transparent regions pass touches to the native host. Only an active shell's
 // background or actual navigation zone may consume touches.
@@ -357,8 +357,8 @@ static void LCOSGateNotificationCallback(CFNotificationCenterRef center, void *o
 void LCOSBackgroundGateHeartbeatBegin(void) {
     LCOSRemoteGateActive = NO;
     LCOSRemoteGateStamp = 0;
-    // v1.0.212：每轮后台开始先清桥文件和读偏移，防上一轮残行在下一轮被当成幽灵拖动事件。
-    LCOSResetGuestBridge();
+    // v1.0.213：后台触摸桥按会话开新环形并清空记录；旧文本桥/读偏移/残行清理一并删除。
+    LCOSBackgroundTouchBridgeHostBegin();
     LCOSPostGateNotification(LCOSGateOnNotification);
     if (LCOSGateHeartbeatTimer) return;
     LCOSGateHeartbeatTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *timer) {
@@ -374,7 +374,7 @@ void LCOSBackgroundGateHeartbeatEnd(void) {
     LCOSRemoteGateActive = NO;
     LCOSRemoteGateStamp = 0;
     LCOSPostGateNotification(LCOSGateOffNotification);
-    LCOSResetGuestBridge();
+    LCOSBackgroundTouchBridgeHostEnd();
     [[LCOSLogManager sharedManager] forceLog:@"Gate relay: host heartbeat end"];
 }
 
@@ -444,18 +444,11 @@ static void LCOSWindowSendEventGate(id self, SEL _cmd, UIEvent *event) {
 
 #pragma mark - 客进程触摸桥
 
-// 卡片上的手指落在客应用自己的窗口里（1.0.153 日志：空白处进
-// LCOSPassThroughWindow，卡片区进客进程的 UIWindow），宿主任何视图都接不到。
-// 客进程用一块透明接收层接住它——应用仍然收不到任何事件——把阶段和归一化坐标
-// 写进共享文件，再发一条固定名 Darwin 通知；宿主读到后驱动后台页的同一套手势。
-
-static NSString *const LCOSGuestTouchBridgeNotification = @"com.ltyos.lcos.guest.touch.bridge";
-
-static NSString *LCOSGuestTouchBridgePath(void) {
-    NSString *root = LCOSSharedStateRootDirectory();
-    if (!root.length) return nil;
-    return [root stringByAppendingPathComponent:@"touchbridge.dat"];
-}
+// 卡片上的手指落在客应用自己的窗口里（空白处进 LCOSPassThroughWindow，卡片区进客进程
+// UIWindow），宿主任何视图都接不到。客进程用一块透明接收层接住它——应用仍然收不到
+// 任何事件——把阶段和归一化坐标写进固定槽二进制记录（LCOSBackgroundTouchBridge）；
+// 宿主后台页的显示链接每帧读取，驱动同一套手势。v1.0.213 起不再写文本行、不再发
+// Darwin 通知：没有通知合并/主队列排队/半行解析，结束阶段也不再依赖通知是否送达。
 
 static uint32_t LCOSGuestBridgeHashString(NSString *text) {
     if (!text.length) return 0;
@@ -468,28 +461,19 @@ static uint32_t LCOSGuestBridgeHashString(NSString *text) {
     return hash;
 }
 
-// 行格式：阶段 哈希 u v 时间。时间取客进程自己的触摸采样时刻（与宿主同一套 uptime 时钟），
-// 宿主用它算速度；以前没有这一列，宿主只能拿收包时间，批量回传时全是假速度。
-static void LCOSGuestBridgeAppend(NSString *phase, CGPoint unit, CFTimeInterval time) {
-    NSString *path = LCOSGuestTouchBridgePath();
-    if (!path.length) return;
-    uint32_t hash = LCOSGuestBridgeHashString(NSBundle.mainBundle.bundleIdentifier ?: @"");
-    if (hash == 0) return;
-    NSString *line = [NSString stringWithFormat:@"%@ %u %.4f %.4f %.4f\n", phase, hash, unit.x, unit.y, time];
-    NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
-    if (!data.length) return;
-    int fd = open(path.fileSystemRepresentation, O_WRONLY | O_CREAT | O_APPEND, 0644);
-    if (fd < 0) return;
-    ssize_t written = write(fd, data.bytes, data.length);
-    (void)written;
-    close(fd);
-    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
-                                         (__bridge CFNotificationName)LCOSGuestTouchBridgeNotification,
-                                         NULL, NULL, true);
+static uint32_t LCOSGuestBridgeAppHash(void) {
+    static uint32_t hash = 0;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        hash = LCOSGuestBridgeHashString(NSBundle.mainBundle.bundleIdentifier ?: @"");
+    });
+    return hash;
 }
 
 // 只接住、不处理内容：命中自己，应用内容永远拿不到这根手指。
 @interface LCOSGuestTouchShield : UIView
+/// 只跟踪第一根手指；多指时其余手指忽略，避免两只手同时写同一槽。
+@property (nonatomic, weak) UITouch *trackedTouch;
 @end
 
 @implementation LCOSGuestTouchShield
@@ -498,29 +482,50 @@ static void LCOSGuestBridgeAppend(NSString *phase, CGPoint unit, CFTimeInterval 
     return self;
 }
 
-- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    [self forwardPhase:@"b" touch:touches.anyObject];
-}
-
-- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    [self forwardPhase:@"m" touch:touches.anyObject];
-}
-
-- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    [self forwardPhase:@"e" touch:touches.anyObject];
-}
-
-- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    [self forwardPhase:@"c" touch:touches.anyObject];
-}
-
-- (void)forwardPhase:(NSString *)phase touch:(UITouch *)touch {
+- (void)forwardTouches:(NSSet<UITouch *> *)touches phase:(LCOSBackgroundTouchPhase)phase {
+    UITouch *touch = nil;
+    if (phase == LCOSBackgroundTouchPhaseBegan) {
+        touch = touches.anyObject;
+        if (!touch) return;
+        self.trackedTouch = touch;
+    } else {
+        touch = self.trackedTouch;
+        if (!touch || ![touches containsObject:touch]) return;
+    }
     UIWindow *window = self.window;
-    if (!window || !touch) return;
+    if (!window || !touch) {
+        if (phase == LCOSBackgroundTouchPhaseEnded || phase == LCOSBackgroundTouchPhaseCancelled) {
+            self.trackedTouch = nil;
+        }
+        return;
+    }
     CGSize size = window.bounds.size;
     if (size.width < 1 || size.height < 1) return;
     CGPoint point = [touch locationInView:window];
-    LCOSGuestBridgeAppend(phase, CGPointMake(point.x / size.width, point.y / size.height), touch.timestamp);
+    LCOSBackgroundTouchBridgeGuestWrite(phase, LCOSGuestBridgeAppHash(),
+                                        point.x / size.width, point.y / size.height,
+                                        touch.timestamp, size);
+    if (phase == LCOSBackgroundTouchPhaseEnded || phase == LCOSBackgroundTouchPhaseCancelled) {
+        self.trackedTouch = nil;
+    }
+}
+
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    // 后台页只认单指：第二根手指落下不覆盖正在跟踪的第一根。
+    if (event.allTouches.count > 1) return;
+    [self forwardTouches:touches phase:LCOSBackgroundTouchPhaseBegan];
+}
+
+- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    [self forwardTouches:touches phase:LCOSBackgroundTouchPhaseMoved];
+}
+
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    [self forwardTouches:touches phase:LCOSBackgroundTouchPhaseEnded];
+}
+
+- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    [self forwardTouches:touches phase:LCOSBackgroundTouchPhaseCancelled];
 }
 
 @end
@@ -539,7 +544,10 @@ static UIView *LCOSGuestShieldForWindow(UIWindow *window) {
     shield.hidden = NO;
     shield.alpha = 1;
     shield.userInteractionEnabled = YES;
-    if (window.subviews.lastObject != shield) [window bringSubviewToFront:shield];
+    // 手指按住期间不重排子视图，避免触摸中途改层级触发取消。
+    if (!shield.trackedTouch && window.subviews.lastObject != shield) {
+        [window bringSubviewToFront:shield];
+    }
     return shield;
 }
 
@@ -551,104 +559,6 @@ static void LCOSRemoveGuestShields(void) {
             if (shield) [shield removeFromSuperview];
         }
     }
-}
-
-// 宿主：读到客进程写下的触摸阶段，交给后台页的同一套手势。
-static unsigned long long LCOSBridgeReadOffset = 0;
-
-static void LCOSHostApplyRelayedTouch(NSInteger phase, uint32_t hash, CGFloat u, CGFloat v, CFTimeInterval time) {
-    // 后台页实例由 core 挂在 overlay 窗口上（LCOSCore.m 统一写入），从这里取最稳。
-    UIWindow *overlay = [LCOSCore sharedInstance].overlayWindow;
-    if (![overlay isKindOfClass:LCOSPassThroughWindow.class]) return;
-    UIView *background = ((LCOSPassThroughWindow *)overlay).backgroundView;
-    if (![background isKindOfClass:LCOSBackgroundView.class] || !background.window) return;
-    [(LCOSBackgroundView *)background relayTouchPhase:phase hash:hash u:u v:v time:time];
-}
-
-// v1.0.212：只消费完整行（以最后一个 \n 为界），半行原样留给下一轮。
-// 旧实现用 fgets 读到半行也照样解析并把读偏移推过半行，残余被当新行 sscanf，
-// 可能解析出任意 phase（含 c 取消）和任意 u/v → 卡片上下左右突然跳。
-static void LCOSHostDrainGuestBridge(void) {
-    NSString *path = LCOSGuestTouchBridgePath();
-    if (!path.length) return;
-    const char *filePath = path.fileSystemRepresentation;
-    struct stat info;
-    if (!filePath || stat(filePath, &info) != 0) return;
-    unsigned long long size = (unsigned long long)info.st_size;
-    if (size < LCOSBridgeReadOffset) LCOSBridgeReadOffset = 0;
-    if (size == LCOSBridgeReadOffset) return;
-    if (size - LCOSBridgeReadOffset > 512 * 1024) {
-        // 积压过大：整段丢弃，避免从旧事件回放出幽灵拖动。
-        LCOSBridgeReadOffset = size;
-        return;
-    }
-    FILE *file = fopen(filePath, "r");
-    if (!file) return;
-    if (fseeko(file, (off_t)LCOSBridgeReadOffset, SEEK_SET) != 0) { fclose(file); return; }
-    size_t want = (size_t)(size - LCOSBridgeReadOffset);
-    char *buffer = malloc(want + 1);
-    if (!buffer) { fclose(file); return; }
-    size_t got = fread(buffer, 1, want, file);
-    fclose(file);
-    if (got == 0) { free(buffer); return; }
-    buffer[got] = '\0';
-    NSInteger lastNewline = -1;
-    for (size_t index = got; index > 0; index--) {
-        if (buffer[index - 1] == '\n') { lastNewline = (NSInteger)index; break; }
-    }
-    if (lastNewline <= 0) { free(buffer); return; }   // 只有半行：不推进偏移
-    char *cursor = buffer;
-    char *end = buffer + lastNewline;
-    static NSUInteger LCOSBridgeBadLineLogs = 0;
-    while (cursor < end) {
-        char *newline = memchr(cursor, '\n', (size_t)(end - cursor));
-        if (!newline) break;
-        size_t lineLength = (size_t)(newline - cursor);
-        if (lineLength > 0 && lineLength < 256) {
-            char line[256];
-            memcpy(line, cursor, lineLength);
-            line[lineLength] = '\0';
-            char phase[4] = {0};
-            unsigned int hash = 0;
-            double u = 0.0, v = 0.0, stamp = 0.0;
-            int fields = sscanf(line, "%3s %u %lf %lf %lf", phase, &hash, &u, &v, &stamp);
-            BOOL phaseOK = (phase[0] == 'b' || phase[0] == 'm' || phase[0] == 'e' || phase[0] == 'c');
-            BOOL valuesOK = isfinite(u) && isfinite(v) &&
-                u >= -0.0001 && u <= 1.0001 && v >= -0.0001 && v <= 1.0001;
-            if (fields >= 4 && phaseOK && hash != 0 && valuesOK) {
-                NSInteger state = 3;
-                if (phase[0] == 'b') state = 0;
-                else if (phase[0] == 'm') state = 1;
-                else if (phase[0] == 'e') state = 2;
-                LCOSHostApplyRelayedTouch(state, (uint32_t)hash, (CGFloat)u, (CGFloat)v,
-                                          fields >= 5 && stamp > 0 ? (CFTimeInterval)stamp : 0.0);
-            } else if (LCOSBridgeBadLineLogs < 12) {
-                LCOSBridgeBadLineLogs += 1;
-                [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                    @"BG relay bad line fields=%d phase=%@ len=%lu",
-                    fields, phaseOK ? [NSString stringWithUTF8String:phase] : @"?",
-                    (unsigned long)lineLength]];
-            }
-        }
-        cursor = newline + 1;
-    }
-    LCOSBridgeReadOffset += (unsigned long long)lastNewline;
-    free(buffer);
-}
-
-static void LCOSGuestBridgeCallback(CFNotificationCenterRef center, void *observer,
-                                    CFNotificationName name, const void *object,
-                                    CFDictionaryRef userInfo) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        LCOSHostDrainGuestBridge();
-    });
-}
-
-static void LCOSResetGuestBridge(void) {
-    LCOSBridgeReadOffset = 0;
-    NSString *path = LCOSGuestTouchBridgePath();
-    if (!path.length) return;
-    truncate(path.fileSystemRepresentation, 0);
 }
 
 @interface LCOSWindowGateLoader : NSObject
@@ -666,11 +576,6 @@ static void LCOSResetGuestBridge(void) {
         CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL,
                                         LCOSGateNotificationCallback,
                                         (__bridge CFStringRef)LCOSGateOffNotification, NULL,
-                                        CFNotificationSuspensionBehaviorDeliverImmediately);
-        // 客进程回传：卡片上的手指在那边被接住，写进共享文件后用这条通知唤醒宿主。
-        CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL,
-                                        LCOSGuestBridgeCallback,
-                                        (__bridge CFStringRef)LCOSGuestTouchBridgeNotification, NULL,
                                         CFNotificationSuspensionBehaviorDeliverImmediately);
         // 宿主心跳断了（崩溃、被杀）也不能把客应用锁死：2 秒收不到就自己解除。
         dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
