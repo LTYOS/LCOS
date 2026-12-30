@@ -7,9 +7,11 @@ extern CGFloat const LCOSSwitcherCardScale;
 
 typedef NSDictionary<NSString *, id> *LCOSCardInfo;
 
-/// 后台页（v1.0.213 全量重写）：卡片几何/动画由后台页内唯一 CADisplayLink 逐帧写 layer，
-/// 输入只有两条来源——宿主 UIPan 与自动轮询的客进程固定记录触摸桥（LCOSBackgroundTouchBridge）——
-/// 两条来源产出相同的原始样本，进同一个手势状态机，按按下点命中卡片/空白。
+/// 后台页（v1.0.214）：卡片几何/动画由后台页内唯一 CADisplayLink 逐帧写 layer。
+/// 输入两条来源——宿主裸触摸 touchesBegan/Moved/Ended/Cancelled（屏幕坐标）与客盾触摸桥
+/// （LCOSBackgroundTouchBridge 保序环，u/v 是客窗本地坐标；宿主按来源卡片 appHash 找到
+/// 该卡片事件时刻的 center/scale，还原成屏幕坐标）——两条来源统一进同一个手势状态机，
+/// 按按下点命中卡片/空白；未配对 Moved/Ended 不再当点击，点击只用按下点命中的卡片。
 @interface LCOSBackgroundView : UIView
 @property (nonatomic, copy) void (^onHome)(void);
 @property (nonatomic, copy) BOOL (^onActivateTask)(UIView *taskView);
