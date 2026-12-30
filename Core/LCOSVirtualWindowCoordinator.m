@@ -374,9 +374,17 @@ static NSString *LCOSApplyFinalGuestSettings(id settings, CGRect frame, UIEdgeIn
 
 static void LCOSLogGuestSettingsBeat(NSString *source, CGRect frame, UIEdgeInsets insets,
                                      CGFloat radius, NSString *applied) {
-    // 只有字段真的被改写才记一条；启动期间每次 FBScene update 都打一条会把日志淹掉。
+    // 只有字段真的被改写才记；同一 applied 掩码 0.5 秒内重复出现只留一条（v1.0.213）。
+    // 旧实现每次 FBScene update 都记一条，后台卡片每帧移动会打出 62–265 条/秒，
+    // 而 LCOSLogManager 每写一条都要全量重写 256KB JSON，主线程被拖慢并把触摸事件堆成跳变。
     if (!applied.length || [applied isEqualToString:@"none"]) return;
+    static NSString *lastMask = nil;
+    static CFTimeInterval lastLog = 0;
     CFTimeInterval beatNow = CACurrentMediaTime();
+    BOOL sameMask = (lastMask && [lastMask isEqualToString:applied]);
+    if (sameMask && beatNow - lastLog < 0.5) return;
+    lastMask = [applied copy];
+    lastLog = beatNow;
     [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
         @"LCOS Window: guest settings beat source=%@ frame=%@ insets=%@ radius=%.1f applied=%@ t=%.3f",
         source ?: @"-", NSStringFromCGRect(frame), NSStringFromUIEdgeInsets(insets),
