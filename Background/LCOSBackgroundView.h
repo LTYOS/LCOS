@@ -7,11 +7,12 @@ extern CGFloat const LCOSSwitcherCardScale;
 
 typedef NSDictionary<NSString *, id> *LCOSCardInfo;
 
-/// 后台页（v1.0.217）：卡片几何/动画由后台页内唯一 CADisplayLink 逐帧写 layer。
+/// 后台页（v1.0.218）：卡片几何/动画由后台页内唯一 CADisplayLink 逐帧写 layer。
 /// 输入两条来源——宿主裸触摸 touchesBegan/Moved/Ended/Cancelled（屏幕坐标）与客盾触摸桥
-/// （LCOSBackgroundTouchBridge 保序环，u/v 是客窗本地归一化坐标）。v1.0.217 起桥记录按帧
-/// 收批、批内只用同一份帧初几何，拖动每帧只提交一次；帧级 PD 跟踪器把锚点误差转成手指位移，
-/// 横向用均匀 page + 抓卡补偿（不再反解槽位），松手 T=0.30s 惯性并快照过渡到目标槽位。
+/// （LCOSBackgroundTouchBridge 保序环，u/v 是客窗本地归一化坐标）。v1.0.218 起桥记录按帧
+/// 收批、拖动每帧只提交一次；手指位移 = 事件时刻自己的位移历史 + 客盾 local 误差（绝对测量，
+/// 不积分误差）+ 有界延迟预测；横向连续槽位布局 + 抓到的卡 1:1；收缩态左滑是折叠翻页段；
+/// 左端才有橡皮筋；松手 T=0.30s 惯性并快照过渡到目标槽位。
 /// 未配对 Moved/Ended 不再当点击，点击只用按下点的来源卡片。
 @interface LCOSBackgroundView : UIView
 @property (nonatomic, copy) void (^onHome)(void);
