@@ -7,13 +7,12 @@ extern CGFloat const LCOSSwitcherCardScale;
 
 typedef NSDictionary<NSString *, id> *LCOSCardInfo;
 
-/// 后台页（v1.0.218）：卡片几何/动画由后台页内唯一 CADisplayLink 逐帧写 layer。
-/// 输入两条来源——宿主裸触摸 touchesBegan/Moved/Ended/Cancelled（屏幕坐标）与客盾触摸桥
-/// （LCOSBackgroundTouchBridge 保序环，u/v 是客窗本地归一化坐标）。v1.0.218 起桥记录按帧
-/// 收批、拖动每帧只提交一次；手指位移 = 事件时刻自己的位移历史 + 客盾 local 误差（绝对测量，
-/// 不积分误差）+ 有界延迟预测；横向连续槽位布局 + 抓到的卡 1:1；收缩态左滑是折叠翻页段；
-/// 左端才有橡皮筋；松手 T=0.30s 惯性并快照过渡到目标槽位。
-/// 未配对 Moved/Ended 不再当点击，点击只用按下点的来源卡片。
+/// 后台页（v1.0.219）：卡片几何/动画由后台页内唯一 CADisplayLink 逐帧写 layer。
+/// 输入唯一来源是宿主裸触摸 touchesBegan/Moved/Ended/Cancelled（屏幕坐标）：后台期间宿主 overlay
+/// 窗口提到客卡窗口之上，卡片与空白触摸都进后台页，1:1 直接跟手，不再有客盾 local 闭环/预测/桥。
+/// 横向连续槽位布局 + 抓到的卡普通/收缩段 1:1；左端弹簧为抓卡跟手+其余卡 0.45×阻尼拉开；
+/// 收缩态左滑按普通翻页的 delta 位移折叠（5 淡出、6 缩到 5、7 缩到 6）并可贴边再缩；
+/// 松手 T=0.30s 惯性并快照过渡到目标槽位；点击只用按下点命中的卡片/空白。
 @interface LCOSBackgroundView : UIView
 @property (nonatomic, copy) void (^onHome)(void);
 @property (nonatomic, copy) BOOL (^onActivateTask)(UIView *taskView);
