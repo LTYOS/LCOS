@@ -1,56 +1,50 @@
-# LCOS v1.0.219
+# LCOS v1.0.220
 
-主题：**后台卡片改用宿主原始屏幕触摸（后台期间把宿主 overlay 临时提到客卡窗口之上，整条客盾触摸桥/预测/参考帧删除）；左端弹簧改抓卡跟手＋其余卡阻尼拉开；收缩态左滑按普通翻页 delta 折叠（5 淡出、6 缩到 5、7 缩到 6）并可贴边再缩。**
+主题：**后台门禁关闭任务视图层树 `allowsHitTesting`（托管场景 CALayerHost 不再截走卡片触摸，卡片/空白都走宿主原始触摸）；左端弹簧按锚点卡 1:1 + 其余卡 0.45×阻尼；收缩态左滑终点全部叠到槽 5（5 淡出、6/7 同槽同位旧 5 号大小）；拖动改为显示链接每帧渲染一次。**
 
 ## 1. 根因
 
-v1.0.218 真机反馈：左右/上下滑动卡片跳动；空白背景处滑动正常不跳；最左端右滑弹簧两张卡同步滑；收缩态左滑不像普通翻页（5 不淡出、6/7 不缩小）。三份日志（5 张卡）确认：
+v1.0.219 真机反馈：后台页卡片上下左右滑动没有反应、空白背景滑动正常；最左端弹簧两张卡仍同步拉伸；最右端收缩左滑 6 盖住 5 后 7 没盖到槽 5（视觉仍是两张卡）；滑动掉帧。结合日志、LiveContainer `MultitaskSupport` 与 `ref/LC-SS-widget-export` 源码确认：
 
-- **卡片跳动根因**：v1.0.218 用“事件时刻自己的渲染位移历史 ref + 客盾 local 误差”做绝对测量，再加 `v×lat` 预测。客盾 local 是系统按卡片当时的屏幕 transform 换算的，闭环仍然存在；日志 log1#70（page 5 收缩态向左拖 1.13s）`BG track` n=1..67 的显示位移 X 从 −11 一路放大到 −2454/+865，`page` 在 6.00/1.30/1.89/2.56 间跳，`err` 反复夹在 +96/−204（锚点 u0=0.68，正好是 local u=1/0，卡片离手指太远被系统夹取），最终 `trans=(-743,60) v=(-3000,73)`；log1#155 `D=(297,80)` 但 `v=(-362,28)` 反号。量化：按 2 帧延迟，只要 ref 比真实换算帧旧 1 帧，递推 `X_n=X_ref+e` 特征根就在单位圆外（仿真 300/1000pt/s 误差涨到 1600–4700pt），预测再把前导喂回几何，增长更快。客盾 local 作为位置反馈本身不可靠（帧不对齐 + 0/1 夹取）。
-- **空白为何正常**：空白触摸走宿主 `LCOSPassThroughWindow` 的裸触摸，坐标就是屏幕坐标，开环 1:1、不依赖卡片几何；log2 的 23 次空白手势全部稳定（`trans=D`，无 `BG track`）。卡片触摸则落在客应用自己的 UIWindow（日志卡片触摸的 `Gate: hit bridged win=UIWindow level=0` 来自客进程，空白触摸走宿主 `LCOSPassThroughWindow`）：宿主 overlay（level 100）在客卡窗口下面，所以卡片只能靠客盾写 local 再反算，闭环由此产生。宿主 `LCOSEdgeWindow` 在 level Alert−1=1999 能在全屏应用上接右缘触摸，证明更高层级的宿主窗口可以盖过客卡窗口——把后台 overlay 临时提到 Alert−2=1998 就能让卡片触摸直接进宿主，与空白同路径。
-- **最左端“同步滑动”**：`-applyDeckProgressFromFinger` 在 `rawPage<0` 只算 `deckOverscrollX=0.45×excess`，`-displayRectForIndex:` 越界时对包括抓卡在内的所有卡叠同一个量并跳过 `anchorLiftActive`；log3 page 0 右拖 `D=138/209/206/166/235/274`→`over=62/94/93/75/106/123`，两张可见卡位移完全相同，抓卡不跟手也没有相对拉伸。
-- **收缩态左滑不对**：v1.0.218 折叠段（`compactness 1→2`）只改 x（6:13→0、7:70.18→13），`-cardRectForIndex:` 高度与 `renderCards` 的 alpha/标签 delta 仍按固定 `index−deckPos`；所以 5 不淡出、6/7 不缩到前一张大小。log1#40/#55 只看到 page 5→6.00 的少量位移。
+- **卡片滑动无反应**：v1.0.219 把宿主 overlay 提到 `UIWindowLevelAlert−2=1998`（日志有 `BG touch capture active=1 level=1998`、`LCOSPassThroughWindow:1998`），但日志里 37 次卡片区触摸仍在客进程触发 `Gate: hit bridged win=UIWindow level=0`（pid 50724/50723/50712），宿主只收到空白区触摸（20 多次 `BG touch begin source=host … card=0`，`y=820–895`）。原因不在窗口层级：LiveContainer 用 `_UISceneHostingController` 托管客场景（`AppSceneViewController.m:158-166`，`contentView = hostingController.sceneViewController.view`），客场景的 `CALayerHost` 在 **Core Animation 命中层**就能拿到触摸，即使宿主已关窗口/容器/手势识别器/盖了触摸幕。`ref/LC-SS-widget-export/LCOrbit/Core/LCOrbitTaskSwitcher.m:123-131` 的 `LCOrbitTaskPlacement -suppressLayerInput` 就是对此：`A hosted scene can receive touches at its Core Animation context even when the enclosing UIKit view has userInteractionEnabled=NO.` 它给 `view.layer` 和所有 `CALayerHost` 子层设 `allowsHitTesting=NO`，随后 `OverviewWindow`（Normal+80）就能接住全部卡片手势。LCOS v1.0.219 从没关过层命中，又把客盾改成纯吸收层，所以卡片触摸被客盾吞掉，所有方向无反应。
+- **最左端弹簧同步**：卡片触摸被吞后唯一能触发弹簧的是空白区拖动；空白起手横向拖动 `anchorLiftActive=NO`，`displayRectForIndex:` 给所有卡叠同一个 `deckOverscrollX=0.45×excess`（日志 page 0 空白 `trans=(256,14) over=115`），两张卡位移相同。需要给左端弹簧单独选锚点卡：抓卡就是该卡，空白起手取按压点横向覆盖/最近的可见卡。
+- **收缩折叠 7 没盖槽 5**：v1.0.219 `compactness 1→2` 用 `d=index−deckPos−(compactness−1)` 的收缩槽位表，终点 5 x=0/高−20/alpha0、6 x=0/高−20/alpha0.8、**7 x=13/高−10/alpha1**，所以 7 停在槽 6（13pt 露出），视觉是两张卡。主人要 7 也到槽 5/x=0 并同样缩到旧 5 号大小（高−20），三张同槽同位、5 淡出后只露最上层 7。
+- **掉帧**：v1.0.219 `touchesMoved` 每次事件直接 `requestRender` → `renderCards`（立即写全部卡片 layer/标签/alpha/z），触摸频率与显示帧不对齐时一帧多次渲染；`motionTick` 开头还把 `needsRender` 清零，直接置脏标记会被吞。另 overlay 提 1998 增加全屏高等级透明窗口合成。
 
 ## 2. 改动清单
 
-- **`Core/LCOSCore+Window.m`、`Core/LCOSCore+Private.h`、`Background/LCOSShellController.m`**
-  - 新增 `-[LCOSCore setBackgroundTouchCaptureActive:]`：后台展示时 `overlayWindow.windowLevel = UIWindowLevelAlert - 2`（1998，高于客卡窗口、低于 `LCOSEdgeWindow` 1999 与系统弹窗 2000），关闭时恢复 `UIWindowLevelNormal + 100`；日志 `BG touch capture active=1|0 level=… previous=…`。调用点：`presentBackground`（`isBackgroundVisible=YES`）、`onTaskPresented`、`finishHideBackground`、`applicationDidEnterBackground`、`dealloc`。
-  - `LCOSPassThroughWindow.hitTest` 后台分支（`isBackgroundVisible`→返回 switcher）现在同时覆盖卡片区与空白区；更新注释。
-  - 删除跨进程触摸桥 `Core/LCOSBackgroundTouchBridge.{h,m}`；`LCOSBackgroundGateHeartbeatBegin/End` 不再开/关桥文件；`LCOSGuestTouchShield` 改为纯吸收层（`hitTest` 返回自己，不再跟踪手指、不再写文件）；删除客盾里的 FNV hash/桥写逻辑。
 - **`Background/LCOSBackgroundView.{h,m}`**
-  - 删除整条桥输入：`motionTick` 的 `LCOSBackgroundTouchBridgeHostDrain`/batch、`ingestBridgeBatch:`、`commitBridgeDragForFrameWithLocalU:localV:eventTime:predict:`、`bridgeLocalDisplacementU:v:`、`lookupDragGeometryAtTime:outX:outY:`、`recordDragGeometryAtTime:`、`dragGeomTimes/X/Y`、`bridgePending*`、`touchFromBridge`、`anchorLocalU/V`、预测常量/状态、`BG track` 日志、卡片哈希表（`appHash`/`placementForHash`/`appHashForTask`/`LCOSBackgroundBridgeHashString`）与 `batchingInput`。
-  - 统一输入为宿主原始触摸：`ingestTouchPhase:point:time:` 只收屏幕坐标；`trackFingerX/Y = point − touchOrigin` 直接 1:1；速度样本用相对屏幕位移+触摸时间戳（80–120ms 窗、±30ms 最小跨度、±3000）；点击用按下点 `placementAtPoint:`；卡片与空白都走同一套轴锁/拖动/落点。`BG touch begin source=host card=0|1`、`BG gesture end source=host trans=… samples=… v=… page=… over=… squeeze=… cancelled=…`、`BG tap … source=host`。
-  - 左端弹簧：`displayRectForIndex:` 对抓卡保留 `anchorLiftActive`（`anchorStartRect+trackFingerX` 1:1，不再被 `deckOverscrollX` 分支覆盖），其余卡 `cardRectForIndex(p=0)+deckOverscrollX`（0.45×excess，上限 200pt）；空白起手（无抓卡）仍整排阻尼平移；松手 `leftOverscroll` 回 page 0，0.35s settle。
-  - 收缩态折叠：`deckSlotXForDelta:compactness:` 在 `compactness>1` 用 `shifted = delta − (compactness−1)` 的收缩锚点（`compactSlotXForAnchoredDelta:`）；`cardRectForIndex:` 高度与 `renderCards` 的 alpha/z/标签 delta 也按 `d = index − deckPos − (compactness−1)`；`compactness=2` 时 5 号 d=−3（x=0、alpha 0、标签淡出）、6 号 d=−2（x=0、高 −20=旧 5 号大小、alpha 0.8）、7 号 d=−1（x=13、高 −10=旧 6 号大小、alpha 1）。
-  - 折叠段抓卡不再直接 1:1：`displayRectForIndex:` 用 `LCOSRectLerp(lifted, foldLayout, compactness−1)` 从抬起位置连续混到折叠布局，`renderCards` 的抓卡 delta 同步从 `anchorStartDelta` 混到 `d`；到 `compactness=2` 完全按折叠槽位/尺寸/透明度。
-  - 贴边再缩：`applyDeckProgressFromFinger` 在 `rawPage>maxU`（count≥3）算 `stackShrink=clamp(excess×0.45/60,0,1)`，`-stackShrunkenRect:` 以左缘、垂直中心缩最多 5%；`BG deck settle` 日志增 `squeeze=`；松手重置。
-  - `settleDeckWithVelocity:` 目标规则保持：普通落点 0…maxPos−1（count=3 为 maxPos）、收缩 maxPos+1、折叠 ≥0.5 页或 v≤−300 落普通 4 槽、否则回弹收缩 5,6,7；惯性 T=0.30s、`|v|≥300` 对称至少 1 页；左端越界回 0。
-  - 其它状态清理：`resetDragVisualState` 统一清 `deckDragging/anchorLiftActive/anchorStartRect/anchorStartDelta/deckOverscrollX/overscrollActive/stackShrink`；`batchingInput` 删除后 `requestRender`/`layoutSubviews`/`scheduleLabelRestore` 直接渲染。
-- **`RELEASE_VERSION`=1.0.219；`RELEASE_NOTES.md` 整文件替换；`docs/` 同步**（INDEX/01/02/03/05；05-history 回写 v1.0.218 真机反馈并新增 v1.0.219 条目）。
+  - **层命中门禁（核心）**：`refreshWindowBlockingForTasks:` 在窗口/容器/手势识别器之后增加第四道门：用 `NSSelectorFromString(@"allowsHitTesting")` / `setAllowsHitTesting:`（`respondsToSelector` 保护）递归遍历每个 task 的 `task.layer` 整棵子树，首次出现的层记入 `blockedLayers/blockedLayerValues`（`NSHashTable` 对象指针去重）并设 `NO`；每 0.12 秒巡检重复执行，新任务/新挂出的远程子层也会被关掉；新增时日志 `BG layer hit disabled=+N total=M classes=[…]`。`restoreBlockedWindows` 逐个恢复记录的 `allowsHitTesting` 原值并清空，日志 `BG layer hit restored layers=N`。任务视图自身 `task.userInteractionEnabled=NO`、窗口/容器/识别器/触摸幕/客盾吸收层全部保留。
+  - **左端弹簧锚点**：`lockAxisWithDX` 横向锁轴时确定 `springAnchorIndex/Valid`：抓卡拖动取抓到那张；空白起手用 page 0 槽位在屏幕内可见的卡，按按压点 `x` 落在可见段内/最近选取（重叠区按可见段中心距离选）。`displayRectForIndex:`：抓卡仍 `anchorStartRect+trackFingerX` 1:1；空白起手越界（`deckOverscrollX>0`）时锚点卡 = `cardRectForIndex(deckPos=0)+trackFingerX−touchStartU×pageDistance` 1:1，其余卡 = `cardRectForIndex(deckPos=0)+deckOverscrollX`（0.45×excess，≤200pt）；松手回 page 0，0.35s settle。`BG overscroll begin` 日志增 `anchor=…`。
+  - **折叠终点叠槽 5**：`-cardRectForIndex:deckPos:compactness:` 在 count≥3 且 `compactness>1` 时以 `t=compactness−1` 把每张卡从当前收缩槽位（5 x0/高−20、6 x13/高−10、7 x70.18/高0）连续插值到“槽 5、旧 5 号大小”（x=0、高−20，宽度等比）；`-deckSlotXForDelta:compactness:` 去掉旧 shifted-delta 折叠分支（`compactness` 夹到 1）。`renderCards` 仍按 `delta−=compactness−1` 计算 alpha/标签（终点 5 alpha0 且标签淡出、6 alpha0.8、7 alpha1；z 7>6>5），折叠终点三张同槽同位只露 7。抓卡进入折叠段仍从起手抬起 rect 按 `compactness−1` 连续混到折叠布局；`stackShrink`（继续左拖整叠最多再缩 5%）保留。松手规则不变。
+  - **渲染节流**：`touchesMoved` 不再 `requestRender`，只置 `self.needsRender=YES`；`motionTick` 改为开头先保存 `BOOL needsRender = self.needsRender; self.needsRender = NO;` 再处理各动画，帧尾统一 `renderCards` 一次。`touchesBegan/Ended/Cancelled` 与 settle/回弹仍按原路径渲染。
+  - 注释同步：头文件、`ingestTouchPhase`、`displayRectForIndex`、`renderCards`、`BG overscroll begin` 更新到 v1.0.220。
+- **`Core/LCOSCore+Window.m`、`Core/LCOSCore+Private.h`、`Background/LCOSShellController.m`**
+  - 删除 v1.0.219 的 `-setBackgroundTouchCaptureActive:` 及 5 处调用（present/onTaskPresented/finishHideBackground/applicationDidEnterBackground/dealloc）；`LCOSPassThroughWindow` 保持 `Normal+100`；`hitTest` 后台返回 switcher 的注释/逻辑更新为“层命中门禁关闭后整页触摸归 switcher”。客盾吸收层与心跳保留。
+- **`RELEASE_VERSION`=1.0.220；`RELEASE_NOTES.md` 整文件替换；`docs/` 同步**（INDEX/01/02/03/05；05-history 回写 v1.0.219 真机反馈并新增 v1.0.220 条目）。
 
 ## 3. 删除清单
 
-- 删除文件：`Core/LCOSBackgroundTouchBridge.h`、`Core/LCOSBackgroundTouchBridge.m`。
-- `Core/LCOSCore+Window.m`：删除 `#import "LCOSBackgroundTouchBridge.h"`、`LCOSBackgroundTouchBridgeHostBegin/End` 调用、`LCOSGuestBridgeHashString`/`LCOSGuestBridgeAppHash`、客盾 `trackedTouch`/`forwardTouches:phase:`/四个 touches 方法、`LCOSGuestShieldForWindow` 里对 `trackedTouch` 的判断。
-- `Background/LCOSBackgroundView.m`：删除 `#import "LCOSBackgroundTouchBridge.h"`、预测 6 个常量、`kLCOSDragGeomHistorySize`、`overscrollActive` 之外的两端越界数值旧逻辑（左端上限改 200 保留）、`anchorWidth/anchorHeight/anchorLocalU/anchorLocalV/measuredFingerX/Y/lastMeasuredX/Y/Time/predictedExtraX/Y/lastBridgeCommitTime/dragGeomTimes/X/Y/bridgePendingMove/U/V/Time/touchFromBridge/trackLogCount/gestureTrackLogCount/sourceMismatchLogCount`、方法 `ingestBridgeBatch:`、`commitBridgeDragForFrameWithLocalU:localV:eventTime:predict:`、`bridgeLocalDisplacementU:v:`、`lookupDragGeometryAtTime:outX:outY:`、`recordDragGeometryAtTime:`、`clearDragGeometryHistory`、`placementForHash:`、`appHashForTask:`、`LCOSBackgroundBridgeHashString`、`performTapOnPlacement:atPoint:bridge:` 的 bridge 参数；`batchingInput` 属性与所有使用点。
-- `Background/LCOSBackgroundView.h`：双输入/桥注释、`touchFromBridge` 说明删除，改为宿主原始触摸单一路径。
-- **`docs/`**：`01-architecture.md` 触摸桥/源码地图、`02-mechanisms.md` 后台交互契约与机制、`03-lessons.md` 第 28/29 条与已否决 7–10、`05-history.md`、`INDEX.md` 同步。
-- 未改：后台五层门禁（同/跨进程门禁、客盾吸收、触摸幕、冻结识别器、0.5s 心跳）、卡片静止槽位布局与视觉规格（普通 1–4、收缩 5,6,7、两张 6,7/8,9）、删卡 `reflowFromRect` 0.40s 补位、`LCOSShellController` 进退场/回调/边缘手势、启动时间轴/圆角/图标跟飞/导航条/桌面层序、惯性 T=0.30s 与 `|v|≥300` 规则；冷启动 `fullscreen corner confirm` 首次 mismatch、热启动 `main stall`、原生后台不在本版范围。
+- `Background/LCOSBackgroundView.m`：删除 v1.0.219 折叠的 shifted-delta `deckSlotXForDelta` 分支、旧 `springAnchorStartRect` 预留字段、`setBackgroundTouchCaptureActive` 相关注释；`touchesMoved` 的直接 `requestRender` 改为脏标记。
+- `Core/LCOSCore+Window.m`、`Core/LCOSCore+Private.h`：删除 `-setBackgroundTouchCaptureActive:` 方法/声明、`BG touch capture active=…` 日志与 1998 窗口层级注释；`Background/LCOSShellController.m`：删除 5 处 `setBackgroundTouchCaptureActive:` 调用。
+- **`docs/`**：`01-architecture.md` 后台触摸捕获/门禁段、`02-mechanisms.md` 后台交互契约与机制段、`03-lessons.md` 第 28/29 条与已否决、`05-history.md`、`INDEX.md` 同步为 v1.0.220（写明 v1.0.219 窗口层级方案被证伪、LCOrbit `allowsHitTesting` 参考结论）。
+- 未改：后台五层门禁中的窗口/容器/识别器/客盾吸收层、`LCOSBackgroundTouchBridge.{h,m}` 保持删除、卡片静止槽位布局（普通 1–4、收缩 5,6,7、两张 6,7/8,9）、删卡 `reflowFromRect` 0.40s 补位、`LCOSShellController` 进退场/回调/边缘手势、启动时间轴/圆角/图标跟飞/导航条/桌面层序、惯性 T=0.30s 与 `|v|≥300` 规则；冷启动 `fullscreen corner confirm` 首次 mismatch、热启动 `main stall`、原生后台不在本版范围。
 
 ## 4. 判据日志
 
-- `BG touch capture active=1 level=1998 previous=100 t=…`（后台展示）；`active=0 level=100 previous=1998`（退出后台）
-- `BG touch begin source=host x=… y=… card=0|1 page=… t=…`（卡片触摸现在也应是 `source=host card=1`）
+- `BG layer hit disabled=+N total=M classes=[CALayerHost …]`（后台门禁首次/新增层命中关闭）；`BG layer hit restored layers=N`（退出后台恢复）
+- `BG touch begin source=host x=… y=… card=0|1 page=… t=…`（卡片区应为 `card=1`；空白 `card=0`）
 - `BG gesture lock axis=deck|card trans=… delay=… page=…`
 - `BG gesture end source=host trans=(…) samples=… v=(…) page=… over=… squeeze=… cancelled=…`
-- `BG overscroll begin over=… page=…` / `BG overscroll end page=…`（只在最左端 p=0 右拉时出现）
+- `BG overscroll begin over=… page=… anchor=…` / `BG overscroll end page=…`
 - `BG deck settle pageStart=… page=… targetFloat=… targetPage=… toCompact=… fold=… squeeze=… v=… samples=… count=… pose=… over=… leftOver=… rightOver=…`
-- `BG deck settle end pos=… compact=…`；保留 `BG card drag y=… v=… samples=… remove=…`、`BG tap … source=host`、`BG reflow end`、`BG remove card animated`；不再有 `BG track`、`BG bridge *`、`Gate: hit bridged`（后台卡片触摸时）。
+- `BG deck settle end pos=… compact=…`；保留 `BG card drag y=…`、`BG tap … source=host`、`BG reflow end`、`BG remove card animated`；无 `BG track`、无 `BG bridge *`、无 `BG touch capture`。
 
 ## 5. 待真机验证
 
-- 后台卡片与空白触摸都显示 `BG touch begin source=host card=1/0`，日志出现 `BG touch capture active=1 level=1998`，客进程不再有卡片 `Gate: hit bridged`；退出后台后出现 `BG touch capture active=0 level=100`。
-- 横向/竖向慢拖、快拖、停住再松手：`BG gesture end trans` 与手指位移一致、无反向步、无页面来回跳；抓卡在普通态 1:1 跟手（中心误差 ≤2pt）；松手只吸附一次。
-- 最左端抓卡右拉：抓卡 1:1 跟手、其余卡 0.45×excess（±2pt），两卡间距被拉开，松手 0.35s 回 page 0；空白起手拖动仍整排 0.45×阻尼。
-- 收缩态左滑：5 号 alpha 0.8→0 且标签淡出；6 号 x 13→0、height 641→631（宽按比例）、alpha 1→0.8；7 号 x 70.18→13、height 651→641；三张叠在左侧后继续左拖整体再缩最多约 5%，松手 ≥0.5 页或左甩落普通 4 槽（count≥4 `targetPage=maxPos−1,toCompact=0`），否则回弹收缩 5,6,7。
-- 回归：点卡回应用/点空白回桌面/上滑关闭/右缘回桌面/删卡补位/两卡 6,7 与 8,9/门禁/标签/圆角；设置页与关闭失败弹窗不被遮挡、退出后台后窗口层级恢复。
+- 卡片恢复：后台展示后触摸卡片出现 `BG touch begin source=host … card=1`，客进程不再出现卡片 `Gate: hit bridged`；卡片横/竖慢拖、快拖、点卡回应用、卡片上滑关闭都响应。
+- 跟手/不跳：卡片拖动 `trans` 与手指位移一致、`page` 单调不往返；无惊跳/无回弹异常；`BG layer hit disabled` 首次列出层类名（预期含 `CALayerHost`），退出后台出现 `BG layer hit restored`，应用内触摸恢复。
+- 左端弹簧：抓卡右拉，抓卡 1:1 跟手、另一张卡 0.45×excess；空白起手右拉，按压点覆盖/最近的可见卡 1:1、其余卡 0.45×excess（`anchor=` 可在 `BG overscroll begin` 核对），松手 0.35s 回 page 0；两张卡不再同步平移。
+- 折叠：收缩态左拖，5 alpha 0.8→0 且标签淡出；6 x13→0、高 −10→−20；7 x70.18→0、高 0→−20；终点三张同槽同尺寸、只露 7；继续左拖整叠再缩最多 5%；过半页/左甩落普通 4 槽（count≥4 `targetPage=maxPos−1,toCompact=0`），否则回弹收缩 5,6,7。
+- 流畅度：一次拖动期间 `renderCards` 次数≈显示帧数，无同帧多次渲染；空白与卡片拖动都顺滑不掉帧。
+- 回归：点空白/右缘回桌面/删卡补位/两卡 6,7 与 8,9/门禁/圆角/设置与关闭失败弹窗；退出后台卡片缩回全屏后应用内按钮可点。
