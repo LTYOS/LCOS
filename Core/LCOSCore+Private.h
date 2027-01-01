@@ -105,7 +105,6 @@ FOUNDATION_EXPORT void LCOSBootStepFinish(void);
 - (void)registerGesturesOnOverlayWindow;
 - (void)installNativeDockGestureIfNeeded;
 - (BOOL)isBackgroundVisible;
-- (void)setBackgroundTouchCaptureActive:(BOOL)active;
 - (UIView *)navigationTouchZone;
 - (void)handleThreeFingerLongPress:(UILongPressGestureRecognizer *)gesture;
 - (void)showLauncherForDockInteraction;
