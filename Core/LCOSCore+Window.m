@@ -13,10 +13,9 @@
 #import <unistd.h>
 #import "LCOSDataStore.h"
 #import "LCOSBackgroundView.h"
-#import "LCOSBackgroundTouchBridge.h"
 #import "LCOSPassThroughWindow.h"
 
-// 跨进程触摸桥：这几个函数与键在文件里先被用到，统一声明一次。
+// 客进程门禁吸收层：这几个函数与键在文件里先被用到，统一声明一次。
 static const void *kLCOSGuestShieldKey = &kLCOSGuestShieldKey;
 static UIView *LCOSGuestShieldForWindow(UIWindow *window);
 static void LCOSRemoveGuestShields(void);
@@ -93,6 +92,8 @@ static void LCOSRemoveGuestShields(void);
     // 后台页：整页触摸都归 switcher，纯几何判断，不依赖子树里命中了谁。
     // 1.0.146 起不再要求 switcher 必须挂在本窗口：桌面搬进宿主窗口后这个前提
     // 会静默失效，那时的表现就是"后台卡片还能操作应用"。只要后台可见就交给它。
+    // v1.0.219 起后台期间 overlay 窗口临时提到 Alert-2（高于客卡窗口、低于右缘窗口与系统弹窗），
+    // 这里的整页触摸同时覆盖卡片区与空白区，卡片拖动不再经过客盾桥。
     if ([LCOSCore sharedInstance].isBackgroundVisible) {
         UIView *switcher = self.backgroundView;
         if (switcher && !switcher.hidden && switcher.alpha > 0.01) {
@@ -292,6 +293,20 @@ CGFloat const LCOSDesktopPageScale = 0.93;
     return self.nativeShell.isBackgroundVisible || self.lcosShell.isBackgroundVisible;
 }
 
+// v1.0.219：后台展示时把宿主 overlay 窗口临时提到客卡窗口之上（Alert-2，低于右缘手势窗口 Alert-1
+// 和系统弹窗 Alert），卡片与空白都走宿主原始屏幕触摸；退出后台恢复 Normal+100。
+- (void)setBackgroundTouchCaptureActive:(BOOL)active {
+    UIWindow *overlay = self.overlayWindow;
+    if (!overlay) return;
+    CGFloat target = active ? (UIWindowLevelAlert - 2.0) : (UIWindowLevelNormal + 100.0);
+    CGFloat current = overlay.windowLevel;
+    if (fabs(current - target) < 0.5) return;
+    overlay.windowLevel = target;
+    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+        @"BG touch capture active=%d level=%.0f previous=%.0f t=%.3f",
+        active ? 1 : 0, target, current, CACurrentMediaTime()]];
+}
+
 - (UIView *)navigationTouchZone {
     // 单一触摸面改为挂在内容窗口上的窗口级手势，overlay 不再交出任何触摸区。
     return nil;
@@ -357,8 +372,7 @@ static void LCOSGateNotificationCallback(CFNotificationCenterRef center, void *o
 void LCOSBackgroundGateHeartbeatBegin(void) {
     LCOSRemoteGateActive = NO;
     LCOSRemoteGateStamp = 0;
-    // v1.0.213：后台触摸桥按会话开新环形并清空记录；旧文本桥/读偏移/残行清理一并删除。
-    LCOSBackgroundTouchBridgeHostBegin();
+    // v1.0.219：后台触摸由宿主顶层窗口直接接管，不再开跨进程触摸桥。
     LCOSPostGateNotification(LCOSGateOnNotification);
     if (LCOSGateHeartbeatTimer) return;
     LCOSGateHeartbeatTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *timer) {
@@ -374,7 +388,6 @@ void LCOSBackgroundGateHeartbeatEnd(void) {
     LCOSRemoteGateActive = NO;
     LCOSRemoteGateStamp = 0;
     LCOSPostGateNotification(LCOSGateOffNotification);
-    LCOSBackgroundTouchBridgeHostEnd();
     [[LCOSLogManager sharedManager] forceLog:@"Gate relay: host heartbeat end"];
 }
 
@@ -442,92 +455,19 @@ static void LCOSWindowSendEventGate(id self, SEL _cmd, UIEvent *event) {
     LCOSWindowSendEventOriginal(self, _cmd, event);
 }
 
-#pragma mark - 客进程触摸桥
+#pragma mark - 客进程门禁吸收层
 
-// 卡片上的手指落在客应用自己的窗口里（空白处进 LCOSPassThroughWindow，卡片区进客进程
-// UIWindow），宿主任何视图都接不到。客进程用一块透明接收层接住它——应用仍然收不到
-// 任何事件——把阶段和归一化本地坐标写进本应用专属槽的环形记录（LCOSBackgroundTouchBridge）；
-// 宿主后台页的显示链接每帧读取槽头表与新记录，按 seq 顺序消费全部事件，再按来源卡片
-// 的 center/scale 把本地坐标还原为屏幕坐标驱动同一套手势。v1.0.214 起不再写文本行、
-// 不再发 Darwin 通知，也不再用单槽覆盖写（Began/Moved/Ended 同帧批量也不会互覆盖）。
-// 注意：u/v 是客窗 440×956 本地坐标（中心 220,478），不是宿主屏幕坐标。
-
-static uint32_t LCOSGuestBridgeHashString(NSString *text) {
-    if (!text.length) return 0;
-    uint32_t hash = 2166136261u;
-    const char *bytes = text.UTF8String;
-    for (size_t index = 0; bytes && bytes[index]; index++) {
-        hash ^= (uint32_t)(unsigned char)bytes[index];
-        hash *= 16777619u;
-    }
-    return hash;
-}
-
-static uint32_t LCOSGuestBridgeAppHash(void) {
-    static uint32_t hash = 0;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        hash = LCOSGuestBridgeHashString(NSBundle.mainBundle.bundleIdentifier ?: @"");
-    });
-    return hash;
-}
+// v1.0.219：后台展示时宿主 overlay 窗口已提到客卡窗口之上，卡片与空白触摸都由宿主原始屏幕坐标接管。
+// 客进程只保留最后一道吸收层：命中自己，应用内容永远拿不到手指；不再写触摸桥、不再反算 local 坐标。
 
 // 只接住、不处理内容：命中自己，应用内容永远拿不到这根手指。
 @interface LCOSGuestTouchShield : UIView
-/// 只跟踪第一根手指；多指时其余手指忽略，避免两只手同时写同一槽。
-@property (nonatomic, weak) UITouch *trackedTouch;
 @end
 
 @implementation LCOSGuestTouchShield
 
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     return self;
-}
-
-- (void)forwardTouches:(NSSet<UITouch *> *)touches phase:(LCOSBackgroundTouchPhase)phase {
-    UITouch *touch = nil;
-    if (phase == LCOSBackgroundTouchPhaseBegan) {
-        touch = touches.anyObject;
-        if (!touch) return;
-        self.trackedTouch = touch;
-    } else {
-        touch = self.trackedTouch;
-        if (!touch || ![touches containsObject:touch]) return;
-    }
-    UIWindow *window = self.window;
-    if (!window || !touch) {
-        if (phase == LCOSBackgroundTouchPhaseEnded || phase == LCOSBackgroundTouchPhaseCancelled) {
-            self.trackedTouch = nil;
-        }
-        return;
-    }
-    CGSize size = window.bounds.size;
-    if (size.width < 1 || size.height < 1) return;
-    CGPoint point = [touch locationInView:window];
-    LCOSBackgroundTouchBridgeGuestWrite(phase, LCOSGuestBridgeAppHash(),
-                                        point.x / size.width, point.y / size.height,
-                                        touch.timestamp, size);
-    if (phase == LCOSBackgroundTouchPhaseEnded || phase == LCOSBackgroundTouchPhaseCancelled) {
-        self.trackedTouch = nil;
-    }
-}
-
-- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    // 后台页只认单指：第二根手指落下不覆盖正在跟踪的第一根。
-    if (event.allTouches.count > 1) return;
-    [self forwardTouches:touches phase:LCOSBackgroundTouchPhaseBegan];
-}
-
-- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    [self forwardTouches:touches phase:LCOSBackgroundTouchPhaseMoved];
-}
-
-- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    [self forwardTouches:touches phase:LCOSBackgroundTouchPhaseEnded];
-}
-
-- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    [self forwardTouches:touches phase:LCOSBackgroundTouchPhaseCancelled];
 }
 
 @end
@@ -546,8 +486,7 @@ static UIView *LCOSGuestShieldForWindow(UIWindow *window) {
     shield.hidden = NO;
     shield.alpha = 1;
     shield.userInteractionEnabled = YES;
-    // 手指按住期间不重排子视图，避免触摸中途改层级触发取消。
-    if (!shield.trackedTouch && window.subviews.lastObject != shield) {
+    if (window.subviews.lastObject != shield) {
         [window bringSubviewToFront:shield];
     }
     return shield;
