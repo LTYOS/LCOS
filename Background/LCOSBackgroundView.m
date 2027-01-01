@@ -4,6 +4,7 @@
 #import "LCOSAppModel.h"
 #import <QuartzCore/QuartzCore.h>
 #import <math.h>
+#import <objc/message.h>
 
 /// 由 LCOSCore+Window 的窗口级门禁维护：后台在台上时任何非 LCOS 窗口都不接受触摸。
 extern BOOL LCOSBackgroundGateActive;
@@ -11,13 +12,47 @@ extern BOOL LCOSBackgroundGateActive;
 FOUNDATION_EXPORT void LCOSBackgroundGateHeartbeatBegin(void);
 FOUNDATION_EXPORT void LCOSBackgroundGateHeartbeatEnd(void);
 
-/// 后台页自己的触摸阶段（v1.0.219：宿主原始触摸唯一来源）。
+/// 后台页自己的触摸阶段（宿主原始触摸唯一来源）。
 typedef NS_ENUM(NSInteger, LCOSBackgroundTouchPhase) {
     LCOSBackgroundTouchPhaseBegan = 0,
     LCOSBackgroundTouchPhaseMoved = 1,
     LCOSBackgroundTouchPhaseEnded = 2,
     LCOSBackgroundTouchPhaseCancelled = 3,
 };
+
+// 托管场景的 CALayerHost 在 Core Animation 命中层截走卡片触摸（UIKit 关窗口/容器/识别器都挡不住，
+// 见 ref/LC-SS-widget-export LCOrbitTaskPlacement -suppressLayerInput）。后台门禁递归关闭任务层树的
+// allowsHitTesting（私有属性，用 selector 调），把卡片区触摸让给宿主 switcher；退出后台原值恢复。
+static BOOL LCOSBackgroundLayerAllowsHitTesting(CALayer *layer) {
+    SEL get = NSSelectorFromString(@"allowsHitTesting");
+    if (!layer || ![layer respondsToSelector:get]) return YES;
+    return ((BOOL (*)(id, SEL))objc_msgSend)(layer, get);
+}
+
+static void LCOSBackgroundLayerSetAllowsHitTesting(CALayer *layer, BOOL value) {
+    SEL set = NSSelectorFromString(@"setAllowsHitTesting:");
+    if (!layer || ![layer respondsToSelector:set]) return;
+    ((void (*)(id, SEL, BOOL))objc_msgSend)(layer, set, value);
+}
+
+static void LCOSBackgroundCollectBlockedLayers(CALayer *layer,
+                                               NSMutableArray<CALayer *> *layers,
+                                               NSMutableArray<NSNumber *> *values,
+                                               NSHashTable<CALayer *> *seen,
+                                               NSMutableArray<NSString *> *newClasses) {
+    if (!layer) return;
+    if (![seen containsObject:layer]) {
+        [seen addObject:layer];
+        [layers addObject:layer];
+        [values addObject:@(LCOSBackgroundLayerAllowsHitTesting(layer))];
+        NSString *className = NSStringFromClass(layer.class);
+        if (className.length && ![newClasses containsObject:className]) [newClasses addObject:className];
+    }
+    if (LCOSBackgroundLayerAllowsHitTesting(layer)) LCOSBackgroundLayerSetAllowsHitTesting(layer, NO);
+    for (CALayer *child in [layer.sublayers copy]) {
+        LCOSBackgroundCollectBlockedLayers(child, layers, values, seen, newClasses);
+    }
+}
 
 CGFloat const LCOSSwitcherCardScale = 0.681;
 
@@ -284,11 +319,15 @@ static inline CGFloat LCOSEaseOutCubic(CGFloat t) {
 /// 应用窗口/容器/任务视图上的手势识别器：后台期间统一关掉，退出后台逐个恢复原值。
 @property (nonatomic, strong) NSMutableArray<UIGestureRecognizer *> *blockedRecognizers;
 @property (nonatomic, strong) NSMutableArray<NSNumber *> *blockedRecognizerValues;
+/// 任务视图层树（含托管场景的 CALayerHost）的 allowsHitTesting：后台期间关掉，退出恢复原值。
+@property (nonatomic, strong) NSMutableArray<CALayer *> *blockedLayers;
+@property (nonatomic, strong) NSMutableArray<NSNumber *> *blockedLayerValues;
+@property (nonatomic, strong) NSHashTable<CALayer *> *blockedLayerSet;
 /// 应用侧探针（永不开始），只用来证明手指有没有到过应用层。
 @property (nonatomic, strong) NSMutableArray<LCOSPassiveTouchProbe *> *probeRecognizers;
 /// 退场中：卡片/背景只淡出一次。
 @property (nonatomic, assign) BOOL exiting;
-/// 形态是一个连续量：0 = 普通态，1 = 收缩态，1…2 = 收缩态继续左滑的折叠段（5 淡出、6 缩到 5、7 缩到 6）。
+/// 形态是一个连续量：0 = 普通态，1 = 收缩态，1…2 = 收缩态继续左滑的折叠段（5 淡出、6/7 都缩到槽 5 旧 5 号大小）。
 @property (nonatomic, assign) CGFloat compactness;
 /// 左端越界拉伸（屏幕 pt，最左端继续右拉时为正）；只做视觉位移，不混进 deckPos。
 @property (nonatomic, assign) CGFloat deckOverscrollX;
@@ -302,6 +341,9 @@ static inline CGFloat LCOSEaseOutCubic(CGFloat t) {
 /// 本手势抓住的卡片下标（宿主按下点命中）。
 @property (nonatomic, assign) NSUInteger anchorIndex;
 @property (nonatomic, assign) BOOL anchorIndexValid;
+/// 左端弹簧锚点卡：抓卡拖动=抓到那张；空白起手=按压点横向覆盖/最近的可见卡（仅越界段生效）。
+@property (nonatomic, assign) NSInteger springAnchorIndex;
+@property (nonatomic, assign) BOOL springAnchorValid;
 /// 手势起手时的连续位置（普通 0…maxPos，收缩 maxPos…maxPos+1）。
 @property (nonatomic, assign) CGFloat touchStartU;
 /// 手指位移（宿主原始屏幕坐标，直接 1:1）。
@@ -664,6 +706,26 @@ static inline CGFloat LCOSEaseOutCubic(CGFloat t) {
             (unsigned long)(self.blockedRecognizers.count - beforeRecognizers),
             [inventory componentsJoinedByString:@" "], (unsigned long)recognizerHosts.count]];
     }
+    // 第四道门：任务视图层树命中。托管场景在 Core Animation 层（CALayerHost）就能拿到触摸，
+    // 关窗口/容器/识别器/盖幕都绕不过它；把 task.layer 整棵子树的 allowsHitTesting 关掉，
+    // 卡片区触摸才会和空白区一样落到宿主 switcher。
+    if (!self.blockedLayers) self.blockedLayers = [NSMutableArray array];
+    if (!self.blockedLayerValues) self.blockedLayerValues = [NSMutableArray array];
+    if (!self.blockedLayerSet) self.blockedLayerSet = [NSHashTable hashTableWithOptions:NSHashTableObjectPointerPersonality];
+    NSUInteger beforeLayers = self.blockedLayers.count;
+    NSMutableArray<NSString *> *layerClasses = [NSMutableArray array];
+    for (UIView *task in tasks) {
+        if (!task || task == self) continue;
+        LCOSBackgroundCollectBlockedLayers(task.layer, self.blockedLayers, self.blockedLayerValues,
+                                           self.blockedLayerSet, layerClasses);
+    }
+    if (self.blockedLayers.count > beforeLayers) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"BG layer hit disabled=+%lu total=%lu classes=[%@]",
+            (unsigned long)(self.blockedLayers.count - beforeLayers),
+            (unsigned long)self.blockedLayers.count,
+            [layerClasses componentsJoinedByString:@" "]]];
+    }
 
     // 第二道门：每个含任务的窗口各放一块全屏触摸幕。
     // 以前只盖第一张卡所在的窗口：宿主把任务挂到另一个窗口时，那个窗口没有任何门。
@@ -760,6 +822,22 @@ static inline CGFloat LCOSEaseOutCubic(CGFloat t) {
     }
     [self.blockedRecognizers removeAllObjects];
     [self.blockedRecognizerValues removeAllObjects];
+    NSUInteger restoredLayers = 0;
+    for (NSUInteger index = 0; index < self.blockedLayers.count; index++) {
+        CALayer *layer = self.blockedLayers[index];
+        NSNumber *value = index < self.blockedLayerValues.count ? self.blockedLayerValues[index] : nil;
+        if (layer && value) {
+            LCOSBackgroundLayerSetAllowsHitTesting(layer, value.boolValue);
+            restoredLayers += 1;
+        }
+    }
+    [self.blockedLayers removeAllObjects];
+    [self.blockedLayerValues removeAllObjects];
+    [self.blockedLayerSet removeAllObjects];
+    if (restoredLayers > 0) {
+        [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
+            @"BG layer hit restored layers=%lu t=%.3f", (unsigned long)restoredLayers, CACurrentMediaTime()]];
+    }
     for (LCOSPassiveTouchProbe *probe in self.probeRecognizers) [probe.view removeGestureRecognizer:probe];
     [self.probeRecognizers removeAllObjects];
     LCOSBackgroundGateActive = NO;
@@ -1006,11 +1084,7 @@ static inline CGFloat LCOSEaseOutCubic(CGFloat t) {
     CGFloat normalX = [self normalSlotXForAnchoredDelta:anchored];
     if (compactness <= 0.0001) return normalX;
     CGFloat compactX = [self compactSlotXForAnchoredDelta:anchored];
-    if (compactness <= 1.0) return normalX + (compactX - normalX) * compactness;
-    // v1.0.219 折叠段（收缩态继续左滑）：按普通翻页的 delta 位移走收缩槽位表——
-    // delta 减 (compactness−1)：5 号 −3 钉 0 淡出、6 号 −2 到槽 5、7 号 −1 到槽 6。
-    CGFloat shifted = delta - (compactness - 1.0);
-    return [self compactSlotXForAnchoredDelta:MAX(-2.0, shifted)];
+    return normalX + (compactX - normalX) * MIN(1.0, compactness);
 }
 
 // 槽位高度增量（pt）：1 号位最小、4 号位最大，中间线性过渡。
@@ -1215,8 +1289,8 @@ static inline CGFloat LCOSEaseOutCubic(CGFloat t) {
         if (self.activationActive) [self tickActivation:now];
         return;
     }
-    self.needsRender = NO;
     BOOL needsRender = self.needsRender;
+    self.needsRender = NO;
     for (LCOSCardPlacement *placement in self.placements) {
         if (!placement.entryActive) continue;
         if (placement.entryStartTime <= 0) continue;
@@ -1423,11 +1497,22 @@ static inline CGFloat LCOSEaseOutCubic(CGFloat t) {
     CGFloat baseHeight = [self cardHeight];
     if (width < 1 || baseHeight < 1) return CGRectZero;
     CGFloat d = (CGFloat)index - deckPos;
-    if (self.placements.count >= 3 && compactness > 1.0) d -= (compactness - 1.0);
     CGFloat height = MAX(80.0, baseHeight + [self deckSlotHeightForDelta:d]);
     CGFloat cardWidth = height * width / MAX(1.0, heightBase);
-    CGFloat x = [self deckSlotXForDelta:(CGFloat)index - deckPos compactness:compactness];
+    CGFloat x = [self deckSlotXForDelta:d compactness:compactness];
     CGFloat y = heightBase * kLCOSCardCenterY - height / 2.0;
+    if (self.placements.count >= 3 && compactness > 1.0) {
+        // v1.0.220 折叠段（收缩态继续左滑）：每张卡从当前收缩槽位连续插到“叠到槽 5、旧 5 号大小”：
+        // 5 淡出、6 从 13→0 并缩到 −20、7 从 70.18→0 并缩到 −20；终点三张同槽同位，只露最上层 7。
+        CGFloat t = MIN(1.0, MAX(0.0, compactness - 1.0));
+        CGFloat stackHeight = MAX(80.0, baseHeight + [self deckSlotHeightForDelta:-2.0]);
+        CGFloat stackWidth = stackHeight * width / MAX(1.0, heightBase);
+        CGFloat stackY = heightBase * kLCOSCardCenterY - stackHeight / 2.0;
+        return CGRectMake(x * (1.0 - t),
+                          y * (1.0 - t) + stackY * t,
+                          cardWidth * (1.0 - t) + stackWidth * t,
+                          height * (1.0 - t) + stackHeight * t);
+    }
     return CGRectMake(x, y, cardWidth, height);
 }
 
@@ -1446,9 +1531,9 @@ static inline CGFloat LCOSEaseOutCubic(CGFloat t) {
 - (CGRect)displayRectForIndex:(NSUInteger)index {
     if (index >= self.placements.count) return CGRectZero;
     if (self.deckDragging) {
-        // v1.0.219：普通卡走连续槽位布局；抓到的卡在普通/收缩段按手指 1:1 抬起（尺寸不变），
-        // 左端越界时抓卡仍跟手、其余卡叠 0.45×阻尼（拉开弹簧感）；
-        // 折叠段按 compactness 1→2 从抬起位置连续混合到折叠布局，并对整叠做贴边缩小。
+        // v1.0.220：普通卡走连续槽位布局；抓到的卡在普通/收缩段按手指 1:1 抬起（尺寸不变）；
+        // 左端越界时锚点卡 1:1 跟手、其余卡叠 0.45×阻尼；折叠段从抬起位置连续混到“叠到槽 5”的布局，
+        // 并对整叠做贴边缩小。
         NSUInteger count = self.placements.count;
         BOOL foldStage = (count >= 3 && self.compactness > 1.0);
         BOOL overscroll = self.deckOverscrollX > 0.001;
@@ -1460,6 +1545,16 @@ static inline CGFloat LCOSEaseOutCubic(CGFloat t) {
             layout = [self stackShrunkenRect:layout];
             CGFloat t = MAX(0.0, MIN(1.0, self.compactness - 1.0));
             return LCOSRectLerp(lifted, layout, t);
+        }
+        if (overscroll && self.springAnchorValid &&
+            (NSInteger)index == (NSInteger)self.springAnchorIndex) {
+            // v1.0.220 左端弹簧（空白起手）：锚点卡从 page 0 槽位起按超出的手指位移 1:1 跟手，
+            // 其余卡叠 deckOverscrollX（0.45×excess）→ 两张卡有相对位移，不再同步平移；
+            // 用 page 0 槽位作基准，从普通页拖到 page 0 再越界时与连续布局衔接不跳。
+            CGFloat pageDistance = MAX(1.0, [self deckPageDistance]);
+            CGRect rect = [self cardRectForIndex:index deckPos:0.0 compactness:0.0];
+            rect.origin.x += self.trackFingerX - self.touchStartU * pageDistance;
+            return rect;
         }
         CGRect rect = [self cardRectForIndex:index deckPos:self.deckPos compactness:self.compactness];
         if (overscroll) rect.origin.x += self.deckOverscrollX;
@@ -1504,7 +1599,8 @@ static inline CGFloat LCOSEaseOutCubic(CGFloat t) {
         if (over > 0.001 && !self.overscrollActive) {
             self.overscrollActive = YES;
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-                @"BG overscroll begin over=%.0f page=%.2f t=%.3f", over, [self currentDeckU], CACurrentMediaTime()]];
+                @"BG overscroll begin over=%.0f page=%.2f anchor=%ld t=%.3f", over, [self currentDeckU],
+                (long)(self.springAnchorValid ? self.springAnchorIndex : -1), CACurrentMediaTime()]];
         } else if (over <= 0.001 && self.overscrollActive) {
             self.overscrollActive = NO;
             [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
@@ -1539,6 +1635,8 @@ static inline CGFloat LCOSEaseOutCubic(CGFloat t) {
     self.anchorLiftActive = NO;
     self.anchorStartRect = CGRectZero;
     self.anchorStartDelta = 0.0;
+    self.springAnchorValid = NO;
+    self.springAnchorIndex = -1;
     self.deckOverscrollX = 0.0;
     self.overscrollActive = NO;
     self.stackShrink = 0.0;
@@ -1565,6 +1663,8 @@ static inline CGFloat LCOSEaseOutCubic(CGFloat t) {
     }
     self.anchorLiftActive = NO;
     self.anchorStartRect = CGRectZero;
+    self.springAnchorValid = NO;
+    self.springAnchorIndex = -1;
     self.deckDragging = NO;
     self.deckOverscrollX = 0.0;
     self.overscrollActive = NO;
@@ -1660,7 +1760,7 @@ static inline CGFloat LCOSEaseOutCubic(CGFloat t) {
         if (!task.superview) continue;
         CGFloat delta = (CGFloat)index - self.deckPos;
         if (self.placements.count >= 3 && self.compactness > 1.0) {
-            // 折叠段按普通翻页的 delta 位移：5 号 −3 淡出，6 号 −2 缩到 5 号大小，7 号 −1 缩到 6 号大小。
+            // 折叠段按 delta 位移算透明度/标签：5 号 −3 淡出，6 号 −2 到 80% 且与 7 号同叠槽 5、旧 5 号大小。
             delta -= (self.compactness - 1.0);
         }
         if (self.deckDragging && self.anchorLiftActive &&
@@ -2220,7 +2320,7 @@ static inline CGFloat LCOSEaseOutCubic(CGFloat t) {
     [self ingestTouchPhase:LCOSBackgroundTouchPhaseCancelled point:point time:stamp];
 }
 
-// v1.0.219：后台页只吃宿主原始触摸（后台期间 overlay 提到客卡窗口之上，卡片/空白同路径）。
+// v1.0.220：后台页只吃宿主原始触摸（后台门禁关掉任务层树 allowsHitTesting，卡片/空白同路径）。
 // 位移直接取屏幕坐标差，1:1；不再有客盾 local 闭环、参考帧、预测。
 - (void)ingestTouchPhase:(LCOSBackgroundTouchPhase)phase
                    point:(CGPoint)point
@@ -2302,7 +2402,8 @@ static inline CGFloat LCOSEaseOutCubic(CGFloat t) {
         self.trackFingerY = dy;
         [self applyTrackedFingerToCards];
         [self recordSample:CGPointMake(dx, dy) time:stamp];
-        [self requestRender];
+        // 拖动只置脏标记，由显示链接每帧统一 renderCards 一次（一次事件一次渲染会掉帧）。
+        self.needsRender = YES;
         return;
     }
     // Ended / Cancelled
@@ -2439,13 +2540,48 @@ static inline CGFloat LCOSEaseOutCubic(CGFloat t) {
             self.anchorStartRect = anchorRect;
             self.anchorStartDelta = (CGFloat)self.anchorIndex - self.deckPos;
         }
+        // v1.0.220 左端弹簧锚点：抓卡拖动=抓到那张；空白起手=按压点横向覆盖/最近的可见卡。
+        NSInteger springIndex = -1;
+        CGRect springRect = CGRectZero;
+        if (canLift) {
+            springIndex = (NSInteger)self.anchorIndex;
+            springRect = anchorRect;
+        } else {
+            CGFloat screenWidth = self.bounds.size.width;
+            CGFloat bestDistance = CGFLOAT_MAX;
+            for (NSUInteger i = 0; i < self.placements.count; i++) {
+                // 用 page 0 的静止槽位挑锚点：左端弹簧发生时锚点一定在屏内可见。
+                CGRect rect = [self cardRectForIndex:i deckPos:0.0 compactness:0.0];
+                if (CGRectIsEmpty(rect)) continue;
+                CGFloat visibleLeft = MAX(0.0, rect.origin.x);
+                CGFloat visibleRight = MIN(screenWidth, CGRectGetMaxX(rect));
+                if (visibleRight - visibleLeft < 8.0) continue;
+                CGFloat x = self.touchOrigin.x;
+                CGFloat distance = 0.0;
+                if (x < visibleLeft) distance = visibleLeft - x;
+                else if (x > visibleRight) distance = x - visibleRight;
+                else {
+                    // 落在可见范围内：按可见段中心距离选，避免两张卡重叠区永远选左边。
+                    distance = fabs(x - (visibleLeft + visibleRight) / 2.0);
+                }
+                if (distance < bestDistance) {
+                    bestDistance = distance;
+                    springIndex = (NSInteger)i;
+                    springRect = rect;
+                }
+            }
+        }
+        self.springAnchorIndex = springIndex;
+        self.springAnchorValid = (springIndex >= 0 && !CGRectIsEmpty(springRect));
         self.deckOverscrollX = 0.0;
         self.overscrollActive = NO;
         self.stackShrink = 0.0;
     } else {
         self.deckDragging = NO;
         self.anchorLiftActive = NO;
-        LCOSCardPlacement *placement = self.activeTouchCard;
+        self.springAnchorValid = NO;
+        self.springAnchorIndex = -1;
+            LCOSCardPlacement *placement = self.activeTouchCard;
         if (!placement && self.placements.count > 0) {
             NSUInteger focus = MIN(self.focusIndex, self.placements.count - 1);
             placement = self.placements[focus];
