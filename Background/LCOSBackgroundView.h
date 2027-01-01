@@ -7,11 +7,13 @@ extern CGFloat const LCOSSwitcherCardScale;
 
 typedef NSDictionary<NSString *, id> *LCOSCardInfo;
 
-/// 后台页（v1.0.219）：卡片几何/动画由后台页内唯一 CADisplayLink 逐帧写 layer。
-/// 输入唯一来源是宿主裸触摸 touchesBegan/Moved/Ended/Cancelled（屏幕坐标）：后台期间宿主 overlay
-/// 窗口提到客卡窗口之上，卡片与空白触摸都进后台页，1:1 直接跟手，不再有客盾 local 闭环/预测/桥。
-/// 横向连续槽位布局 + 抓到的卡普通/收缩段 1:1；左端弹簧为抓卡跟手+其余卡 0.45×阻尼拉开；
-/// 收缩态左滑按普通翻页的 delta 位移折叠（5 淡出、6 缩到 5、7 缩到 6）并可贴边再缩；
+/// 后台页（v1.0.220）：卡片几何/动画由后台页内唯一 CADisplayLink 逐帧写 layer。
+/// 输入唯一来源是宿主裸触摸 touchesBegan/Moved/Ended/Cancelled（屏幕坐标）：后台门禁在窗口/容器/
+/// 识别器之外递归关闭任务视图层树 allowsHitTesting（托管场景 CALayerHost 的 CA 命中），卡片与
+/// 空白触摸都落到后台页，1:1 直接跟手；不再有客盾 local 闭环/预测/桥。拖动只置 needsRender，
+/// 由显示链接每帧统一渲染一次。横向连续槽位布局 + 抓到的卡普通/收缩段 1:1；左端弹簧为锚点卡
+/// 1:1 跟手+其余卡 0.45×阻尼拉开（空白起手按按压点覆盖/最近的可见卡选锚点）；
+/// 收缩态左滑折叠到“所有卡叠槽 5、旧 5 号大小”（5 淡出、6/7 同槽同位只露 7）并可贴边再缩；
 /// 松手 T=0.30s 惯性并快照过渡到目标槽位；点击只用按下点命中的卡片/空白。
 @interface LCOSBackgroundView : UIView
 @property (nonatomic, copy) void (^onHome)(void);
