@@ -95,12 +95,14 @@ static void LCOSCollectGuestSceneViews(UIView *task, UIView **outSceneView, UIVi
 - (NSString *)name { return self.fromLCOS ? @"LCOSShell" : @"NativeShell"; }
 
 - (void)dealloc {
+    [[LCOSCore sharedInstance] setBackgroundTouchCaptureActive:NO];
     [self endEdgeTransformHold];
     [self stopAppearanceFinishProbe];
     [NSNotificationCenter.defaultCenter removeObserver:self];
 }
 
 - (void)applicationDidEnterBackground:(NSNotification *)notification {
+    [[LCOSCore sharedInstance] setBackgroundTouchCaptureActive:NO];
     // v1.0.199：切后台走出场露出式兜底（失效 token、写规范全屏 alpha=1/交互开、撤卡），
     // 再把整层覆盖窗口销毁，避免回暖时残留半套出场状态。
     [self endEdgeTransformHold];
@@ -1441,6 +1443,8 @@ static NSString *LCOSProbeViewLayerSummary(NSString *name, UIView *view) {
         // 绝不能在这里清零：清零等于把后台背景变回清晰桌面。
     }
     self.isBackgroundVisible = YES;
+    // v1.0.219：把宿主 overlay 提到客卡窗口之上，卡片和空白触摸都走宿主原始屏幕坐标。
+    [[LCOSCore sharedInstance] setBackgroundTouchCaptureActive:YES];
     // 卡片就是活任务视图（舞台每帧在写它们的 transform），"原生回弹看门狗"必须让路。
     [[LCOSVirtualWindowCoordinator shared] setSwitcherActive:YES];
     // 条要跟着卡片缩进卡片位再淡出：这段里边缘刷新别提前把它按成 0。
@@ -1508,6 +1512,7 @@ static NSString *LCOSProbeViewLayerSummary(NSString *name, UIView *view) {
     self.switcher.onTaskPresented = ^(UIView *task) {
         [weakSelf restoreTaskStage];
         weakSelf.isBackgroundVisible = NO;
+        [[LCOSCore sharedInstance] setBackgroundTouchCaptureActive:NO];
         [LCOSCore sharedInstance].edgeBarRetractPending = NO;
         weakSelf.switcher = nil;
         weakSelf.backgroundView = nil;
@@ -1628,6 +1633,7 @@ static NSString *LCOSProbeViewLayerSummary(NSString *name, UIView *view) {
     [[LCOSCore sharedInstance] setDesktopPageScale:1.0 animated:NO duration:0];
     [[LCOSCore sharedInstance] setDesktopBackdropBlurProgress:0 animated:NO duration:0];
     self.isBackgroundVisible = NO;
+    [[LCOSCore sharedInstance] setBackgroundTouchCaptureActive:NO];
     // 后台退场后"条跟着卡片缩进"的标记必须清掉，否则 refreshEdgeSurface 永远不再把隐藏条的 alpha 归零。
     [LCOSCore sharedInstance].edgeBarRetractPending = NO;
     [switcher restoreTaskGeometry];
