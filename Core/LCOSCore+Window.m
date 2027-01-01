@@ -92,8 +92,8 @@ static void LCOSRemoveGuestShields(void);
     // 后台页：整页触摸都归 switcher，纯几何判断，不依赖子树里命中了谁。
     // 1.0.146 起不再要求 switcher 必须挂在本窗口：桌面搬进宿主窗口后这个前提
     // 会静默失效，那时的表现就是"后台卡片还能操作应用"。只要后台可见就交给它。
-    // v1.0.219 起后台期间 overlay 窗口临时提到 Alert-2（高于客卡窗口、低于右缘窗口与系统弹窗），
-    // 这里的整页触摸同时覆盖卡片区与空白区，卡片拖动不再经过客盾桥。
+    // v1.0.220 起后台门禁在 LCOSBackgroundView 里关闭任务视图层树的 allowsHitTesting
+    // （托管场景的 CALayerHost 在 CA 命中层截走触摸），本窗口的整页触摸才真正同时覆盖卡片区与空白区。
     if ([LCOSCore sharedInstance].isBackgroundVisible) {
         UIView *switcher = self.backgroundView;
         if (switcher && !switcher.hidden && switcher.alpha > 0.01) {
@@ -293,20 +293,6 @@ CGFloat const LCOSDesktopPageScale = 0.93;
     return self.nativeShell.isBackgroundVisible || self.lcosShell.isBackgroundVisible;
 }
 
-// v1.0.219：后台展示时把宿主 overlay 窗口临时提到客卡窗口之上（Alert-2，低于右缘手势窗口 Alert-1
-// 和系统弹窗 Alert），卡片与空白都走宿主原始屏幕触摸；退出后台恢复 Normal+100。
-- (void)setBackgroundTouchCaptureActive:(BOOL)active {
-    UIWindow *overlay = self.overlayWindow;
-    if (!overlay) return;
-    CGFloat target = active ? (UIWindowLevelAlert - 2.0) : (UIWindowLevelNormal + 100.0);
-    CGFloat current = overlay.windowLevel;
-    if (fabs(current - target) < 0.5) return;
-    overlay.windowLevel = target;
-    [[LCOSLogManager sharedManager] forceLog:[NSString stringWithFormat:
-        @"BG touch capture active=%d level=%.0f previous=%.0f t=%.3f",
-        active ? 1 : 0, target, current, CACurrentMediaTime()]];
-}
-
 - (UIView *)navigationTouchZone {
     // 单一触摸面改为挂在内容窗口上的窗口级手势，overlay 不再交出任何触摸区。
     return nil;
@@ -372,7 +358,7 @@ static void LCOSGateNotificationCallback(CFNotificationCenterRef center, void *o
 void LCOSBackgroundGateHeartbeatBegin(void) {
     LCOSRemoteGateActive = NO;
     LCOSRemoteGateStamp = 0;
-    // v1.0.219：后台触摸由宿主顶层窗口直接接管，不再开跨进程触摸桥。
+    // v1.0.220：后台触摸由宿主门禁（窗口/容器/识别器/层命中）接管，不再开跨进程触摸桥。
     LCOSPostGateNotification(LCOSGateOnNotification);
     if (LCOSGateHeartbeatTimer) return;
     LCOSGateHeartbeatTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *timer) {
@@ -457,8 +443,8 @@ static void LCOSWindowSendEventGate(id self, SEL _cmd, UIEvent *event) {
 
 #pragma mark - 客进程门禁吸收层
 
-// v1.0.219：后台展示时宿主 overlay 窗口已提到客卡窗口之上，卡片与空白触摸都由宿主原始屏幕坐标接管。
-// 客进程只保留最后一道吸收层：命中自己，应用内容永远拿不到手指；不再写触摸桥、不再反算 local 坐标。
+// v1.0.220：宿主门禁关闭任务视图层树命中后，卡片与空白触摸都由宿主原始屏幕坐标接管。
+// 客进程只保留最后一道吸收层：命中自己，应用内容永远拿不到手指；不写触摸桥、不反算 local 坐标。
 
 // 只接住、不处理内容：命中自己，应用内容永远拿不到这根手指。
 @interface LCOSGuestTouchShield : UIView
