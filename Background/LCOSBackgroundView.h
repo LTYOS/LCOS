@@ -7,17 +7,19 @@ extern CGFloat const LCOSSwitcherCardScale;
 
 typedef NSDictionary<NSString *, id> *LCOSCardInfo;
 
-/// 后台页（v1.0.221）：卡片几何/动画由后台页内唯一 CADisplayLink 逐帧写 layer。
+/// 后台页（v1.0.222）：卡片几何/动画由后台页内唯一 CADisplayLink 逐帧写 layer。
 /// 输入唯一来源是宿主裸触摸 touchesBegan/Moved/Ended/Cancelled（屏幕坐标）：后台门禁在窗口/容器/
 /// 识别器之外递归关闭任务视图层树 allowsHitTesting（托管场景 CALayerHost 的 CA 命中），卡片与
 /// 空白触摸都落到后台页，1:1 直接跟手；不再有客盾 local 闭环/预测/桥。拖动只置 needsRender，
 /// 由显示链接每帧统一渲染一次。普通/收缩/折叠拖动全部只走连续槽位布局，不再有单卡 1:1 抬升；
-/// 弹簧只在两端越界触发：左端 p<0 锚点卡（抓卡或空白起手按压点覆盖/最近的 page 0 可见卡）1:1
-/// 跟手、其余卡平滑橡皮筋；右端折叠叠槽后继续左拉整叠指数缩小；回原位松手用 0.50s 临界阻尼
-/// 弹簧，普通换页仍 0.35s easeOutCubic。进入后台时进场起点在 setLiveTaskViews 就写好
-/// （entryStartTime=0），任何设置阶段渲染都画在左侧起点，起播时渲染起点帧再推进，不闪终点槽位。
-/// 收缩态左滑折叠到“所有卡叠槽 5、旧 5 号大小”（5 淡出、6/7 同槽同位只露 7）；松手 T=0.30s
-/// 惯性；点击只用按下点命中的卡片/空白。
+/// 弹簧只在两端越界触发：左端 p<0 锚点卡与其余卡都按橡皮筋阻尼（锚点=over、其余=0.55×over，不再
+/// 1:1），左端回弹用 0.60s 低频率临界阻尼弹簧；右端折叠叠槽后继续左拉整叠指数缩小，回原位保持
+/// 0.50s 临界阻尼弹簧；普通换页仍 0.35s easeOutCubic。进场起点在 setLiveTaskViews 就写好
+/// （entryStartTime=0），桌面进入的卡片从屏幕左缘外（焦点卡右缘=0、相邻卡再往左错开）以 1.12×
+/// 起始尺寸滑入并同步缩回正常卡大小，起播渲染起点帧；点空白退场卡片/标签只左移出屏、不改透明度；
+/// 标签名字按 |delta| 连续淡入淡出、图标常显；点卡回应用时焦点卡图标+标签按同比例跟随卡片缩放并
+/// 钉在卡片左上角相对位置。收缩态左滑折叠到“所有卡叠槽 5、旧 5 号大小”（5 淡出、6/7 同槽同位
+/// 只露 7）；松手 T=0.30s 惯性；点击只用按下点命中的卡片/空白。
 @interface LCOSBackgroundView : UIView
 @property (nonatomic, copy) void (^onHome)(void);
 @property (nonatomic, copy) BOOL (^onActivateTask)(UIView *taskView);
