@@ -1,51 +1,51 @@
-# LCOS v1.0.222
+# LCOS v1.0.223
 
-主题：**进场从屏幕左缘外以略大尺寸滑入并缩回正常卡大小；点空白退场卡片不再淡出透明度；左端弹簧锚点卡也走橡皮筋+0.60s 柔回弹；滑动标签名字按 |delta| 连续淡入淡出、图标常显；点卡进入应用图标+标签跟随卡片缩放并钉在卡片左上角相对位置。**
+主题：**左端弹簧恢复 v1.0.221 拖动跟手（锚点 1:1、其余卡橡皮筋）并把回弹放慢到 0.80s smoothstep；进场起始尺寸 1.12→1.18；点卡回应用保持两侧卡横向滑出/淡出、只改缩放为与焦点卡同倍率且两侧图标标签跟随；上滑关闭时邻卡按拖动进度向移除后槽位补位预览（下滑/回落反向）；进场/松手/点卡激活/退场改走 Core Animation 关键帧（不锁帧），交互拖动渲染裁剪+层命中巡检减负。**
 
 ## 1. 根因
 
-v1.0.221 真机反馈：桌面进后台第一帧还是从屏幕边缘内约 1/3 卡片开始，不是从屏幕边缘滑入，也没有 iOS 那种“卡片略大→滑入同步缩回正常大小”；点空白退场卡片有透明度淡化；最左端弹簧回弹仍生硬（右端正常）；滑动卡片时标签生硬；点卡进应用时图标/标签没有跟随卡片缩放固定在左上角。结合日志、源码与两份录屏（视频1=12-50-47 iOS、视频2=12-49-24 LCOS）确认：
+v1.0.222 真机反馈：左端右拉有点拉不动、回弹仍像闪现回原位；进场卡片可再略大；点卡回应用两侧卡横向滑出正常但图标标签没跟随、缩放要改成跟焦点卡一样（保持横向滑出）；上滑退出时补位卡没有随上滑靠近、下滑也一样；后台进场/滑动仍掉帧不流畅（不是近几版才出现，是后台一直用 CADisplayLink 逐帧手写 layer）。结合日志、源码、录屏确认：
 
-- **进场起点定错**：`LCOSBackgroundView -prepareSlideInForPlacement:index:atTime:` 用 `shift = bounds.width×0.55 + 80|delta|`、`entryStartCenter.x = finalCenter.x − shift`、`entryStartScale = finalScale`。桌面进入焦点卡最终 x=70.18、宽 299.64、中心 x=220，shift=242 → 起点中心 x=−22、右缘在 127.8pt（≈29% 屏宽，约 1/3），且与终点同大；日志 `BG entry start count=6 focusShift=242 duration=0.36` 与视频2 1.05–1.25s 首帧即露 1/3 卡片吻合。视频1 iOS 0.97–1.27s 是卡片从屏幕左缘外滑入、初始略大并同步缩回正常后台卡大小。
-- **点空白退场淡出透明度**：点空白走 `-animateExitToLeftWithCompletion:`；`-tickExit:` 的 `exitFadeMode=NO` 分支里 `card.layer.opacity = exitFromAlpha×(1−eased)`、`label.layer.opacity = exitFromLabelAlpha×(1−eased)`，卡片一边左移一边变透明（视频2 14.12–14.35s 可见）。
-- **左端回弹生硬**：`-displayRectForIndex:` 左端越界给锚点卡 `cardRect(deckPos=0)+(trackFingerX−touchStartU×pageDistance)` 1:1 跟手，日志 `trans=(197,-90) over=57`、`trans=(213,-121) over=60`：手指走 200pt，锚点卡走 ~200pt、其余卡仅走 57–60pt；松手后锚点卡要从 ~200pt 处回弹，0.50s 临界阻尼曲线 0.25s 已回 ~93%，视觉硬。右端只有 `stackShrink`（≤5%）所以正常。
-- **标签生硬**：`-layoutLabelForPlacement:rect:delta:alpha:` 用 `focus=|delta|<0.5` 布尔：宽度在 26/满宽间硬切（图标 30pt 被 26 容器裁 4pt），名字用独立 `UIView animateWithDuration:0.18` 在跨 0.5 时触发，与手指进度脱节；`LCOSCardBadge -layoutForWidth:` 注释本就要求“图标尺寸固定、名字只由 alpha 控制”，调用方未实现。
-- **点卡进入应用标签不跟随**：`-activatePlacement:` 只动画任务 layer 的 center/scale；`-tickActivation:` 对焦点卡标签在 0.15s 内 `opacity=1−elapsed/0.15` 淡出，从不更新标签 position/transform；非焦点标签直接置 0，所以标签原地消失、不跟随卡片放大、不锚定左上角相对位置。
+- **左端拉不动 + 回弹太快**：v1.0.222 把左端锚点卡也改成橡皮筋 `deckOverscrollX`（日志 `trans=(250,-32) over=66`、`trans=(225,-36) over=62`；手指 250pt 锚点卡只走 66pt），所以拉不动；回弹 `LCOSLeftSpringEase=1−(1+7t)e^(−7t)` 0.60s，0.30s 已回约 86%、0.35s 约 91%，日志两次松手后下一次触摸只隔 0.35s/0.54s，肉眼就是闪现回原位。v1.0.221 是锚点卡 1:1、其余卡 `deckOverscrollX`。
+- **进场大小**：`kLCOSEntryStartScale=1.12`，日志 `BG entry start count=6 focusShift=388 startScale=1.12 duration=0.36`，起点已完全屏外，只需把起始倍数再调大一点。
+- **点卡回应用两侧卡**：`activatePlacement:` 焦点卡 `activateFromScale→1.0`；两侧卡 `activationSlideOut` 横向滑出 `travel=width×(1.05+0.10|delta|)`、`activateToScale=startScale×1.45`、`activateToAlpha=0`，并立刻 `label.layer.opacity=0` / `tickActivation` 固定 0。横向滑出本身正常，问题是两侧缩放没按焦点卡倍率、两侧图标标签没有跟随缩放/淡出。
+- **上滑补位不跟手**：`applyTrackedFingerToCards` 竖向分支只改 `draggedPlacement.dragOffsetY`；邻卡保持原槽位，直到 `removeTaskFromCards:` 才启动 0.40s reflow。日志：`BG gesture lock axis=card trans=(2,-7)` → `BG gesture end trans=(124,-214) v=(926,-903) remove=1` → `BG card drag y=-214 v=-903 remove=1` → `BG remove card animated remain=5 focus=1` → `BG reflow end`，过程无邻卡几何变化。
+- **长期掉帧**：桌面打开应用/跟飞走 `LCOSLaunchCoordinator.m` 的 `LCOSLaunchAnimationGroup`（CAKeyframeAnimation：`transform.scale`/`position`/`opacity`，keyTimes 预计算），在渲染服务器插值，最高刷新率也顺；后台 `LCOSBackgroundView` 的进场/吸附/回弹/补位/点卡激活/退场/收起一直靠唯一 `CADisplayLink` 的 `motionTick` 每帧 `renderCards` 写 6–7 张远程场景 layer + shield + label，主线程忙不过来就掉帧；另外 0.12s 门禁巡检递归 312 个 layer（每层 `[sublayers copy]` + selector 调用）周期性占用主线程；隐藏/屏外卡也逐帧写整组 layer。录屏 PTS 平均约 53.9fps、P90=25ms、P95=33.3ms，与体感一致。
 
 ## 2. 改动清单
 
 - **`Background/LCOSBackgroundView.m`**
-  - **进场起点**：常量 `kLCOSEntryStartScale=1.12`、`kLCOSEntryStackGap=40`；`prepareSlideInForPlacement:` 改为 `startScale=finalScale×1.12`、`startWidth=finalRect.width×1.12`、起点中心 `screenX=−startWidth/2 − 40×|delta|`（焦点 delta=0 时卡片右缘正好在屏幕左缘 x=0，完全在屏外；相邻卡再向左错开）、屏幕 Y 保持 `finalRect.midY`，再 `convertPoint:toView:task.superview`；`entryStartScale=startScale`。起播后 `entryEased=1−(1−p)^3` 同时插值 center 与 scale（0.36–0.56s），卡片从 1.12× 连续缩回 1.0×；应用进入的 entryTask 自身逻辑不变，非 entryTask 卡走同一新起点。`animateDeckEntryFromLeft` 日志改为 `BG entry start count=… focusShift=… startScale=1.12 duration=…`。
-  - **点空白退场**：`-tickExit:` 的 `exitFadeMode=NO` 分支写入 `card.layer.opacity = placement.exitFromAlpha;`、`placement.label.layer.opacity = placement.exitFromLabelAlpha;`（不再乘 `1−eased`），卡片/标签只按 `dx=−(W+260)×t²` 左移出屏；`fadeOutBackgroundWithCompletion:`（`exitFadeMode=YES`）保持原淡出路径不改。
-  - **左端弹簧**：常量 `kLCOSOverscrollSecondaryRatio=0.55`、`kLCOSLeftSpringSettleDuration=0.60`；`displayRectForIndex:` 左端越界时锚点卡改为 `cardRect(deckPos=0)+deckOverscrollX`（橡皮筋 `160×(1−1/(1+excess/355.56))`，不再 1:1），其余卡 `cardRect+deckOverscrollX×0.55`；锚点选择逻辑不变。`deckSettleLeftSpringActive` 属性 + `LCOSLeftSpringEase(t)=1−(1+7t)e^(−7t)`；`beginDeckSettleToPage:compactness:spring:leftSpring:` 新增 `leftSpring` 参数，左端越界 `spring=1,leftSpring=1` 用 0.60s 低频率临界阻尼曲线；右端折叠/挤压/收缩回弹仍 0.50s/`LCOSSpringEase`（不动）；普通换页仍 0.35s `LCOSEaseOutCubic`。所有 `deckSettleSpringActive=NO` 清理点同步清 `deckSettleLeftSpringActive`；settle 日志加 `leftSpring=0|1`。
-  - **标签淡入淡出**：`-layoutLabelForPlacement:rect:delta:alpha:` 容器宽度恒为 `labelWidth=MAX(60, rect.width−30)`（仅卡片宽度变化时更新 bounds/`layoutForWidth:`），去掉 26/满宽切换与 0.18s `UIView` 动画；`focusAmount=clamp(1−|delta|,0,1)`、`nameAlpha=focusAmount²×(3−2×focusAmount)` 直接写 `label.nameLabel.alpha`；`label.layer.opacity` 只跟随卡片 alpha/entry/exit 因子；图标固定 30pt 常显。`LCOSCardBadge -applyName:` 删除旧的 `gainingName` 压透明逻辑。
-  - **点卡进入应用标签跟随**：`LCOSCardPlacement` 新增 `activateFromLabelCenter`（task.superview 坐标）与 `activateFromLabelAlpha`；`-activatePlacement:` 记录焦点卡标签位置/透明度（从 label.superview 转到 task.superview）及非焦点状态；`-tickActivation:` 焦点卡每帧 `relScale=scale/activateFromScale`，`offset=labelStart−startCenter`，`labelCenterInTask=center+offset×relScale`，转回 label.superview 写 `label.layer.position`，`label.layer.transform=CATransform3DMakeScale(relScale,relScale,1)`，`label.layer.opacity=activateFromLabelAlpha`（不再 0.15s 淡出）；非焦点标签仍立即隐藏；`t≥1` 时 `restoreTaskGeometry` 移除标签。
-  - 注释同步：头文件、`displayRectForIndex:`、`beginDeckSettleToPage`、`layoutLabelForPlacement`、`tickActivation`、`tickExit`、`prepareSlideInForPlacement` 更新到 v1.0.222。
-- **`RELEASE_VERSION`=1.0.222；`RELEASE_NOTES.md` 整文件替换；`docs/` 同步**（INDEX/01/02/03/05；05-history 回写 v1.0.221 真机结果并新增 v1.0.222 条目）。
-- 未改：层命中门禁/客盾/门禁心跳、`Core/LCOSCore+Window.m`、`LCOSVirtualWindowCoordinator.m`、`LCOSShellController.m`、右端折叠叠槽 5 与 stackShrink、右端回弹曲线、普通/收缩/两张静止槽位、松手阈值/惯性 T=0.30s/`|v|≥300`、删卡 reflow 0.40s。
+  - **左端弹簧**：常量 `kLCOSLeftSpringSettleDuration=0.80`（原 0.60），`LCOSLeftSpringEase(t)=t²(3−2t)`（smoothstep，起止速度为 0）；`displayRectForIndex:` `p<0` 恢复锚点卡 `cardRectForIndex:index deckPos:0 compactness:0 + (trackFingerX−touchStartU×pageDistance)`（1:1 跟手），其余卡 `cardRect(deckPos=0)+deckOverscrollX`（橡皮筋不变）；删除 `kLCOSOverscrollSecondaryRatio`/`×0.55`；`beginDeckSettleToPage:...` 左端 `leftSpring=1` 用 `LCOSEaseKindSmoothstep`+0.80s，右端仍 `LCOSEaseKindSpring`+0.50s，普通换页仍 `LCOSEaseKindOutCubic`+0.35s。
+  - **进场**：`kLCOSEntryStartScale=1.18`（原 1.12）；`addSlideInAnimationForPlacement:...` 用 `CAKeyframeAnimation`（position/transform.scale/opacity + 标签 position/opacity，16 段 OutCubic）从屏外起点（焦点卡右缘=0、相邻卡再左 40×|δ|、起始 1.18×）动画到最终模型；`setLiveTaskViews` 不再 pending，直接渲染最终模型；`animateDeckEntryFromLeft`/`animateEntryForTask` 只给最终 alpha>0 的可见卡挂 CA（紧凑态隐藏卡不参与进场），日志 `BG entry start count focusShift startScale=1.18 duration`。
+  - **点卡回应用**：`activatePlacement:` 保持两侧卡横向 `travel` 滑出、`activateToAlpha=0`、z 顺序不变；只改缩放：焦点卡 `toScale=1.0`，两侧卡 `toScale=startScale × (1.0/focusStartScale)`（与焦点卡同倍率）；全卡标签都参与跟随：`relScale=scale/startScale`、标签中心=`cardCenter+(labelStart−cardStart)×relScale`、标签 transform=`scale(relScale)`，两侧卡标签透明度随各自卡片 alpha 淡出（不再瞬间置 0）；焦点卡 center/scale 用 easeInOutCubic，两侧卡保持横向 easeInQuad、缩放用 easeInOutCubic；全部改为 CAKeyframeAnimation（0.30s，20 段），`tickActivation` 只等 0.30s 后走收尾流程，不逐帧写 layer。
+  - **进场/松手/激活/退场 CA 化**：新增通用 `LCOSKeyframePosition/TransformScale/Opacity/Values`（`keyTimes` 预采样、`fillMode=Both`、`removedOnCompletion=YES`）与 `LCOSRemoveAnimationsWithPrefix`；`finishEntryImmediately`/`clearDeckSettleState`/`prepareForTaskActivation`/退场前按前缀移除动画；`motionTick` 对 entry/settle 只等时长清标志与日志、不逐帧渲染；`tickExit` 只等时长触发 completion；`animateExitToLeftWithCompletion:`/`fadeOutBackgroundWithCompletion:` 最终模型+CA位置/透明度动画（点空白退场仍不改透明度）。
+  - **上滑补位预览**：`prepareVerticalDragPreviewForPlacement:` 在竖向锁轴时按 `removeTaskFromCards:` 同规则算 `dragPreviewFocus/dragPreviewCompactness`；`applyTrackedFingerToCards` 竖向拖动更新 `dragPreviewProgress=clamp((−dragOffsetY−12)/160,0,1)`；`displayRectForIndex:` 非拖动卡按 `previewIndex=(index>removedIndex?index−1:index)` 的 `cardRectForIndex:deckPos:dragPreviewFocus compactness:dragPreviewCompactness` 与当前布局做 smoothstep 混合；`beginClosingPlacement/tickClosing` 让进度在 0.22s 收尾到 1，`removeTaskFromCards` 从当前 `cardRect` 无缝接管 reflow；松手 remove=NO 时 `cardSpringActive` 驱动 `dragPreviewProgress→0` 退回；取消/点按/删卡/退场清理预览状态；`BG card drag` 日志加 `preview=%.2f`。
+  - **流畅度减负**：`refreshWindowBlockingForTasks:` 层命中巡检只每 8 次（约 1s）或首次全量递归，其余 0.12s 仅重申 `blockedLayers` 已有层（不 `[sublayers copy]`、不做 selector 查）；`LCOSBackgroundCollectBlockedLayers` 直接遍历 `layer.sublayers`；`renderCard:` 加 per-placement 缓存（center/scale/cornerRadius/opacity/z/rect/标签位置/名字 alpha），未变不写 layer；去掉每帧 `task.userInteractionEnabled=NO`/`cornerCurve`/`masksToBounds`，shield 只在变化时写；`alpha≈0` 隐藏卡首帧写 0 后跳过整组写入；标签用 `nameLabel.layer.opacity` 直接写并缓存；`cachedFullSize` 缓存全屏尺寸；`CADisplayLink` 不设上限，保持最高刷新率。
+- **`RELEASE_VERSION`=1.0.223；`RELEASE_NOTES.md` 整文件替换；`docs/` 同步**（INDEX/01/02/03/05；05-history 回写 v1.0.222 真机结果并新增 v1.0.223 条目）。
+- 未改：层命中门禁/客盾/门禁心跳、`Core/LCOSCore+Window.m`、`LCOSShellController.m`、`LCOSVirtualWindowCoordinator.m`、右端折叠叠槽 5 与 stackShrink、右端回弹 0.50s、普通/收缩/两张静止槽位、松手阈值/惯性 T=0.30s/`|v|≥300`、删卡 reflow 0.40s（保留手写逐帧，已做渲染缓存）。
 
 ## 3. 删除清单
 
-- `Background/LCOSBackgroundView.m`：删除 `prepareSlideInForPlacement:` 的 `shift=0.55W+80|δ|` 与 `entryStartScale=finalScale` 旧起点（替换为屏外+1.12×）；删除 `tickExit:` 左移退场分支的 `opacity × (1−eased)` 淡化；删除 `displayRectForIndex:` 左端锚点卡 `trackFingerX−touchStartU×pageDistance` 1:1 位移（改 `deckOverscrollX`）；删除 `layoutLabelForPlacement:` 的 `focus` 布尔、26/满宽容器切换与 0.18s `UIView` 名字动画；删除 `LCOSCardBadge -applyName:` 的 `gainingName` 压透明；删除 `tickActivation:` 焦点标签 0.15s `labelT` 淡出。
-- `Background/LCOSBackgroundView.h`：旧 v1.0.221 注释改写为 v1.0.222 进场/左端弹簧/标签/退场/激活契约。
-- **`docs/`**：01-architecture Background 段、02-mechanisms 后台交互契约与机制段、03-lessons 第 29 条、05-history、INDEX 同步为 v1.0.222（写明 v1.0.221 真机结果与本次根因/曲线/起点数值）。
-- 未改：层命中门禁、客盾、`LCOSBackgroundTouchBridge` 保持删除、普通 1–4/收缩 5,6,7/两张 6,7 与 8,9 静止槽位、折叠终点（槽 5、旧 5 号大小、只露 7）、`stackShrink` 幅度、右端回弹曲线、松手阈值（折叠≥0.5 页/左甩落普通 4 槽）、惯性 T=0.30s/`|v|≥300`、删卡 reflow 0.40s、Shell 进退场/边缘手势、启动/圆角/图标跟飞/导航条/桌面层序；冷启动 `fullscreen corner confirm` 首次 mismatch、热启动 `main stall`、原生后台不在本版范围。
+- `Background/LCOSBackgroundView.m`：删除 `kLCOSOverscrollSecondaryRatio` 与左端非锚卡 `×0.55`；删除 `prepareSlideInForPlacement:` 旧手写进场起点/逐帧混合与 `entryEased` 分支；删除 `dragSettleFromRect/Valid/Alpha` 三个属性及 `renderCards/renderCard` 手动 settle 混合；删除 `exitFadeMode`/`exitMoving/exitFromCenter/exitFromLabelCenter/exitFromAlpha/exitFromLabelAlpha/exitDuration` 旧退场字段与 `tickExit` 逐帧分支；删除 `activateFromCenter/ToCenter/FromScale/ToScale/FromAlpha/ToAlpha/FromLabelCenter/FromLabelAlpha/activationSlideOut` 只写字段（改用局部变量）；删除 `LCOSEaseOutCubic`/`LCOSSpringEase`/`LCOSLeftSpringEase` 不再使用的旧 C 函数；删除左端锚点卡橡皮筋与 0.60s 回弹；删除 `renderCard` 每帧常量写 layer/`task.userInteractionEnabled` 与标签每帧 `nameLabel.alpha` 写；删除 0.12s 层树全量递归与 `[sublayers copy]`。
+- `Background/LCOSBackgroundView.h`：旧 v1.0.222 左端弹簧/进场/标签/激活注释改写为 v1.0.223 契约（1.18×、锚点 1:1+0.80s smoothstep、激活同倍率缩放+标签跟随、CA 动画、补位预览）。
+- **`docs/`**：01-architecture Background 段、02-mechanisms 后台交互契约与机制段、03-lessons 第 29 条、05-history、INDEX 同步为 v1.0.223。
+- 未改：层命中门禁、客盾、`LCOSBackgroundTouchBridge` 保持删除、普通 1–4/收缩 5,6,7/两张 6,7 与 8,9 静止槽位、折叠终点（槽 5、旧 5 号大小、只露 7）、`stackShrink` 幅度、右端回弹曲线、松手阈值、惯性 T=0.30s/`|v|≥300`、删卡 reflow 0.40s、Shell 进退场/边缘手势、启动/圆角/图标跟飞/导航条/桌面层序；冷启动 `fullscreen corner confirm` 首次 mismatch、热启动 `main stall`、原生后台不在本版范围。
 
 ## 4. 判据日志
 
-- `BG entry start count=… focusShift=… startScale=1.12 duration=… t=…`
+- `BG entry start count=… focusShift=… startScale=1.18 duration=… t=…`
 - `BG touch begin source=host x=… y=… card=0|1 page=… t=…`
 - `BG gesture lock axis=deck|card trans=… delay=… page=…`
 - `BG gesture end source=host trans=… samples=… v=… page=… over=… squeeze=… cancelled=…`
 - `BG overscroll begin over=… page=… anchor=…` / `BG overscroll end page=…`
 - `BG deck settle pageStart=… page=… targetFloat=… targetPage=… toCompact=… fold=… squeeze=… v=… samples=… count=… pose=… over=… leftOver=… rightOver=… spring=0|1 leftSpring=0|1 t=…`
-- `BG deck settle end pos=… compact=… t=…`；保留 `BG layer hit disabled/restored`、`BG tap … source=host`、`BG reflow end`、`BG remove card animated`；无 `BG track`、无 `BG bridge *`、无 `BG touch capture`。
+- `BG card drag y=… v=… samples=… remove=0|1 preview=0.00–1.00`
+- `LCOS Switcher: activate task (live view -> fullscreen)`；保留 `BG layer hit disabled/restored`、`BG tap … source=host`、`BG reflow end`、`BG remove card animated`、`BG deck settle end`；无 `BG track`、无 `BG bridge *`、无 `BG touch capture`。
 
 ## 5. 待真机验证
 
-- 进场：桌面边缘滑入后台录 60fps，起点帧卡片完全在屏幕左缘外（可见宽度 0），下一帧左缘出现少量卡片且略大（约 1.10×），0.36s 内滑到槽位并缩回正常大小（焦点卡右缘单调 0→405.6pt）；不再出现首帧约 1/3 卡片闪现；日志 `BG entry start … startScale=1.12`。
-- 点空白退场：卡片/标签从原位左移出屏，全程 opacity 与释放时一致、不淡化；出屏后桌面恢复；`fadeOutBackground` 路径（如其他手势触发）保持原淡出。
-- 左端弹簧：右拉 200pt 锚点卡仅移 ≈57pt、其余卡 ≈31pt（相对差 ≈26pt 仍不同步）；松手 `spring=1,leftSpring=1` 约 0.60s 平滑回 page 0，不再 200pt 猛回；右端折叠/挤压/收缩回弹保持原样。
-- 标签滑动：拖动跨卡时旧名字连续 1→0、新名字 0→1（无跨 0.5 跳变/容器宽度突变/0.18s 独立动画）；图标 30pt 常显；停稳后只有焦点卡名字为 1。
-- 点卡进入应用：0.30s 放大期间焦点卡图标+标签按同比例放大（卡片 0.681→1.0 时标签约 1.47×），始终贴卡片左上角原相对位置，不提前淡化；其它卡标签随卡滑出隐藏；全屏后标签移除；应用内按钮正常。
-- 回归：层命中门禁 `BG layer hit disabled/restored`、折叠叠槽 5、右端弹簧、点空白/上滑关闭/右缘回桌面/删卡/两卡 6,7 与 8,9/门禁/圆角/设置弹窗。
+- 左端弹簧：右拉 200–250pt 时锚点卡 1:1 跟手、其余卡橡皮筋 ≈57–66pt（拉得动）；松手 `spring=1,leftSpring=1` 0.80s smoothstep 平滑回 page 0（0.4s 约回 50%），不再闪现；右端回弹不变。
+- 进场：首帧卡片完全在屏幕左缘外，第二帧起左缘露出，起始尺寸 1.18×，0.36s 滑入同时缩回正常大小；`BG entry start … startScale=1.18`；进场由 CA 动画完成，主线程不逐帧 renderCards。
+- 点卡回应用：点任意卡（含两侧卡），两侧卡保持原有左右横向滑出与淡出，同时按焦点卡相同倍率放大（`startScale/focusStartScale`）；两侧图标/标签跟随各自卡片缩放并随卡淡出、不再瞬间消失；焦点卡标签跟随不变；0.30s 后全屏。
+- 上滑关闭：拖动卡上移 12pt 起邻卡向移除后槽位靠拢，160pt 到满；上滑过程邻卡连续移动；松手 remove=YES 邻卡无缝接管补位，remove=NO 邻卡随拖动卡一起回原位；下滑反向；`BG card drag … preview=…` 可核对。
+- 流畅度：不锁帧（保持设备最高刷新率）；进场/滑动录屏帧间隔应明显改善、接近桌面打开应用；`BG layer hit disabled=… classes=[…]`/`restored` 正常；后台门禁/折叠/右端/点空白不淡出/标签淡出/点卡激活/上滑/右缘/删卡/两卡/圆角/设置弹窗回归。
